@@ -295,6 +295,7 @@ Adds 24 to 48 Physical Damage
         trade_url: None,
         mode_used: "narrow (3 mods)".into(),
         cached: false,
+        unpriced: false,
         note: None,
     };
     let placement = OverlayPlacement {

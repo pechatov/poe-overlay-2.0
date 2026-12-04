@@ -3,7 +3,50 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tracing::{debug, warn};
+
+/// Cancellation handle tied to a monotonic generation watch channel.
+/// When the watch value moves away from `expected_gen`, waiting acquires cancel immediately.
+#[derive(Clone, Debug)]
+pub struct RequestCancel {
+    expected_gen: u64,
+    rx: watch::Receiver<u64>,
+}
+
+impl RequestCancel {
+    pub fn new(expected_gen: u64, rx: watch::Receiver<u64>) -> Self {
+        Self { expected_gen, rx }
+    }
+
+    pub fn never() -> Self {
+        let (_tx, rx) = watch::channel(0u64);
+        Self {
+            expected_gen: 0,
+            rx,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow() != self.expected_gen
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow_and_update() != self.expected_gen {
+            return;
+        }
+        loop {
+            if rx.changed().await.is_err() {
+                // Sender dropped -> never cancelled unless value already changed.
+                std::future::pending::<()>().await;
+            }
+            if *rx.borrow() != self.expected_gen {
+                return;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitRule {
@@ -12,6 +55,13 @@ pub struct RateLimitRule {
     pub penalty_secs: u64,
     pub current_hits: u32,
     pub active_penalty_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedRule {
+    rule: RateLimitRule,
+    /// When the high-water `current_hits` for this window was observed.
+    observed_at: Instant,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,9 +75,8 @@ pub struct RateLimitStatus {
 
 #[derive(Debug, Default)]
 struct BucketState {
-    rules: Vec<RateLimitRule>,
+    rules: Vec<TrackedRule>,
     blocked_until: Option<Instant>,
-    last_updated: Option<Instant>,
     /// Number of permits reserved and not yet reflected in response headers.
     in_flight: u32,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
@@ -38,8 +87,6 @@ struct BucketState {
 
 #[derive(Debug)]
 struct Bucket {
-    /// Serializes permit acquisition so concurrent callers cannot both slip past a
-    /// saturated window or wake simultaneously after Retry-After.
     gate: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<BucketState>>,
 }
@@ -60,7 +107,7 @@ pub struct RateLimitPermit {
 }
 
 impl RateLimitPermit {
-    /// Update bucket rules from the HTTP response headers and release the in-flight reservation.
+    /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
         let mut st = self.state.lock().unwrap();
         st.in_flight = st.in_flight.saturating_sub(1);
@@ -79,7 +126,7 @@ impl Drop for RateLimitPermit {
 }
 
 /// Tracks GGG's `X-Rate-Limit-*` headers and `Retry-After` across endpoints with
-/// serialized permit issuance and in-flight reservation tracking.
+/// serialized permit issuance, monotonic in-window hit merging, and cancellation support.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: Mutex<HashMap<String, Arc<Bucket>>>,
@@ -98,13 +145,32 @@ impl RateLimiter {
             .clone()
     }
 
-    /// Wait until this bucket allows another request, atomically reserving an in-flight slot.
-    /// Re-checks windows and backoff after every sleep while serialized by the bucket gate.
     pub async fn acquire(&self, bucket_name: &str) -> RateLimitPermit {
+        self.acquire_cancellable(bucket_name, &RequestCancel::never())
+            .await
+            .expect("never-cancelling acquire cannot cancel")
+    }
+
+    /// Wait until this bucket allows another request, or return `None` immediately if `cancel` triggers.
+    pub async fn acquire_cancellable(
+        &self,
+        bucket_name: &str,
+        cancel: &RequestCancel,
+    ) -> Option<RateLimitPermit> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let bucket = self.bucket(bucket_name);
-        let _gate_guard = bucket.gate.lock().await;
+        let _gate_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            guard = bucket.gate.lock() => guard,
+        };
 
         loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
             let delay = {
                 let mut st = bucket.state.lock().unwrap();
                 match compute_delay(&st) {
@@ -124,19 +190,22 @@ impl RateLimiter {
                         delay_ms = d.as_millis(),
                         "rate-limit backoff wait"
                     );
-                    tokio::time::sleep(d).await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return None,
+                        _ = tokio::time::sleep(d) => {}
+                    }
                 }
                 None => {
-                    return RateLimitPermit {
+                    return Some(RateLimitPermit {
                         state: bucket.state.clone(),
                         settled: false,
-                    };
+                    });
                 }
             }
         }
     }
 
-    /// Directly update limiter state from headers (for callers without a permit, or tests).
     pub fn update_from_headers(&self, bucket_name: &str, headers: &HeaderMap, status_code: u16) {
         let bucket = self.bucket(bucket_name);
         let mut st = bucket.state.lock().unwrap();
@@ -159,20 +228,23 @@ impl RateLimiter {
         let st = bucket.state.lock().unwrap();
         let delay = compute_delay(&st).unwrap_or_default();
         let wait_secs = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
+        let now = Instant::now();
         let summary = st
             .rules
             .iter()
             .max_by(|a, b| {
-                let ra = ((a.current_hits + st.in_flight) as f64) / (a.max_hits.max(1) as f64);
-                let rb = ((b.current_hits + st.in_flight) as f64) / (b.max_hits.max(1) as f64);
+                let hits_a = effective_hits_for_rule(a, st.in_flight, now);
+                let hits_b = effective_hits_for_rule(b, st.in_flight, now);
+                let ra = (hits_a as f64) / (a.rule.max_hits.max(1) as f64);
+                let rb = (hits_b as f64) / (b.rule.max_hits.max(1) as f64);
                 ra.total_cmp(&rb)
             })
-            .map(|r| {
+            .map(|t| {
                 format!(
                     "{}/{} ({}s)",
-                    r.current_hits + st.in_flight,
-                    r.max_hits,
-                    r.period_secs
+                    effective_hits_for_rule(t, st.in_flight, now),
+                    t.rule.max_hits,
+                    t.rule.period_secs
                 )
             })
             .unwrap_or_else(|| "ready".into());
@@ -187,7 +259,6 @@ impl RateLimiter {
 
 fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_code: u16) {
     let now = Instant::now();
-    state.last_updated = Some(now);
 
     if let Some(retry) = headers
         .get("retry-after")
@@ -225,16 +296,50 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
     }
 
     if !parsed_rules.is_empty() {
-        for r in &parsed_rules {
-            if r.active_penalty_secs > 0 {
-                let until = now + Duration::from_secs(r.active_penalty_secs);
+        let mut merged = Vec::with_capacity(parsed_rules.len());
+        for incoming in parsed_rules {
+            if incoming.active_penalty_secs > 0 {
+                let until = now + Duration::from_secs(incoming.active_penalty_secs);
                 state.blocked_until = Some(match state.blocked_until {
                     Some(prev) if prev > until => prev,
                     _ => until,
                 });
             }
+
+            // Merge monotonically against any still-active window for the same (max_hits, period_secs)
+            // so a delayed out-of-order response with a lower hit count cannot re-open an exhausted window.
+            let prev_match = state.rules.iter().find(|t| {
+                t.rule.max_hits == incoming.max_hits
+                    && t.rule.period_secs == incoming.period_secs
+                    && now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
+            });
+
+            let tracked = match prev_match {
+                Some(prev) if incoming.current_hits < prev.rule.current_hits => TrackedRule {
+                    rule: RateLimitRule {
+                        current_hits: prev.rule.current_hits,
+                        ..incoming
+                    },
+                    observed_at: prev.observed_at,
+                },
+                _ => TrackedRule {
+                    rule: incoming,
+                    observed_at: now,
+                },
+            };
+            merged.push(tracked);
         }
-        state.rules = parsed_rules;
+        state.rules = merged;
+    }
+}
+
+fn effective_hits_for_rule(tracked: &TrackedRule, in_flight: u32, now: Instant) -> u32 {
+    let period = Duration::from_secs(tracked.rule.period_secs);
+    let elapsed = now.duration_since(tracked.observed_at);
+    if elapsed >= period {
+        in_flight
+    } else {
+        tracked.rule.current_hits.saturating_add(in_flight)
     }
 }
 
@@ -246,26 +351,17 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
         return Some(until.duration_since(now));
     }
 
-    // After a 429/Retry-After, allow only a single probe in flight until headers confirm recovery.
     if state.recovering_from_backoff && state.in_flight > 0 {
         return Some(Duration::from_millis(150));
     }
 
-    let updated = state.last_updated?;
-    let elapsed = now.duration_since(updated);
-
     let mut max_wait = Duration::ZERO;
-    for rule in &state.rules {
-        let period = Duration::from_secs(rule.period_secs);
-        // Once the server window has fully elapsed since the last observation, server-reported hits reset,
-        // so only currently reserved in-flight hits count against the fresh window.
-        let effective_hits = if elapsed >= period {
-            state.in_flight
-        } else {
-            rule.current_hits.saturating_add(state.in_flight)
-        };
+    for tracked in &state.rules {
+        let period = Duration::from_secs(tracked.rule.period_secs);
+        let elapsed = now.duration_since(tracked.observed_at);
+        let effective_hits = effective_hits_for_rule(tracked, state.in_flight, now);
 
-        if rule.max_hits > 0 && effective_hits >= rule.max_hits {
+        if tracked.rule.max_hits > 0 && effective_hits >= tracked.rule.max_hits {
             if let Some(rem) = period.checked_sub(elapsed) {
                 max_wait = max_wait.max(rem);
             } else if let Some(last_acq) = state.last_acquired
@@ -273,10 +369,11 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
             {
                 max_wait = max_wait.max(rem);
             }
-        } else if rule.max_hits >= 3
-            && effective_hits + 1 >= rule.max_hits
+        } else if tracked.rule.max_hits >= 3
+            && effective_hits + 1 >= tracked.rule.max_hits
             && let Some(last_acq) = state.last_acquired
-            && let Some(rem) = Duration::from_millis(1200).checked_sub(now.duration_since(last_acq))
+            && let Some(rem) =
+                Duration::from_millis(1200).checked_sub(now.duration_since(last_acq))
         {
             max_wait = max_wait.max(rem);
         }
@@ -359,11 +456,40 @@ mod tests {
         assert!(st.wait_secs >= 4);
     }
 
+    #[test]
+    fn out_of_order_response_does_not_reopen_exhausted_window() {
+        let rl = RateLimiter::new();
+        let make_hdrs = |hits: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:10:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(hits),
+            );
+            h
+        };
+
+        // Request B arrives first reporting exhausted quota (2/2).
+        rl.update_from_headers("trade2_ooo", &make_hdrs("2:10:0"), 200);
+        assert!(rl.status("trade2_ooo").throttled);
+
+        // Delayed request A arrives second reporting older count (1/2).
+        rl.update_from_headers("trade2_ooo", &make_hdrs("1:10:0"), 200);
+        let st = rl.status("trade2_ooo");
+        assert!(
+            st.throttled,
+            "stale out-of-order response wrongly re-opened exhausted quota"
+        );
+        assert_eq!(st.summary, "2/2 (10s)");
+    }
+
     #[tokio::test]
     async fn concurrent_waiters_cannot_both_claim_last_slot() {
         let rl = Arc::new(RateLimiter::new());
         let mut hdrs = HeaderMap::new();
-        // 2 hits max per 1s window, currently at 1/2 -> only 1 slot remains!
         hdrs.insert(
             HeaderName::from_static("x-rate-limit-ip"),
             HeaderValue::from_static("2:1:10"),
@@ -386,14 +512,12 @@ mod tests {
                 elapsed
             },
             async move {
-                // Slight yield so task 1 claims the single remaining slot first.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let _p = rl2.acquire("trade2_test").await;
                 start.elapsed()
             }
         );
 
-        // First waiter gets the last slot immediately; second must wait for the 1s window.
         assert!(t1 < Duration::from_millis(200), "first elapsed: {t1:?}");
         assert!(
             t2 >= Duration::from_millis(900),
@@ -435,5 +559,31 @@ mod tests {
             t2 >= t1 + Duration::from_millis(200),
             "second waiter did not wait for post-backoff probe: t1={t1:?}, t2={t2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_aborts_immediately_during_backoff() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("30"),
+        );
+        rl.update_from_headers("trade2_cancel", &hdrs, 429);
+
+        let (tx, rx) = watch::channel(1u64);
+        let cancel = RequestCancel::new(1, rx);
+
+        let start = Instant::now();
+        let rl_clone = rl.clone();
+        let handle = tokio::spawn(async move {
+            rl_clone.acquire_cancellable("trade2_cancel", &cancel).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(2);
+        let res = handle.await.unwrap();
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

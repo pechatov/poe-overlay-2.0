@@ -19,7 +19,7 @@ pub struct PricePanel {
     last_request_id: Cell<u64>,
     /// Any Show* command with `request_id <= dismissed_up_to` is ignored (prevents late
     /// in-flight responses from reopening an already-hidden overlay).
-    dismissed_up_to: Cell<u64>,
+    dismissed_up_to: Rc<Cell<u64>>,
     timer_gen: Rc<Cell<u64>>,
 }
 
@@ -62,7 +62,7 @@ impl PricePanel {
             window,
             card,
             last_request_id: Cell::new(0),
-            dismissed_up_to: Cell::new(0),
+            dismissed_up_to: Rc::new(Cell::new(0)),
             timer_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -90,7 +90,9 @@ impl PricePanel {
         self.card.append(&loading);
 
         self.append_mods(item, 6);
-        self.present_at(request_id, placement, opacity, auto_hide_secs);
+        // Do not start auto-hide countdown while still loading; start it once ShowPrice/ShowError arrives.
+        let _ = auto_hide_secs;
+        self.present_at(request_id, placement, opacity, 0);
     }
 
     pub fn show_price(
@@ -113,10 +115,16 @@ impl PricePanel {
 
         // Hero price row
         let price_row = GtkBox::new(Orientation::Horizontal, 8);
-        let main_text = if price.total_listings == 0 && price.median == 0.0 {
+        let main_text = if price.unpriced {
+            "No usable prices".to_string()
+        } else if price.total_listings == 0 {
             "No listings".to_string()
         } else {
-            format!("{} {}", format_num(price.median), short_currency(&price.currency))
+            format!(
+                "{} {}",
+                format_num(price.median),
+                short_currency(&price.currency)
+            )
         };
         let main_lbl = Label::new(Some(&main_text));
         main_lbl.set_xalign(0.0);
@@ -139,7 +147,7 @@ impl PricePanel {
         // Sub-line: min / mean / count / stack total
         let mut sub_parts = Vec::new();
         if price.total_listings > 0 {
-            if (price.min - price.median).abs() > 0.01 {
+            if !price.unpriced && (price.min - price.median).abs() > 0.01 {
                 sub_parts.push(format!(
                     "min {} {}",
                     format_num(price.min),
@@ -240,14 +248,23 @@ impl PricePanel {
 
     /// Real unmap: removes the OVERLAY layer surface from Hyprland's active layers
     /// so solitary/direct-scanout/tearing paths are not blocked while hidden.
+    /// A delayed Hide (`up_to_request_id < last_request_id`) updates the dismissal watermark
+    /// without hiding a newer active card or cancelling its timer.
     pub fn hide(&self, up_to_request_id: u64) {
-        let cutoff = self.last_request_id.get().max(up_to_request_id);
-        if cutoff > self.dismissed_up_to.get() {
-            self.dismissed_up_to.set(cutoff);
+        if up_to_request_id > self.dismissed_up_to.get() {
+            self.dismissed_up_to.set(up_to_request_id);
+        }
+        if self.last_request_id.get() > up_to_request_id {
+            debug!(
+                up_to_request_id,
+                current = self.last_request_id.get(),
+                "ignoring delayed Hide for older request"
+            );
+            return;
         }
         self.timer_gen.set(self.timer_gen.get().wrapping_add(1));
         if self.window.is_visible() {
-            debug!(cutoff, "unmapping poe-overlay layer surface");
+            debug!(up_to_request_id, "unmapping poe-overlay layer surface");
             self.window.set_visible(false);
         }
     }
@@ -426,11 +443,17 @@ impl PricePanel {
         self.timer_gen.set(next_gen);
         if auto_hide_secs > 0 {
             let gen_ref = self.timer_gen.clone();
+            let dismissed_ref = self.dismissed_up_to.clone();
             let win = self.window.clone();
             glib::timeout_add_local_once(Duration::from_secs(auto_hide_secs), move || {
-                if gen_ref.get() == next_gen && win.is_visible() {
-                    debug!("auto-hiding poe-overlay layer surface");
-                    win.set_visible(false);
+                if gen_ref.get() == next_gen {
+                    if request_id > dismissed_ref.get() {
+                        dismissed_ref.set(request_id);
+                    }
+                    if win.is_visible() {
+                        debug!(request_id, "auto-hiding poe-overlay layer surface");
+                        win.set_visible(false);
+                    }
                 }
             });
         }

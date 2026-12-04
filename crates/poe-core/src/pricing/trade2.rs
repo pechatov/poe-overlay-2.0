@@ -1,8 +1,8 @@
 use crate::config::{Config, SearchMode};
 use crate::item::{ItemKind, ItemRarity, ModKind, ModLine, ParsedItem};
 use crate::pricing::ninja::url_encode;
-use crate::pricing::{Listing, PriceResult, PriceSource, summarize_prices};
-use crate::ratelimit::RateLimiter;
+use crate::pricing::{Listing, PriceResult, PriceSource, PricingError, summarize_prices};
+use crate::ratelimit::{RateLimiter, RequestCancel};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 const TRADE2_BASE: &str = "https://www.pathofexile.com/api/trade2";
 
@@ -61,20 +61,31 @@ impl Trade2Pricer {
         league: &str,
         config: &Config,
         mode: SearchMode,
+        cancel: &RequestCancel,
     ) -> Result<PriceResult> {
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
+
         let stats_map = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
             && !item.mods.is_empty()
         {
-            self.load_or_fetch_stats().await.unwrap_or_default()
+            // Propagate errors (instead of silently falling back to an empty index) so transient
+            // `/data/stats` timeouts or 429s are never cached as "No listings".
+            self.load_or_fetch_stats(cancel).await?
         } else {
             HashMap::new()
         };
+
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
 
         let built = build_search_query(item, &stats_map, config, mode);
         if !built.has_comparability {
             return Ok(PriceResult {
                 source: PriceSource::Trade2,
-                currency: "exalted".into(),
+                currency: String::new(),
                 min: 0.0,
                 median: 0.0,
                 mean: 0.0,
@@ -84,6 +95,7 @@ impl Trade2Pricer {
                 trade_url: None,
                 mode_used: format!("{mode:?}").to_ascii_lowercase(),
                 cached: false,
+                unpriced: true,
                 note: Some(
                     "Insufficient comparable stats/filters for reliable price estimate".into(),
                 ),
@@ -91,7 +103,7 @@ impl Trade2Pricer {
         }
 
         let mut search = self
-            .execute_search(league, &config.realm, &built.payload)
+            .execute_search(league, &config.realm, &built.payload, cancel)
             .await?;
 
         let mut mode_used = match mode {
@@ -100,21 +112,30 @@ impl Trade2Pricer {
         };
 
         // Auto-widen if Narrow produced too few listings on a Rare item.
-        if mode == SearchMode::Narrow
+        if !cancel.is_cancelled()
+            && mode == SearchMode::Narrow
             && item.rarity == ItemRarity::Rare
             && search.result.len() < config.pricing.min_listings_before_widen
             && built.matched_mods > 0
         {
             let wide = build_search_query(item, &stats_map, config, SearchMode::Wide);
-            if wide.has_comparability
-                && let Ok(wide_res) = self
-                    .execute_search(league, &config.realm, &wide.payload)
+            if wide.has_comparability {
+                match self
+                    .execute_search(league, &config.realm, &wide.payload, cancel)
                     .await
-                && wide_res.result.len() > search.result.len()
-            {
-                search = wide_res;
-                mode_used = format!("auto-wide ({} mods)", wide.matched_mods);
+                {
+                    Ok(wide_res) if wide_res.result.len() > search.result.len() => {
+                        search = wide_res;
+                        mode_used = format!("auto-wide ({} mods)", wide.matched_mods);
+                    }
+                    Err(e) if e.is::<PricingError>() => return Err(e),
+                    _ => {}
+                }
             }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
         }
 
         let trade_url = Some(format!(
@@ -127,7 +148,7 @@ impl Trade2Pricer {
         if search.result.is_empty() {
             return Ok(PriceResult {
                 source: PriceSource::Trade2,
-                currency: "exalted".into(),
+                currency: String::new(),
                 min: 0.0,
                 median: 0.0,
                 mean: 0.0,
@@ -137,6 +158,7 @@ impl Trade2Pricer {
                 trade_url,
                 mode_used,
                 cached: false,
+                unpriced: false,
                 note: Some("No matching listings found".into()),
             });
         }
@@ -149,7 +171,7 @@ impl Trade2Pricer {
             .map(String::as_str)
             .collect();
         let listings = self
-            .fetch_listings(&ids, &search.id, &config.realm)
+            .fetch_listings(&ids, &search.id, &config.realm, cancel)
             .await?;
 
         let mut by_currency: HashMap<String, Vec<f64>> = HashMap::new();
@@ -162,10 +184,26 @@ impl Trade2Pricer {
             }
         }
 
-        let (currency, amounts) = by_currency
+        let Some((currency, amounts)) = by_currency
             .into_iter()
             .max_by_key(|(_, vals)| vals.len())
-            .unwrap_or_else(|| ("exalted".to_string(), vec![]));
+        else {
+            return Ok(PriceResult {
+                source: PriceSource::Trade2,
+                currency: String::new(),
+                min: 0.0,
+                median: 0.0,
+                mean: 0.0,
+                total_listings: search.total,
+                listings,
+                stack_total: None,
+                trade_url,
+                mode_used,
+                cached: false,
+                unpriced: true,
+                note: Some("Listings found, but none have usable buyout prices".into()),
+            });
+        };
 
         let (min, median, mean) = summarize_prices(amounts);
 
@@ -181,6 +219,7 @@ impl Trade2Pricer {
             trade_url,
             mode_used,
             cached: false,
+            unpriced: false,
             note: None,
         })
     }
@@ -190,8 +229,16 @@ impl Trade2Pricer {
         league: &str,
         realm: &str,
         payload: &Value,
+        cancel: &RequestCancel,
     ) -> Result<TradeSearchResponse> {
-        let permit = self.rate_limiter.acquire("trade2_search").await;
+        let Some(permit) = self
+            .rate_limiter
+            .acquire_cancellable("trade2_search", cancel)
+            .await
+        else {
+            return Err(PricingError::Cancelled.into());
+        };
+
         let url = format!(
             "{TRADE2_BASE}/search/{}/{}",
             url_encode(realm),
@@ -223,8 +270,16 @@ impl Trade2Pricer {
         ids: &[&str],
         query_id: &str,
         realm: &str,
+        cancel: &RequestCancel,
     ) -> Result<Vec<Listing>> {
-        let permit = self.rate_limiter.acquire("trade2_fetch").await;
+        let Some(permit) = self
+            .rate_limiter
+            .acquire_cancellable("trade2_fetch", cancel)
+            .await
+        else {
+            return Err(PricingError::Cancelled.into());
+        };
+
         let joined = ids.join(",");
         let url = format!(
             "{TRADE2_BASE}/fetch/{joined}?query={}&realm={}",
@@ -264,7 +319,11 @@ impl Trade2Pricer {
         Ok(listings)
     }
 
-    fn fresh_in_memory_stats(&self, now: u64, guard: &Option<StatIndexDisk>) -> Option<HashMap<String, String>> {
+    fn fresh_in_memory_stats(
+        &self,
+        now: u64,
+        guard: &Option<StatIndexDisk>,
+    ) -> Option<HashMap<String, String>> {
         guard.as_ref().and_then(|cached| {
             if now.saturating_sub(cached.fetched_at_unix) < self.stats_ttl_secs
                 && !cached.entries.is_empty()
@@ -276,28 +335,68 @@ impl Trade2Pricer {
         })
     }
 
-    async fn load_or_fetch_stats(&self) -> Result<HashMap<String, String>> {
+    async fn load_or_fetch_stats(&self, cancel: &RequestCancel) -> Result<HashMap<String, String>> {
         let now = now_unix();
+        let mut stale_fallback: Option<HashMap<String, String>> = None;
+
         {
             let guard = self.stats_index.read().await;
             if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
                 return Ok(mem);
+            }
+            if let Some(prev) = guard.as_ref()
+                && !prev.entries.is_empty()
+            {
+                stale_fallback = Some(prev.entries.clone());
             }
         }
 
         if self.stats_cache_path.exists()
             && let Ok(raw) = fs::read_to_string(&self.stats_cache_path)
             && let Ok(disk) = serde_json::from_str::<StatIndexDisk>(&raw)
-            && now.saturating_sub(disk.fetched_at_unix) < self.stats_ttl_secs
             && !disk.entries.is_empty()
         {
-            let entries = disk.entries.clone();
-            *self.stats_index.write().await = Some(disk);
-            return Ok(entries);
+            if now.saturating_sub(disk.fetched_at_unix) < self.stats_ttl_secs {
+                let entries = disk.entries.clone();
+                *self.stats_index.write().await = Some(disk);
+                return Ok(entries);
+            }
+            if stale_fallback.is_none() {
+                stale_fallback = Some(disk.entries);
+            }
         }
 
-        // Route metadata request through shared RateLimiter so Retry-After / 429 are respected.
-        let permit = self.rate_limiter.acquire("trade2_data").await;
+        let fetch_res = self.fetch_stats_remote(now, cancel).await;
+        match fetch_res {
+            Ok(entries) => Ok(entries),
+            Err(e) if e.is::<PricingError>() => Err(e),
+            Err(e) => {
+                if let Some(fallback) = stale_fallback {
+                    warn!(
+                        error = %e,
+                        "failed to refresh trade2 data/stats; reusing stale cached stat index"
+                    );
+                    Ok(fallback)
+                } else {
+                    Err(e).context("trade2 stat definitions unavailable")
+                }
+            }
+        }
+    }
+
+    async fn fetch_stats_remote(
+        &self,
+        now: u64,
+        cancel: &RequestCancel,
+    ) -> Result<HashMap<String, String>> {
+        let Some(permit) = self
+            .rate_limiter
+            .acquire_cancellable("trade2_data", cancel)
+            .await
+        else {
+            return Err(PricingError::Cancelled.into());
+        };
+
         info!("fetching trade2 stat definitions");
         let url = format!("{TRADE2_BASE}/data/stats");
         let resp = self.http.get(&url).send().await?;
@@ -326,7 +425,9 @@ impl Trade2Pricer {
             entries: entries.clone(),
         };
         if let Ok(json_str) = serde_json::to_string(&disk) {
-            let tmp = self.stats_cache_path.with_extension("json.tmp");
+            let tmp = self
+                .stats_cache_path
+                .with_extension(format!("json.{}.tmp", std::process::id()));
             if fs::write(&tmp, json_str).is_ok() {
                 let _ = fs::rename(&tmp, &self.stats_cache_path);
             }
@@ -341,8 +442,15 @@ pub async fn discover_active_league(
     http: &Client,
     rate_limiter: &RateLimiter,
     realm: &str,
+    cancel: &RequestCancel,
 ) -> Result<String> {
-    let permit = rate_limiter.acquire("trade2_data").await;
+    let Some(permit) = rate_limiter
+        .acquire_cancellable("trade2_data", cancel)
+        .await
+    else {
+        return Err(PricingError::Cancelled.into());
+    };
+
     let url = format!("{TRADE2_BASE}/data/leagues");
     let resp = http.get(&url).send().await?;
     let status = resp.status();
@@ -450,18 +558,14 @@ fn build_search_query(
             } else if mode == SearchMode::Narrow && item.base_type_exact {
                 query.insert("type".into(), json!(item.base_type));
                 has_base_or_name = true;
-            } else {
-                // Wide mode (or Magic item with unresolved base): restrict by item slot category
-                // so a Ring is never compared against Body Armours or Weapons.
-                if let Some(cat) = category {
-                    filters.insert(
-                        "type_filters".into(),
-                        json!({ "filters": { "category": { "option": cat } } }),
-                    );
-                } else if item.base_type_exact {
-                    query.insert("type".into(), json!(item.base_type));
-                    has_base_or_name = true;
-                }
+            } else if let Some(cat) = category {
+                filters.insert(
+                    "type_filters".into(),
+                    json!({ "filters": { "category": { "option": cat } } }),
+                );
+            } else if item.base_type_exact {
+                query.insert("type".into(), json!(item.base_type));
+                has_base_or_name = true;
             }
         }
     }
@@ -512,21 +616,34 @@ fn build_search_query(
         );
     }
 
-    let mut has_dps_filter = false;
     if let Some(tier) = item.waystone_tier {
         filters.insert(
             "map_filters".into(),
             json!({ "filters": { "map_tier": { "min": tier, "max": tier } } }),
         );
     }
+
+    // Build `misc_filters` combining `gem_level` and `corrupted` without overwriting each other.
+    let mut misc_inner = serde_json::Map::new();
     if let Some(glvl) = item.gem_level
         && item.kind == ItemKind::Gem
     {
-        filters.insert(
-            "misc_filters".into(),
-            json!({ "filters": { "gem_level": { "min": glvl } } }),
+        misc_inner.insert("gem_level".into(), json!({ "min": glvl }));
+    }
+    if !item.kind.is_commodity() && item.rarity != ItemRarity::Currency {
+        misc_inner.insert(
+            "corrupted".into(),
+            json!({ "option": if item.corrupted { "true" } else { "false" } }),
         );
     }
+    if !misc_inner.is_empty() {
+        filters.insert(
+            "misc_filters".into(),
+            json!({ "filters": Value::Object(misc_inner) }),
+        );
+    }
+
+    let mut has_dps_filter = false;
     if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
         && let Some(dps) = item.stats.dps
         && dps >= 150.0
@@ -546,8 +663,6 @@ fn build_search_query(
         query.insert("filters".into(), Value::Object(filters));
     }
 
-    // For Rare/Magic non-Waystone gear, require at least one matched stat or DPS filter
-    // AND a slot/base constraint so we never return prices of unrelated items.
     let has_slot_constraint = has_base_or_name || category.is_some();
     let has_comparability = match item.rarity {
         ItemRarity::Rare | ItemRarity::Magic if item.kind != ItemKind::Waystone => {
@@ -725,6 +840,10 @@ Item Level: 82
             built.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
             85.0
         );
+        assert_eq!(
+            built.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
     }
 
     #[test]
@@ -753,6 +872,40 @@ Item Level: 82
         assert_eq!(
             built.payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
             "accessory.ring"
+        );
+    }
+
+    #[test]
+    fn gem_query_preserves_both_gem_level_and_corrupted_state() {
+        let raw_clean = r#"Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 20
+Quality: +20%"#;
+        let clean = parse_item(raw_clean).unwrap();
+        let cfg = Config::default();
+        let built_clean = build_search_query(&clean, &HashMap::new(), &cfg, SearchMode::Narrow);
+        assert_eq!(
+            built_clean.payload["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
+            20
+        );
+        assert_eq!(
+            built_clean.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
+
+        let raw_corrupted = format!("{raw_clean}\n--------\nCorrupted");
+        let corrupted = parse_item(&raw_corrupted).unwrap();
+        let built_corrupted =
+            build_search_query(&corrupted, &HashMap::new(), &cfg, SearchMode::Narrow);
+        assert_eq!(
+            built_corrupted.payload["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
+            20
+        );
+        assert_eq!(
+            built_corrupted.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "true"
         );
     }
 
@@ -787,7 +940,10 @@ Item Level: 82
             60,
         );
         let mut entries = HashMap::new();
-        entries.insert("explicit::+# to maximum life".into(), "explicit.stat_1".into());
+        entries.insert(
+            "explicit::+# to maximum life".into(),
+            "explicit.stat_1".into(),
+        );
 
         let fresh = Some(StatIndexDisk {
             fetched_at_unix: 1000,

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -7,22 +8,42 @@ use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, warn};
 
-/// Tracks Wayland clipboard selection events via `wl-paste --watch`.
-/// Increments `seq` on every compositor selection event—even when the user copies
-/// the exact same item twice in a row.
+/// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection event.
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardEvent {
+    pub seq: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClipboardFrame {
+    pub text: String,
+}
+
+/// Tracks Wayland clipboard selection events via `wl-paste --watch <exe> clip-frame`,
+/// binding each monotonic `seq` to the exact UTF-8 payload delivered by that selection event.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
-    rx: watch::Receiver<u64>,
+    rx: watch::Receiver<ClipboardEvent>,
 }
 
 impl ClipboardWatcher {
     pub fn spawn() -> Self {
-        let (tx, rx) = watch::channel(0u64);
+        let (tx, rx) = watch::channel(ClipboardEvent::default());
         tokio::spawn(async move {
             let mut seq = 0u64;
+            let exe = std::env::current_exe().ok();
+
             loop {
-                let child = Command::new("wl-paste")
-                    .args(["--type", "text/plain", "--watch", "printf", "1\\n"])
+                let mut cmd = Command::new("wl-paste");
+                cmd.args(["--type", "text/plain", "--watch"]);
+                if let Some(ref exe_path) = exe {
+                    cmd.arg(exe_path).arg("clip-frame");
+                } else {
+                    cmd.args(["printf", "1\\n"]);
+                }
+
+                let child = cmd
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true)
@@ -39,10 +60,14 @@ impl ClipboardWatcher {
 
                 if let Some(stdout) = child.stdout.take() {
                     let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(_line)) = lines.next_line().await {
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let text = match serde_json::from_str::<ClipboardFrame>(&line) {
+                            Ok(frame) => frame.text,
+                            Err(_) => String::new(),
+                        };
                         seq = seq.saturating_add(1);
-                        let _ = tx.send(seq);
-                        debug!(seq, "clipboard selection updated");
+                        let _ = tx.send(ClipboardEvent { seq, text });
+                        debug!(seq, "clipboard selection captured atomically");
                     }
                 }
 
@@ -55,26 +80,35 @@ impl ClipboardWatcher {
     }
 
     pub fn current_seq(&self) -> u64 {
-        *self.rx.borrow()
+        self.rx.borrow().seq
     }
 
-    /// Wait until the clipboard selection sequence advances past `since_seq`.
-    pub async fn wait_for_change(&self, since_seq: u64, max_wait: Duration) -> bool {
+    /// Wait until a new selection event advances past `since_seq`, returning that event's
+    /// atomic `(seq, text)` snapshot.
+    pub async fn wait_for_event(
+        &self,
+        since_seq: u64,
+        max_wait: Duration,
+    ) -> Option<ClipboardEvent> {
         let mut rx = self.rx.clone();
-        if *rx.borrow_and_update() > since_seq {
-            return true;
+        {
+            let cur = rx.borrow_and_update().clone();
+            if cur.seq > since_seq {
+                return Some(cur);
+            }
         }
         let fut = async {
             loop {
                 if rx.changed().await.is_err() {
-                    return false;
+                    return None;
                 }
-                if *rx.borrow() > since_seq {
-                    return true;
+                let cur = rx.borrow().clone();
+                if cur.seq > since_seq {
+                    return Some(cur);
                 }
             }
         };
-        timeout(max_wait, fut).await.unwrap_or(false)
+        timeout(max_wait, fut).await.ok().flatten()
     }
 }
 
@@ -87,7 +121,6 @@ pub async fn read_clipboard_text() -> Result<String> {
         .context("failed to execute wl-paste")?;
 
     if !out.status.success() {
-        // Fallback without explicit MIME type (some XWayland apps advertise UTF8_STRING).
         let fallback = Command::new("wl-paste")
             .args(["--no-newline"])
             .output()

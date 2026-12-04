@@ -4,15 +4,22 @@ pub mod trade2;
 use crate::cache::PriceCache;
 use crate::config::{Config, SearchMode};
 use crate::item::ParsedItem;
-use crate::ratelimit::{RateLimitStatus, RateLimiter};
+use crate::ratelimit::{RateLimitStatus, RateLimiter, RequestCancel};
 use anyhow::Result;
 use reqwest::Client;
 use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+
+#[derive(Debug, Error)]
+pub enum PricingError {
+    #[error("price check cancelled")]
+    Cancelled,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +64,9 @@ pub struct PriceResult {
     pub trade_url: Option<String>,
     pub mode_used: String,
     pub cached: bool,
+    /// True when no reliable numeric price could be computed (e.g. unpriced listings or insufficient filters).
+    #[serde(default)]
+    pub unpriced: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -76,6 +86,10 @@ pub struct PricingEngine {
 
 impl PricingEngine {
     pub fn new(config: Config) -> Result<Self> {
+        Self::new_with_limiter(config, Arc::new(RateLimiter::new()))
+    }
+
+    pub fn new_with_limiter(config: Config, rate_limiter: Arc<RateLimiter>) -> Result<Self> {
         let public_headers = build_public_headers(&config);
         let trade2_headers = build_trade2_headers(&config);
 
@@ -90,7 +104,6 @@ impl PricingEngine {
             .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
             .build()?;
 
-        let rate_limiter = Arc::new(RateLimiter::new());
         let cache = Arc::new(PriceCache::load(Config::cache_dir()));
         let ninja = ninja::CommodityPricer::new(public_http.clone());
         let trade2 = trade2::Trade2Pricer::new(
@@ -121,32 +134,46 @@ impl PricingEngine {
     }
 
     pub async fn active_league(&self) -> String {
+        self.active_league_cancellable(&RequestCancel::never())
+            .await
+            .unwrap_or_else(|_| "Standard".to_string())
+    }
+
+    pub async fn active_league_cancellable(&self, cancel: &RequestCancel) -> Result<String> {
         if !self.config.league.eq_ignore_ascii_case("auto") && !self.config.league.is_empty() {
-            return self.config.league.clone();
+            return Ok(self.config.league.clone());
         }
         if let Some(cached) = self.resolved_league.read().await.clone() {
-            return cached;
+            return Ok(cached);
+        }
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
         }
         if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
             *self.resolved_league.write().await = Some(league.clone());
-            return league;
+            return Ok(league);
+        }
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
         }
         match trade2::discover_active_league(
             &self.trade2_http,
             &self.rate_limiter,
             &self.config.realm,
+            cancel,
         )
         .await
         {
             Ok(league) => {
                 info!(league = %league, "auto-detected active PoE 2 league via trade2");
                 *self.resolved_league.write().await = Some(league.clone());
-                league
+                Ok(league)
             }
+            Err(e) if e.is::<PricingError>() => Err(e),
             Err(e) => {
                 warn!(error = %e, "failed to auto-detect league; falling back to Standard");
-                "Standard".to_string()
+                Ok("Standard".to_string())
             }
         }
     }
@@ -155,14 +182,20 @@ impl PricingEngine {
         &self,
         item: &ParsedItem,
         requested_mode: Option<SearchMode>,
+        cancel: &RequestCancel,
     ) -> Result<PriceResult> {
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
+
         let mode = requested_mode.unwrap_or(self.config.pricing.default_mode);
-        let league = self.active_league().await;
+        let league = self.active_league_cancellable(cancel).await?;
         let cache_key = format!("{}:{}:{:?}", league, item.hash, mode);
 
         if let Some(mut hit) = self.cache.get(&cache_key) {
             if let Some(stack) = item.stack_size
                 && stack > 1
+                && !hit.unpriced
             {
                 hit.stack_total = Some(round2(hit.median * (stack as f64)));
             }
@@ -174,31 +207,35 @@ impl PricingEngine {
                 Ok(Some(res)) => res,
                 Ok(None) => {
                     self.trade2
-                        .price_item(item, &league, &self.config, mode)
+                        .price_item(item, &league, &self.config, mode, cancel)
                         .await?
                 }
                 Err(e) => {
                     warn!(error = %e, item = %item.base_type, "commodity API lookup failed; falling back to trade2");
                     self.trade2
-                        .price_item(item, &league, &self.config, mode)
+                        .price_item(item, &league, &self.config, mode, cancel)
                         .await?
                 }
             }
         } else {
             self.trade2
-                .price_item(item, &league, &self.config, mode)
+                .price_item(item, &league, &self.config, mode, cancel)
                 .await?
         };
 
-        let ttl = if item.kind.is_commodity() {
-            self.config.cache.currency_ttl_secs
-        } else {
-            self.config.cache.gear_ttl_secs
-        };
-        self.cache.insert(cache_key, result.clone(), ttl);
+        // Never cache unpriced/indeterminate outcomes so transient issues don't poison the cache.
+        if !result.unpriced {
+            let ttl = if item.kind.is_commodity() {
+                self.config.cache.currency_ttl_secs
+            } else {
+                self.config.cache.gear_ttl_secs
+            };
+            self.cache.insert(cache_key, result.clone(), ttl);
+        }
 
         if let Some(stack) = item.stack_size
             && stack > 1
+            && !result.unpriced
         {
             result.stack_total = Some(round2(result.median * (stack as f64)));
         }

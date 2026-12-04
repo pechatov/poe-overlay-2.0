@@ -83,6 +83,7 @@ impl CommodityPricer {
             trade_url: None,
             mode_used: "commodity".into(),
             cached: false,
+            unpriced: false,
             note,
         }))
     }

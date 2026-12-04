@@ -3,7 +3,7 @@ mod daemon;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use poe_core::clipboard::read_clipboard_text;
+use poe_core::clipboard::{ClipboardFrame, read_clipboard_text};
 use poe_core::config::{Config, SearchMode};
 use poe_core::hypr;
 use poe_core::ipc::ClientRequest;
@@ -47,6 +47,9 @@ enum Commands {
     },
     /// Print Hyprland monitor, cursor, and placement diagnostics for the spike
     Spike,
+    /// Internal helper used by `wl-paste --watch` to emit one atomic JSON frame per clipboard event
+    #[command(hide = true)]
+    ClipFrame,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -149,6 +152,15 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Spike => run_spike_diagnostics().await,
+        Commands::ClipFrame => {
+            let mut limited = std::io::stdin().take(64 * 1024);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let frame = ClipboardFrame { text };
+            println!("{}", serde_json::to_string(&frame)?);
+            Ok(())
+        }
     }
 }
 

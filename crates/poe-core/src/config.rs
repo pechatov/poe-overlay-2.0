@@ -247,8 +247,20 @@ impl Config {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse TOML config at {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw).map_err(|e| {
+            // Never include `e.to_string()` or source snippets because they can echo `poesessid`.
+            let loc = e
+                .span()
+                .map(|span| line_col_of_offset(&raw, span.start))
+                .map(|(l, c)| format!(" at line {l}, column {c}"))
+                .unwrap_or_default();
+            anyhow::anyhow!(
+                "failed to parse TOML config at {}{}: {}",
+                path.display(),
+                loc,
+                e.message()
+            )
+        })?;
 
         if cfg
             .poesessid
@@ -347,6 +359,18 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn line_col_of_offset(text: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(text.len());
+    let prefix = &text[..text.floor_char_boundary(clamped)];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map(|s| s.chars().count() + 1)
+        .unwrap_or(1);
+    (line, col)
+}
+
 fn current_euid() -> Result<u32> {
     let status = fs::read_to_string("/proc/self/status")
         .context("failed to read /proc/self/status for euid")?;
@@ -383,6 +407,28 @@ mod tests {
         let link_path = base.join("evil-link");
         symlink(&priv_dir, &link_path).unwrap();
         assert!(ensure_private_dir(&link_path).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn toml_parse_error_does_not_leak_poesessid() {
+        let base = std::env::temp_dir().join(format!(
+            "poe-overlay-redact-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+        fs::write(&cfg_path, "poesessid = \"TOP_SECRET_SESS_999\n").unwrap();
+
+        let err = Config::load_from(&cfg_path).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains("TOP_SECRET_SESS_999"),
+            "secret leaked in parse error: {rendered}"
+        );
+        assert!(rendered.contains("line 1"));
 
         let _ = fs::remove_dir_all(&base);
     }

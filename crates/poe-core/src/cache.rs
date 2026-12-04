@@ -158,6 +158,7 @@ mod tests {
             mean: val,
             total_listings: Some(42),
             exchange_volume: None,
+            exchange_volume_currency: None,
             listings: vec![],
             stack_total: None,
             trade_url: None,

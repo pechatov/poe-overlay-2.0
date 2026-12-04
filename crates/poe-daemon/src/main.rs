@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use poe_core::clipboard::{ClipboardFrame, now_unix_ms, read_clipboard_text};
 use poe_core::config::{Config, SearchMode};
 use poe_core::hypr;
-use poe_core::ipc::ClientRequest;
+use poe_core::ipc::{ClientRequest, ClientResponse};
 use poe_core::item::parse_item;
 use std::io::Read;
 use std::time::Duration;
@@ -127,6 +127,10 @@ async fn main() -> Result<()> {
             };
             let resp = client::send_request(&req).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            if matches!(resp, ClientResponse::Error { .. }) {
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                std::process::exit(1);
+            }
             Ok(())
         }
         Commands::Parse { clipboard } => {

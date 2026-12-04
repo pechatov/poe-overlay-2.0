@@ -135,6 +135,7 @@ impl Trade2Pricer {
                 mean: 0.0,
                 total_listings: Some(0),
                 exchange_volume: None,
+                exchange_volume_currency: None,
                 listings: vec![],
                 stack_total: None,
                 trade_url: None,
@@ -230,6 +231,7 @@ impl Trade2Pricer {
                 mean: 0.0,
                 total_listings: Some(0),
                 exchange_volume: None,
+                exchange_volume_currency: None,
                 listings: vec![],
                 stack_total: None,
                 trade_url,
@@ -261,6 +263,7 @@ impl Trade2Pricer {
                 mean: 0.0,
                 total_listings: Some(search.total),
                 exchange_volume: None,
+                exchange_volume_currency: None,
                 listings,
                 stack_total: None,
                 trade_url,
@@ -288,6 +291,7 @@ impl Trade2Pricer {
             mean,
             total_listings: Some(search.total),
             exchange_volume: None,
+            exchange_volume_currency: None,
             listings,
             stack_total: None,
             trade_url,
@@ -382,18 +386,7 @@ impl Trade2Pricer {
             .await
             .context("failed to decode trade2 fetch JSON")?;
 
-        let mut listings = Vec::new();
-        for entry in parsed.result {
-            if let Some(price) = entry.listing.price {
-                listings.push(Listing {
-                    amount: price.amount,
-                    currency: price.currency,
-                    account: entry.listing.account.name,
-                    indexed: entry.listing.indexed,
-                });
-            }
-        }
-        Ok(listings)
+        Ok(extract_listings_from_fetch(parsed))
     }
 
     fn fresh_in_memory_stats(
@@ -783,6 +776,10 @@ fn build_search_query(
             "corrupted".into(),
             json!({ "option": if item.corrupted { "true" } else { "false" } }),
         );
+        misc_inner.insert(
+            "mirrored".into(),
+            json!({ "option": if item.mirrored { "true" } else { "false" } }),
+        );
     }
     if !misc_inner.is_empty() {
         filters.insert(
@@ -938,10 +935,25 @@ struct TradeSearchResponse {
     total: usize,
 }
 
+fn extract_listings_from_fetch(parsed: TradeFetchResponse) -> Vec<Listing> {
+    let mut listings = Vec::new();
+    for entry in parsed.result.into_iter().flatten() {
+        if let Some(price) = entry.listing.price {
+            listings.push(Listing {
+                amount: price.amount,
+                currency: price.currency,
+                account: entry.listing.account.name,
+                indexed: entry.listing.indexed,
+            });
+        }
+    }
+    listings
+}
+
 #[derive(Debug, Deserialize)]
 struct TradeFetchResponse {
     #[serde(default)]
-    result: Vec<TradeFetchEntry>,
+    result: Vec<Option<TradeFetchEntry>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1357,5 +1369,77 @@ Item Level: 82
         });
         assert!(pricer.fresh_in_memory_stats(1030, &fresh).is_some());
         assert!(pricer.fresh_in_memory_stats(1060, &fresh).is_none());
+    }
+
+    #[test]
+    fn fetch_response_skips_null_entries_and_keeps_valid_listings() {
+        let json_body = r#"{
+            "result": [
+                null,
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:00:00Z",
+                        "account": { "name": "exile_ok" },
+                        "price": { "amount": 15.0, "currency": "divine" }
+                    }
+                },
+                null
+            ]
+        }"#;
+        let parsed: TradeFetchResponse = serde_json::from_str(json_body).unwrap();
+        let listings = extract_listings_from_fetch(parsed);
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].amount, 15.0);
+        assert_eq!(listings[0].currency, "divine");
+        assert_eq!(listings[0].account, "exile_ok");
+    }
+
+    #[test]
+    fn mirrored_item_produces_distinct_trade2_query_from_unmirrored() {
+        let raw_normal = r#"Item Class: Rings
+Rarity: Rare
+Viper Loop
+Breach Ring
+--------
+Item Level: 82
+--------
++100 to maximum Life"#;
+        let raw_mirrored = r#"Item Class: Rings
+Rarity: Rare
+Viper Loop
+Breach Ring
+--------
+Item Level: 82
+--------
++100 to maximum Life
+--------
+Mirrored"#;
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "+# to maximum life"),
+            "explicit.stat_life".into(),
+        );
+        let cfg = Config::default();
+        let q_orig = build_search_query(
+            &parse_item(raw_normal).unwrap(),
+            &stats,
+            &cfg,
+            SearchMode::Narrow,
+        );
+        let q_mirrored = build_search_query(
+            &parse_item(raw_mirrored).unwrap(),
+            &stats,
+            &cfg,
+            SearchMode::Narrow,
+        );
+        assert_eq!(
+            q_orig.payload["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"],
+            "false"
+        );
+        assert_eq!(
+            q_mirrored.payload["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"],
+            "true"
+        );
+        assert_ne!(q_orig.payload, q_mirrored.payload);
     }
 }

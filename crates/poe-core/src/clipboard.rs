@@ -1,17 +1,21 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader as StdBufReader};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, info, warn};
 
 const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
-const INITIAL_SNAPSHOT_SETTLE: Duration = Duration::from_millis(120);
+const INITIAL_SNAPSHOT_PROBE_INTERVAL: Duration = Duration::from_millis(120);
+const LIST_TYPES_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
 /// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection change event.
@@ -105,22 +109,8 @@ impl ClipboardWatcher {
                     s.ready = false;
                 });
 
-                let mut cmd = Command::new("wl-paste");
-                cmd.args(["--type", "text/plain", "--watch"]);
-                if let Some(ref exe_path) = exe {
-                    cmd.arg(exe_path).arg("clip-frame");
-                } else {
-                    cmd.args(["printf", "1\\n"]);
-                }
-
-                let child = cmd
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn();
-
-                let mut child = match child {
-                    Ok(c) => c,
+                let mut watch_proc = match spawn_pdeathsig_wl_paste(exe.clone()) {
+                    Ok(p) => p,
                     Err(e) => {
                         warn!(error = %e, "wl-paste --watch failed to spawn; retrying in 2s");
                         tokio::select! {
@@ -130,59 +120,65 @@ impl ClipboardWatcher {
                     }
                 };
 
-                if let Some(stdout) = child.stdout.take() {
-                    let mut lines = BufReader::new(stdout).lines();
-
-                    // Consume and discard the initial snapshot emitted immediately on startup
-                    // (or mark ready after INITIAL_SNAPSHOT_SETTLE if the clipboard is empty).
+                // Confirm readiness ONLY via an explicit discarded initial frame OR an explicit
+                // `wl-paste --list-types` confirmation that no plain-text selection is offered.
+                // Never treat a bare timeout as proof that the clipboard is empty.
+                let mut initialized = false;
+                while !initialized {
                     tokio::select! {
                         biased;
                         _ = stop_rx.changed() => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            watch_proc.terminate();
                             state_tx.send_modify(|s| s.ready = false);
                             return;
                         }
-                        first = lines.next_line() => {
+                        first = watch_proc.line_rx.recv() => {
                             match first {
-                                Ok(Some(_initial)) => {
+                                Some(_initial) => {
                                     debug!(epoch, "discarded initial wl-paste --watch snapshot");
                                     state_tx.send_modify(|s| {
                                         s.epoch = epoch;
                                         s.ready = true;
                                     });
+                                    initialized = true;
                                 }
-                                Ok(None) | Err(_) => {
-                                    let _ = child.wait().await;
-                                    tokio::select! {
-                                        _ = stop_rx.changed() => break,
-                                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
-                                    }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep(INITIAL_SNAPSHOT_PROBE_INTERVAL) => {
+                            match probe_clipboard_plain_text_offer().await {
+                                ClipboardOfferProbe::NoPlainText => {
+                                    debug!(epoch, "wl-paste --watch ready (confirmed no text/plain clipboard offer)");
+                                    state_tx.send_modify(|s| {
+                                        s.epoch = epoch;
+                                        s.ready = true;
+                                    });
+                                    initialized = true;
+                                }
+                                ClipboardOfferProbe::HasPlainText => {
+                                    debug!(epoch, "text/plain clipboard offer present; awaiting initial snapshot frame");
+                                }
+                                ClipboardOfferProbe::Unknown => {
+                                    debug!(epoch, "clipboard MIME probe inconclusive; keeping watcher not-ready");
                                 }
                             }
                         }
-                        _ = tokio::time::sleep(INITIAL_SNAPSHOT_SETTLE) => {
-                            debug!(epoch, "wl-paste --watch ready (no initial text selection)");
-                            state_tx.send_modify(|s| {
-                                s.epoch = epoch;
-                                s.ready = true;
-                            });
-                        }
                     }
+                }
 
+                if initialized {
                     // All subsequent lines represent genuine selection change events.
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop_rx.changed() => {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
+                                watch_proc.terminate();
                                 state_tx.send_modify(|s| s.ready = false);
                                 return;
                             }
-                            line_res = lines.next_line() => {
-                                match line_res {
-                                    Ok(Some(line)) => {
+                            line_opt = watch_proc.line_rx.recv() => {
+                                match line_opt {
+                                    Some(line) => {
                                         let (triggered_unix_ms, text) =
                                             match serde_json::from_str::<ClipboardFrame>(&line) {
                                                 Ok(frame) => (frame.triggered_unix_ms, frame.text),
@@ -201,15 +197,15 @@ impl ClipboardWatcher {
                                         });
                                         debug!(epoch, seq, triggered_unix_ms, "clipboard change captured");
                                     }
-                                    Ok(None) | Err(_) => break,
+                                    None => break,
                                 }
                             }
                         }
                     }
                 }
 
+                watch_proc.terminate();
                 state_tx.send_modify(|s| s.ready = false);
-                let _ = child.wait().await;
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -360,6 +356,195 @@ async fn run_wl_paste_with_timeout(args: &[&str]) -> Result<String> {
         })?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOfferProbe {
+    HasPlainText,
+    NoPlainText,
+    Unknown,
+}
+
+fn classify_list_types_probe(success: bool, stdout: &str, stderr: &str) -> ClipboardOfferProbe {
+    if success {
+        let has_text = stdout.lines().any(|line| {
+            let t = line.trim().to_ascii_lowercase();
+            t == "text/plain"
+                || t.starts_with("text/plain;")
+                || t == "utf8_string"
+                || t == "text"
+                || t == "string"
+        });
+        if has_text {
+            ClipboardOfferProbe::HasPlainText
+        } else {
+            ClipboardOfferProbe::NoPlainText
+        }
+    } else {
+        let err = stderr.to_ascii_lowercase();
+        if err.contains("nothing is copied") || err.contains("no selection") {
+            ClipboardOfferProbe::NoPlainText
+        } else {
+            ClipboardOfferProbe::Unknown
+        }
+    }
+}
+
+/// Non-destructive MIME offer probe via `wl-paste --list-types` (never consumes one-shot data).
+async fn probe_clipboard_plain_text_offer() -> ClipboardOfferProbe {
+    let mut child = match Command::new("wl-paste")
+        .arg("--list-types")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ClipboardOfferProbe::Unknown,
+    };
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => return ClipboardOfferProbe::Unknown,
+    };
+    let mut stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => return ClipboardOfferProbe::Unknown,
+    };
+
+    let work = async move {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut limited_out = (&mut stdout).take(8192);
+        let mut limited_err = (&mut stderr).take(4096);
+        let (o, e, status) = tokio::join!(
+            limited_out.read_to_end(&mut out),
+            limited_err.read_to_end(&mut err),
+            child.wait()
+        );
+        if o.is_err() || e.is_err() {
+            return ClipboardOfferProbe::Unknown;
+        }
+        match status {
+            Ok(st) => classify_list_types_probe(
+                st.success(),
+                &String::from_utf8_lossy(&out),
+                &String::from_utf8_lossy(&err),
+            ),
+            Err(_) => ClipboardOfferProbe::Unknown,
+        }
+    };
+
+    timeout(LIST_TYPES_TIMEOUT, work)
+        .await
+        .unwrap_or(ClipboardOfferProbe::Unknown)
+}
+
+struct WatchedProcess {
+    line_rx: mpsc::UnboundedReceiver<String>,
+    child_pid: Arc<StdMutex<Option<libc::pid_t>>>,
+}
+
+impl WatchedProcess {
+    fn terminate(&self) {
+        // Hold the PID mutex across `kill` so the supervisor thread cannot reap the child
+        // (risking PID reuse) until the signal has been delivered.
+        let guard = self.child_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pid) = *guard {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+impl Drop for WatchedProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Spawn `wl-paste --type text/plain --watch` on a dedicated OS thread with Linux
+/// `PR_SET_PDEATHSIG(SIGTERM)`. Because the spawning OS thread stays alive for the child's
+/// full lifetime, `PR_SET_PDEATHSIG` will not fire early on thread-pool churn, and if the daemon
+/// crashes or receives `SIGKILL`, the kernel immediately terminates `wl-paste`.
+fn spawn_pdeathsig_wl_paste(exe: Option<PathBuf>) -> Result<WatchedProcess> {
+    let (line_tx, line_rx) = mpsc::unbounded_channel();
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let child_pid: Arc<StdMutex<Option<libc::pid_t>>> = Arc::new(StdMutex::new(None));
+    let child_pid_bg = child_pid.clone();
+
+    std::thread::Builder::new()
+        .name("poe-wl-paste-watch".into())
+        .spawn(move || {
+            let parent_pid = unsafe { libc::getpid() };
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--type", "text/plain", "--watch"]);
+            if let Some(ref exe_path) = exe {
+                cmd.arg(exe_path).arg("clip-frame");
+            } else {
+                cmd.args(["printf", "1\\n"]);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Close fork/prctl race window if the parent already died before prctl ran.
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(anyhow::Error::new(e)));
+                    return;
+                }
+            };
+
+            {
+                let mut guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(child.id() as libc::pid_t);
+            }
+            let _ = init_tx.send(Ok(()));
+
+            if let Some(stdout) = child.stdout.take() {
+                let reader = StdBufReader::new(stdout);
+                for line in reader.lines() {
+                    match line {
+                        Ok(l) => {
+                            if line_tx.send(l).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // Clear PID before reaping so `terminate()` can never signal a recycled PID.
+            {
+                let mut guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .context("failed to spawn wl-paste supervisor thread")?;
+
+    init_rx
+        .recv()
+        .context("wl-paste supervisor thread exited before spawn")??;
+
+    Ok(WatchedProcess { line_rx, child_pid })
+}
+
 pub type SharedClipboardWatcher = Arc<ClipboardWatcher>;
 
 #[cfg(test)]
@@ -416,5 +601,25 @@ mod tests {
             .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
+    }
+
+    #[test]
+    fn list_types_probe_distinguishes_text_offer_empty_and_error() {
+        assert_eq!(
+            classify_list_types_probe(true, "text/plain;charset=utf-8\nUTF8_STRING\n", ""),
+            ClipboardOfferProbe::HasPlainText
+        );
+        assert_eq!(
+            classify_list_types_probe(true, "image/png\n", ""),
+            ClipboardOfferProbe::NoPlainText
+        );
+        assert_eq!(
+            classify_list_types_probe(false, "", "Nothing is copied\n"),
+            ClipboardOfferProbe::NoPlainText
+        );
+        assert_eq!(
+            classify_list_types_probe(false, "", "Failed to connect to a compositor\n"),
+            ClipboardOfferProbe::Unknown
+        );
     }
 }

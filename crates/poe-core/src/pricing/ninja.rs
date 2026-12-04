@@ -1,5 +1,6 @@
 use crate::item::{ItemKind, ParsedItem};
-use crate::pricing::{PriceResult, PriceSource, round2};
+use crate::pricing::{PriceResult, PriceSource, PricingError, round2};
+use crate::ratelimit::RequestCancel;
 use anyhow::Result;
 use reqwest::Client;
 use serde::Deserialize;
@@ -43,9 +44,20 @@ impl CommodityPricer {
         }
     }
 
-    pub async fn lookup(&self, item: &ParsedItem, league: &str) -> Result<Option<PriceResult>> {
+    pub async fn lookup(
+        &self,
+        item: &ParsedItem,
+        league: &str,
+        cancel: &RequestCancel,
+    ) -> Result<Option<PriceResult>> {
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
         let categories = overview_types_for_kind(item.kind);
-        self.ensure_categories(league, categories).await;
+        self.ensure_categories(league, categories, cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
 
         let key = item.base_type.to_ascii_lowercase();
         let guard = self.snapshots.read().await;
@@ -86,6 +98,10 @@ impl CommodityPricer {
             (quote.primary_currency.clone(), quote.primary_value, note)
         };
 
+        let exchange_volume_currency = quote
+            .volume
+            .map(|_| quote.primary_currency.clone());
+
         Ok(Some(PriceResult {
             source: quote.source,
             currency,
@@ -94,6 +110,7 @@ impl CommodityPricer {
             mean: unit_price,
             total_listings: None,
             exchange_volume: quote.volume,
+            exchange_volume_currency,
             listings: vec![],
             stack_total: item.stack_size.map(|s| round2(unit_price * (s as f64))),
             trade_url: None,
@@ -105,7 +122,12 @@ impl CommodityPricer {
         }))
     }
 
-    async fn ensure_categories(&self, league: &str, categories: &[&str]) {
+    async fn ensure_categories(
+        &self,
+        league: &str,
+        categories: &[&str],
+        cancel: &RequestCancel,
+    ) -> Result<()> {
         let missing_or_stale: Vec<&str> = {
             let guard = self.snapshots.read().await;
             categories
@@ -120,10 +142,22 @@ impl CommodityPricer {
         };
 
         for cat in missing_or_stale {
-            if let Ok(items) = self.fetch_poe_ninja_exchange(league, cat).await {
+            if cancel.is_cancelled() {
+                return Err(PricingError::Cancelled.into());
+            }
+            let fetch_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+                res = self.fetch_poe_ninja_exchange(league, cat) => res,
+            };
+            if cancel.is_cancelled() {
+                return Err(PricingError::Cancelled.into());
+            }
+            if let Ok(items) = fetch_res {
                 self.replace_category_snapshot(league, cat, items).await;
             }
         }
+        Ok(())
     }
 
     async fn replace_category_snapshot(
@@ -288,6 +322,36 @@ fn overview_types_for_kind(kind: ItemKind) -> &'static [&'static str] {
     }
 }
 
+fn is_permanent_or_non_trade_softcore(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "standard"
+        || lower.starts_with("standard ")
+        || lower.contains("hardcore")
+        || lower.contains("ssf")
+        || lower.contains("ruthless")
+}
+
+fn select_active_softcore_league(leagues: &[PoeNinjaLeague]) -> Option<String> {
+    leagues
+        .iter()
+        .find(|l| {
+            l.indexed && !l.hardcore && !l.is_private && !is_permanent_or_non_trade_softcore(&l.name)
+        })
+        .or_else(|| {
+            leagues
+                .iter()
+                .find(|l| !l.hardcore && !l.is_private && !is_permanent_or_non_trade_softcore(&l.name))
+        })
+        .or_else(|| {
+            leagues
+                .iter()
+                .find(|l| l.indexed && !l.hardcore && !l.is_private)
+        })
+        .or_else(|| leagues.iter().find(|l| !l.hardcore && !l.is_private))
+        .or_else(|| leagues.first())
+        .map(|l| l.name.clone())
+}
+
 /// Discover active PoE 2 softcore trade league via `poe.ninja/poe2/api/data/index-state`.
 pub async fn discover_active_league_ninja(http: &Client) -> Result<String> {
     let url = "https://poe.ninja/poe2/api/data/index-state";
@@ -296,19 +360,8 @@ pub async fn discover_active_league_ninja(http: &Client) -> Result<String> {
         anyhow::bail!("poe.ninja index-state HTTP {}", resp.status());
     }
     let body: PoeNinjaIndexState = resp.json().await?;
-    let league = body
-        .economy_leagues
-        .iter()
-        .find(|l| l.indexed && !l.hardcore && !l.is_private)
-        .or_else(|| {
-            body.economy_leagues
-                .iter()
-                .find(|l| !l.hardcore && !l.is_private)
-        })
-        .or_else(|| body.economy_leagues.first());
-
-    match league {
-        Some(l) => Ok(l.name.clone()),
+    match select_active_softcore_league(&body.economy_leagues) {
+        Some(name) => Ok(name),
         None => anyhow::bail!("no economyLeagues returned by poe.ninja"),
     }
 }
@@ -474,9 +527,15 @@ mod tests {
 
         let raw = "Item Class: Stackable Currency\nRarity: Currency\nTransmutation Shard\n--------\nStack Size: 20/20";
         let item = crate::item::parse_item(raw).unwrap();
-        let res = pricer.lookup(&item, "Runes of Aldur").await.unwrap().unwrap();
+        let res = pricer
+            .lookup(&item, "Runes of Aldur", &RequestCancel::never())
+            .await
+            .unwrap()
+            .unwrap();
         assert!((res.median - 0.004).abs() < 1e-9);
         assert_eq!(res.stack_total, Some(0.08));
+        assert_eq!(res.currency, "exalted");
+        assert_eq!(res.exchange_volume_currency.as_deref(), Some("divine"));
     }
 
     #[tokio::test]
@@ -510,8 +569,54 @@ mod tests {
 
         let raw = "Item Class: Stackable Currency\nRarity: Currency\nMirror of Kalandra\n--------\nStack Size: 1/10";
         let item = crate::item::parse_item(raw).unwrap();
-        let res = pricer.lookup(&item, "Runes of Aldur").await.unwrap().unwrap();
+        let res = pricer
+            .lookup(&item, "Runes of Aldur", &RequestCancel::never())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(res.currency, "divine");
         assert_eq!(res.median, 250.0);
+        assert_eq!(res.exchange_volume_currency.as_deref(), Some("divine"));
+    }
+
+    #[test]
+    fn select_active_league_prefers_temporary_softcore_over_standard_first() {
+        let leagues = vec![
+            PoeNinjaLeague {
+                name: "Standard".into(),
+                hardcore: false,
+                indexed: true,
+                is_private: false,
+            },
+            PoeNinjaLeague {
+                name: "Hardcore".into(),
+                hardcore: true,
+                indexed: true,
+                is_private: false,
+            },
+            PoeNinjaLeague {
+                name: "Runes of Aldur".into(),
+                hardcore: false,
+                indexed: true,
+                is_private: false,
+            },
+        ];
+        assert_eq!(
+            select_active_softcore_league(&leagues).as_deref(),
+            Some("Runes of Aldur")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_commodity_lookup_aborts_immediately() {
+        let pricer = CommodityPricer::new(Client::new());
+        let (tx, rx) = tokio::sync::watch::channel(2u64);
+        let cancel = RequestCancel::new(1, rx);
+        let _ = tx;
+
+        let raw = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb";
+        let item = crate::item::parse_item(raw).unwrap();
+        let err = pricer.lookup(&item, "Runes of Aldur", &cancel).await.unwrap_err();
+        assert!(err.is::<PricingError>());
     }
 }

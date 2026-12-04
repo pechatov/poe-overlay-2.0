@@ -64,6 +64,10 @@ pub struct PriceResult {
     /// Reported exchange volume (e.g. from poe.ninja), kept distinct from listing counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_volume: Option<usize>,
+    /// Currency unit of `exchange_volume` (e.g. `core.primary` from poe.ninja), kept separate
+    /// from `currency` because displayed prices may be converted while volume stays in primary units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_volume_currency: Option<String>,
     pub listings: Vec<Listing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_total: Option<f64>,
@@ -262,13 +266,14 @@ impl PricingEngine {
         }
 
         let mut result = if item.kind.is_commodity() {
-            match self.ninja.lookup(item, &league).await {
+            match self.ninja.lookup(item, &league, cancel).await {
                 Ok(Some(res)) => res,
                 Ok(None) => {
                     self.trade2
                         .price_item(item, &league, &self.config, mode, cancel)
                         .await?
                 }
+                Err(e) if e.is::<PricingError>() => return Err(e),
                 Err(e) => {
                     warn!(error = %e, item = %item.base_type, "commodity API lookup failed; falling back to trade2");
                     self.trade2
@@ -281,6 +286,10 @@ impl PricingEngine {
                 .price_item(item, &league, &self.config, mode, cancel)
                 .await?
         };
+
+        if cancel.is_cancelled() {
+            return Err(PricingError::Cancelled.into());
+        }
 
         // Never cache unpriced or incomplete outcomes so transient issues don't poison the cache.
         if !result.unpriced && !result.skip_cache {

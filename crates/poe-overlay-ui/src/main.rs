@@ -314,6 +314,7 @@ Adds 24 to 48 Physical Damage
         mean: 4.2,
         total_listings: Some(18),
         exchange_volume: None,
+        exchange_volume_currency: None,
         listings: vec![
             Listing {
                 amount: 3.5,

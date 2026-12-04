@@ -164,7 +164,11 @@ impl PricePanel {
         } else if let Some(vol) = price.exchange_volume
             && vol > 0
         {
-            sub_parts.push(format!("vol {vol} div"));
+            if let Some(ref vol_cur) = price.exchange_volume_currency {
+                sub_parts.push(format!("vol {vol} {}", short_currency(vol_cur)));
+            } else {
+                sub_parts.push(format!("vol {vol}"));
+            }
         }
         if let Some(stack_total) = price.stack_total
             && let Some(stack) = item.stack_size

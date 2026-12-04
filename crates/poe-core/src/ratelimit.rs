@@ -107,6 +107,7 @@ struct BucketState {
 struct Bucket {
     gate: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<BucketState>>,
+    released: Arc<tokio::sync::Notify>,
 }
 
 impl Default for Bucket {
@@ -114,6 +115,7 @@ impl Default for Bucket {
         Self {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(BucketState::default())),
+            released: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -121,6 +123,7 @@ impl Default for Bucket {
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
     state: Arc<Mutex<BucketState>>,
+    released: Arc<tokio::sync::Notify>,
     dispatched: bool,
     settled: bool,
 }
@@ -135,38 +138,44 @@ impl RateLimitPermit {
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
-        let mut st = self.state.lock().unwrap();
-        st.in_flight = st.in_flight.saturating_sub(1);
-        apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
+        }
         self.settled = true;
+        self.released.notify_waiters();
     }
 }
 
 impl Drop for RateLimitPermit {
     fn drop(&mut self) {
         if !self.settled {
-            let mut st = self.state.lock().unwrap();
-            st.in_flight = st.in_flight.saturating_sub(1);
-            if self.dispatched {
-                // Request reached the network but no response headers arrived (timeout/reset):
-                // record an unconfirmed hit with its OWN expiration `now + period_secs` in every
-                // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over.
-                let now = Instant::now();
-                if st.rules.is_empty() {
-                    let until = now + Duration::from_secs(2);
-                    st.blocked_until = Some(match st.blocked_until {
-                        Some(prev) if prev > until => prev,
-                        _ => until,
-                    });
-                    st.recovering_from_backoff = true;
-                } else {
-                    for tracked in &mut st.rules {
-                        tracked.unconfirmed_expiries.retain(|&exp| exp > now);
-                        let exp = now + Duration::from_secs(tracked.rule.period_secs);
-                        tracked.unconfirmed_expiries.push(exp);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if self.dispatched {
+                    // Request reached the network but no response headers arrived (timeout/reset):
+                    // record an unconfirmed hit with its OWN expiration `now + period_secs` in every
+                    // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over.
+                    let now = Instant::now();
+                    if st.rules.is_empty() {
+                        let until = now + Duration::from_secs(2);
+                        st.blocked_until = Some(match st.blocked_until {
+                            Some(prev) if prev > until => prev,
+                            _ => until,
+                        });
+                        st.recovering_from_backoff = true;
+                    } else {
+                        for tracked in &mut st.rules {
+                            tracked.unconfirmed_expiries.retain(|&exp| exp > now);
+                            let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                            tracked.unconfirmed_expiries.push(exp);
+                        }
                     }
                 }
             }
+            self.released.notify_waiters();
         }
     }
 }
@@ -218,14 +227,14 @@ impl RateLimiter {
             if cancel.is_cancelled() {
                 return None;
             }
-            let delay = {
+            let (delay, notified) = {
                 let mut st = bucket.state.lock().unwrap();
                 match compute_delay(&st) {
-                    Some(d) if !d.is_zero() => Some(d),
+                    Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
                     _ => {
                         st.in_flight = st.in_flight.saturating_add(1);
                         st.last_acquired = Some(Instant::now());
-                        None
+                        (None, None)
                     }
                 }
             };
@@ -237,15 +246,18 @@ impl RateLimiter {
                         delay_ms = d.as_millis(),
                         "rate-limit backoff wait"
                     );
+                    let notified = notified.expect("notified created when delayed");
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return None,
+                        _ = notified => {}
                         _ = tokio::time::sleep(d) => {}
                     }
                 }
                 None => {
                     return Some(RateLimitPermit {
                         state: bucket.state.clone(),
+                        released: bucket.released.clone(),
                         dispatched: false,
                         settled: false,
                     });
@@ -603,9 +615,10 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
-                (None, None) => state
-                    .last_acquired
-                    .and_then(|acq| period.checked_sub(now.duration_since(acq))),
+                // Quota is saturated solely by currently in-flight permit(s): never allow
+                // another permit through just because `last_acquired` aged past `period`.
+                // Wait for a permit release notification (with a safety poll fallback).
+                (None, None) => Some(Duration::from_millis(120)),
             };
             if let Some(rem) = wait {
                 max_wait = max_wait.max(rem);
@@ -830,7 +843,8 @@ mod tests {
 
         let (t1, t2) = tokio::join!(
             async move {
-                let _p = rl1.acquire("trade2_test").await;
+                let mut p = rl1.acquire("trade2_test").await;
+                p.mark_dispatched();
                 let elapsed = start.elapsed();
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 elapsed
@@ -1105,5 +1119,47 @@ mod tests {
             "growth explained by request B itself must not release timed-out request A's quota"
         );
         assert_eq!(st.summary, "3/3 (10s)");
+    }
+
+    #[tokio::test]
+    async fn in_flight_permit_held_longer_than_window_still_blocks_second_acquire() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:1:10"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:1:0"),
+        );
+        rl.update_from_headers("trade2_inflight", &h, 200);
+
+        // Hold the sole permit longer than the 1s rule window.
+        let p1 = rl.acquire("trade2_inflight").await;
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+
+        assert!(
+            rl.status("trade2_inflight").throttled,
+            "held in-flight permit must remain throttled past window duration"
+        );
+
+        let rl_clone = rl.clone();
+        let second = tokio::spawn(async move { rl_clone.acquire("trade2_inflight").await });
+
+        // Give the waiter plenty of time to make sure it does NOT slip through while p1 is held.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !second.is_finished(),
+            "second acquire must wait until in-flight permit is released"
+        );
+
+        // Releasing p1 (not dispatched) wakes the waiter immediately.
+        drop(p1);
+        let p2 = tokio::time::timeout(Duration::from_millis(300), second)
+            .await
+            .expect("second acquire should succeed immediately after p1 releases")
+            .unwrap();
+        drop(p2);
     }
 }

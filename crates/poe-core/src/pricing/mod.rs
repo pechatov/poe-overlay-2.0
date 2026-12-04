@@ -392,7 +392,7 @@ pub fn pricing_cache_key(
     mode: SearchMode,
 ) -> String {
     format!(
-        "v2:{}:{}:{}:{:?}:{:.3}:{:.3}:{}:{}",
+        "v3:{}:{}:{}:{:?}:{}:{}:{}:{}",
         config.realm,
         league,
         item_hash,
@@ -501,6 +501,11 @@ mod tests {
         diff_factor.pricing.narrow_stat_factor = 0.95;
         let k3 = pricing_cache_key(&diff_factor, "Runes of Aldur", "abc", SearchMode::Narrow);
         assert_ne!(k1, k3);
+
+        let mut near_factor = base.clone();
+        near_factor.pricing.narrow_stat_factor = 0.8499;
+        let k_near = pricing_cache_key(&near_factor, "Runes of Aldur", "abc", SearchMode::Narrow);
+        assert_ne!(k1, k_near, "factors differing below 1e-3 must not share a cache key");
 
         let mut diff_max = base.clone();
         diff_max.pricing.max_listings = 5;

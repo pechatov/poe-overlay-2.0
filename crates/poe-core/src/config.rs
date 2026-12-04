@@ -53,7 +53,9 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyMode {
-    /// Inject Ctrl+C via `hyprctl dispatch sendshortcut` and wait for fresh clipboard selection.
+    /// Opt-in: inject Ctrl+C via `hyprctl dispatch sendshortcut` and wait for a fresh clipboard
+    /// selection. Best-effort only: Wayland cannot attribute a selection to its source, so a
+    /// clipboard manager re-publishing older text right after dispatch can be priced instead.
     SendShortcut,
     /// Read current clipboard directly (user presses Ctrl+C themselves).
     Manual,

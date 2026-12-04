@@ -2,7 +2,7 @@ use crate::config::{Config, SearchMode};
 use crate::item::{ItemKind, ItemRarity, ModKind, ModLine, ParsedItem};
 use crate::pricing::ninja::url_encode;
 use crate::pricing::{Listing, PriceResult, PriceSource, PricingError, summarize_prices};
-use crate::ratelimit::{RateLimiter, RequestCancel};
+use crate::ratelimit::{RateLimitPermit, RateLimiter, RequestCancel};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -563,19 +563,35 @@ pub async fn discover_active_league(
 
     let url = format!("{TRADE2_BASE}/data/leagues");
     permit.mark_dispatched();
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
-        res = http.get(&url).send() => res?,
-    };
-    let status = resp.status();
-    permit.finish_with_headers(resp.headers(), status.as_u16());
+    let (status, body) = send_detached(permit, http.get(&url), cancel).await?;
 
     if !status.is_success() {
         anyhow::bail!("trade2 data/leagues HTTP {}", status.as_u16());
     }
-    let parsed: TradeLeaguesResponse = resp.json().await?;
+    let parsed: TradeLeaguesResponse = serde_json::from_slice(&body)?;
     select_trade2_league(&parsed.result, realm)
+}
+
+/// Run an already-dispatched request in a detached task. Cancellation only stops waiting for the
+/// result; the task still records the response's rate-limit headers (e.g. `Retry-After` on 429),
+/// because GGG has counted the request once it was sent.
+async fn send_detached(
+    permit: RateLimitPermit,
+    request: reqwest::RequestBuilder,
+    cancel: &RequestCancel,
+) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    let task = tokio::spawn(async move {
+        let resp = request.send().await?;
+        let status = resp.status();
+        permit.finish_with_headers(resp.headers(), status.as_u16());
+        let body = resp.bytes().await?;
+        Ok::<_, anyhow::Error>((status, body.to_vec()))
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(PricingError::Cancelled.into()),
+        res = task => res.context("trade2 request task failed")?,
+    }
 }
 
 fn select_trade2_league(leagues: &[TradeLeagueEntry], realm: &str) -> Result<String> {
@@ -752,11 +768,12 @@ fn build_search_query(
                         first_val
                     };
                     let scaled = avg * factor;
-                    let min_val = if scaled >= 1.0 {
+                    let integral_roll = m.values.iter().all(|v| v.fract() == 0.0);
+                    // Fractional rolls (e.g. +1.5 crit) keep two decimals at any magnitude:
+                    // flooring 1.275 to 1 would admit rolls a third lower than the original.
+                    let min_val = if integral_roll && scaled >= 1.0 {
                         scaled.floor()
                     } else {
-                        // Preserve fractional numeric bounds (e.g. 0.5 * 0.85 -> 0.42) instead
-                        // of zeroing them out via `.floor() < 1.0`.
                         (scaled * 100.0).floor() / 100.0
                     };
                     if min_val > 0.0 {
@@ -1146,6 +1163,47 @@ mod tests {
     use super::*;
     use crate::item::parse_item;
 
+    #[tokio::test]
+    async fn cancelled_detached_request_still_records_retry_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let rl = RateLimiter::new();
+        let (gen_tx, gen_rx) = tokio::sync::watch::channel(1u64);
+        let cancel = RequestCancel::new(1, gen_rx);
+        let mut permit = rl.acquire_cancellable("trade2_data", &cancel).await.unwrap();
+        permit.mark_dispatched();
+
+        let request = Client::new().get(format!("http://{addr}/data/leagues"));
+        let pending = send_detached(permit, request, &cancel);
+        let cancel_soon = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            gen_tx.send(2).unwrap();
+        };
+        let (res, _) = tokio::join!(pending, cancel_soon);
+        assert!(res.unwrap_err().is::<PricingError>());
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let status = rl.status("trade2_data");
+        assert!(
+            status.throttled && status.wait_secs > 20,
+            "Retry-After from a cancelled in-flight request must still apply: {status:?}"
+        );
+    }
+
     #[test]
     fn builds_rare_ring_query_with_matched_stats() {
         let raw = r#"Item Class: Rings
@@ -1446,6 +1504,31 @@ Item Level: 80
         assert_eq!(
             narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
             0.42
+        );
+    }
+
+    #[test]
+    fn unique_narrow_keeps_fractional_precision_for_rolls_above_one() {
+        let raw = r#"Item Class: Rings
+Rarity: Unique
+Tiny Roll Ring
+Gold Ring
+--------
+Item Level: 80
+--------
++1.5 to Critical Hit Chance"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "+# to critical hit chance"),
+            "explicit.stat_crit_flat".into(),
+        );
+
+        let narrow = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        assert_eq!(narrow.matched_mods, 1);
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            1.27
         );
     }
 

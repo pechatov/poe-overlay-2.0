@@ -15,6 +15,9 @@ use tracing::{debug, info, warn};
 
 const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
 const SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(500);
+const WAYLAND_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for `disable()`/drop to wait for the subscriber thread before detaching it.
+const WATCHER_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 const OFFER_RECEIVE_TIMEOUT_MS: u64 = 1000;
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
@@ -73,6 +76,8 @@ struct WatcherControl {
     wake_write_fd: RawFd,
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Disconnects (or receives) when the subscriber thread exits.
+    done_rx: std::sync::mpsc::Receiver<()>,
 }
 
 impl WatcherControl {
@@ -102,11 +107,22 @@ impl Drop for WatcherControl {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.wake();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-        unsafe {
-            libc::close(self.wake_write_fd);
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
+        match self.done_rx.recv_timeout(WATCHER_STOP_TIMEOUT) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                unsafe {
+                    libc::close(self.wake_write_fd);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Never block reload/shutdown on a hung compositor. The detached thread exits on
+                // its own once a socket timeout fires and it observes `stop`; the write end stays
+                // open (leaked) so its poll on the wake pipe never spins on POLLHUP meanwhile.
+                warn!("Wayland clipboard subscriber did not stop in time; detaching thread");
+            }
         }
     }
 }
@@ -203,10 +219,12 @@ impl ClipboardWatcher {
         let capture_armed = self.capture_armed.clone();
         let stop_bg = stop.clone();
         let sync_queue_bg = sync_queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         let thread = match std::thread::Builder::new()
             .name("poe-wl-clipboard".into())
             .spawn(move || {
+                let _done = done_tx;
                 run_wayland_watcher_loop(
                     wake_read_fd,
                     stop_bg,
@@ -236,6 +254,7 @@ impl ClipboardWatcher {
             wake_write_fd,
             sync_queue,
             thread: Some(thread),
+            done_rx,
         });
         drop(guard);
 
@@ -419,6 +438,10 @@ fn run_wayland_session(
     let sock_path = resolve_wayland_socket_path()?;
     let mut stream = UnixStream::connect(&sock_path)
         .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
+    // A hung compositor must surface as an error (and a reconnect that re-checks `stop`) instead
+    // of blocking this thread forever inside `recv`/`write_all`.
+    stream.set_read_timeout(Some(WAYLAND_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(WAYLAND_IO_TIMEOUT))?;
     let sock_fd = stream.as_raw_fd();
 
     // 1. Request global registry and perform initial roundtrip to discover seat & data-control manager.
@@ -439,9 +462,16 @@ fn run_wayland_session(
         if stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        poll_readable_pair(sock_fd, wake_read_fd, 2000)?;
+        let (sock_readable, wake_ready) = poll_readable_pair(sock_fd, wake_read_fd, 2000)?;
+        if wake_ready {
+            // Queued sync requests are picked up at the top of the main event loop.
+            drain_wake_pipe(wake_read_fd);
+        }
         if stop.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if !sock_readable {
+            continue;
         }
         recv_into_buf(sock_fd, &mut read_buf)?;
         while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
@@ -526,6 +556,10 @@ fn run_wayland_session(
         }
 
         recv_into_buf(sock_fd, &mut read_buf)?;
+        // A detached (timed-out) subscriber must never publish over a newer one.
+        if stop.load(Ordering::SeqCst) || current_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(());
+        }
         while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
             if obj_id == WL_DISPLAY_ID && opcode == 0 {
                 let err_msg = parse_display_error(&payload);

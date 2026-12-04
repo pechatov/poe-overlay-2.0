@@ -65,6 +65,9 @@ pub struct PricePanel {
     dismissed_up_to: Rc<Cell<u64>>,
     current_monitor: RefCell<Option<gdk::Monitor>>,
     current_budget: Cell<CardLayoutBudget>,
+    /// Lines that may be dropped (newest first) when the measured card exceeds the monitor height.
+    /// Price, title and footer are never listed here, so they always stay visible.
+    optional_rows: RefCell<Vec<gtk4::Widget>>,
     timer_gen: Rc<Cell<u64>>,
 }
 
@@ -122,6 +125,7 @@ impl PricePanel {
             dismissed_up_to: Rc::new(Cell::new(0)),
             current_monitor: RefCell::new(None),
             current_budget: Cell::new(compute_card_budget(1920, 1080)),
+            optional_rows: RefCell::new(Vec::new()),
             timer_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -150,6 +154,7 @@ impl PricePanel {
         self.card.append(&loading);
 
         self.append_mods(item, budget.max_mods, budget.max_width_chars);
+        self.fit_card_to_budget(budget);
         // Do not start auto-hide countdown while still loading; start it once ShowPrice/ShowError arrives.
         let _ = auto_hide_secs;
         self.present_at(request_id, placement, target_mon, opacity, 0);
@@ -249,7 +254,7 @@ impl PricePanel {
 
         // Top listings (compact)
         if !price.listings.is_empty() && budget.max_listings > 0 {
-            self.append_sep();
+            self.append_optional_sep();
             for l in price.listings.iter().take(budget.max_listings) {
                 let text = format!(
                     "{:>6} {:<4}  {}",
@@ -260,7 +265,7 @@ impl PricePanel {
                 let lbl = Label::new(Some(&text));
                 lbl.set_xalign(0.0);
                 lbl.add_css_class("poe-listing-row");
-                self.card.append(&lbl);
+                self.append_optional(&lbl);
             }
         }
 
@@ -292,6 +297,7 @@ impl PricePanel {
         footer.add_css_class("poe-footer");
         self.card.append(&footer);
 
+        self.fit_card_to_budget(budget);
         self.present_at(request_id, placement, target_mon, opacity, auto_hide_secs);
     }
 
@@ -320,6 +326,8 @@ impl PricePanel {
 
         let err_lbl = Label::new(Some(message));
         configure_wrapping_label(&err_lbl, budget.max_width_chars);
+        err_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        err_lbl.set_lines(error_max_lines(budget.max_height));
         err_lbl.add_css_class("poe-error-text");
         self.card.append(&err_lbl);
 
@@ -387,6 +395,7 @@ impl PricePanel {
         while let Some(child) = self.card.first_child() {
             self.card.remove(&child);
         }
+        self.optional_rows.borrow_mut().clear();
         self.current_budget.set(budget);
         // Hard upper bounds enforced by ScrolledWindow; card uses preferred width <= max_content_width.
         self.scroller.set_min_content_width(budget.card_width);
@@ -475,7 +484,7 @@ impl PricePanel {
             if item.corrupted {
                 meta_lbl.add_css_class("poe-corrupted");
             }
-            self.card.append(&meta_lbl);
+            self.append_optional(&meta_lbl);
         }
     }
 
@@ -483,7 +492,7 @@ impl PricePanel {
         if item.mods.is_empty() || max_mods == 0 {
             return;
         }
-        self.append_sep();
+        self.append_optional_sep();
         for m in item.mods.iter().take(max_mods) {
             let prefix = match (&m.tier, m.kind) {
                 (Some(t), _) => format!("[{t}] "),
@@ -502,13 +511,13 @@ impl PricePanel {
                 ModKind::Fractured => lbl.add_css_class("poe-mod-fractured"),
                 _ => {}
             }
-            self.card.append(&lbl);
+            self.append_optional(&lbl);
         }
         if item.mods.len() > max_mods {
             let more = Label::new(Some(&format!("+{} more mods", item.mods.len() - max_mods)));
             more.set_xalign(0.0);
             more.add_css_class("poe-meta");
-            self.card.append(&more);
+            self.append_optional(&more);
         }
     }
 
@@ -516,6 +525,35 @@ impl PricePanel {
         let sep = Separator::new(Orientation::Horizontal);
         sep.add_css_class("poe-sep");
         self.card.append(&sep);
+    }
+
+    fn append_optional_sep(&self) {
+        let sep = Separator::new(Orientation::Horizontal);
+        sep.add_css_class("poe-sep");
+        self.append_optional(&sep);
+    }
+
+    fn append_optional(&self, widget: &impl IsA<gtk4::Widget>) {
+        self.card.append(widget);
+        self.optional_rows
+            .borrow_mut()
+            .push(widget.clone().upcast());
+    }
+
+    /// Wrapped lines and font scaling make row-count budgets approximate, and the click-through
+    /// overlay cannot be scrolled, so drop optional rows until the measured card fits.
+    fn fit_card_to_budget(&self, budget: CardLayoutBudget) {
+        loop {
+            let (_, nat_h, _, _) = self.card.measure(Orientation::Vertical, budget.card_width);
+            if nat_h <= budget.max_height {
+                return;
+            }
+            let Some(row) = self.optional_rows.borrow_mut().pop() else {
+                debug!(nat_h, max_h = budget.max_height, "card exceeds monitor even without optional rows");
+                return;
+            };
+            self.card.remove(&row);
+        }
     }
 
     fn present_at(
@@ -620,6 +658,12 @@ impl PricePanel {
             req_top.clamp(EDGE_PAD, max_top),
         )
     }
+}
+
+/// Line cap for error text so the title and message never overflow a short monitor
+/// (~70 px of card chrome, ~18 px per wrapped line).
+fn error_max_lines(max_height: i32) -> i32 {
+    ((max_height - 70) / 18).clamp(2, 20)
 }
 
 /// Configure a wrapping label so even long unbroken tokens (e.g. URLs in ShowError) break at
@@ -739,6 +783,9 @@ mod tests {
         assert!(small.compact);
         assert!(small.max_listings <= 2);
         assert!(small.max_mods <= 2);
+
+        assert_eq!(error_max_lines(small.max_height), 11);
+        assert_eq!(error_max_lines(100), 2);
 
         let ultrawide = compute_card_budget(2752, 1152);
         assert_eq!(ultrawide.card_width, 360);

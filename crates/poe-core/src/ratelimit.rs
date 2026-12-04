@@ -708,10 +708,26 @@ fn apply_headers_to_state(
         next_rules.push(tracked);
     }
 
-    // Preserve any previously known rules whose scope was omitted from this response (e.g. partial
-    // headers or 503 without X-Rate-Limit-*), adding an unconfirmed hit with its own expiry.
+    // Preserve previously known rules this response did not report (omitted scope, 503 without
+    // X-Rate-Limit-*, or a partial header listing only some windows of a scope), adding an
+    // unconfirmed hit with its own expiry. A rule missing from a reported scope is dropped only
+    // once its window is idle, so a still-exhausted 60s window can't be reset by a 10s-only header.
     for prev in &state.rules {
-        if !reported_scopes.contains(&prev.rule.scope) {
+        let reported = next_rules.iter().any(|t| {
+            t.rule.scope == prev.rule.scope
+                && t.rule.max_hits == prev.rule.max_hits
+                && t.rule.period_secs == prev.rule.period_secs
+        });
+        if reported {
+            continue;
+        }
+        let period = Duration::from_secs(prev.rule.period_secs);
+        let window_active = prev
+            .observations
+            .iter()
+            .any(|o| now.duration_since(o.observed_at) < period)
+            || prev.unconfirmed_expiries.iter().any(|&exp| exp > now);
+        if !reported_scopes.contains(&prev.rule.scope) || window_active {
             let mut kept = prev.clone();
             kept.unconfirmed_expiries.retain(|&exp| exp > now);
             if was_dispatched {
@@ -928,12 +944,22 @@ pub fn parse_ggg_rate_limit_scoped(
     state_hdr: &str,
 ) -> Vec<RateLimitRule> {
     let limits: Vec<&str> = limit_hdr.split(',').map(str::trim).collect();
-    let states: Vec<&str> = state_hdr.split(',').map(str::trim).collect();
+    let states: Vec<Vec<&str>> = state_hdr
+        .split(',')
+        .map(|st| st.trim().split(':').collect())
+        .collect();
     let mut out = Vec::new();
 
-    for (lim, st) in limits.iter().zip(states.iter()) {
+    // Pair each limit with the state entry for the SAME window length rather than by position,
+    // so a partial or reordered state header can never attach hits to the wrong window.
+    for lim in &limits {
         let l: Vec<&str> = lim.split(':').collect();
-        let s: Vec<&str> = st.split(':').collect();
+        let Some(s) = l
+            .get(1)
+            .and_then(|period| states.iter().find(|s| s.len() == 3 && s[1] == *period))
+        else {
+            continue;
+        };
         if l.len() == 3
             && s.len() == 3
             && let (
@@ -1565,6 +1591,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limit_and_state_pairs_match_by_window_length_not_position() {
+        let rules = parse_ggg_rate_limit("5:10:60,15:60:300", "7:60:0,4:10:0");
+        assert_eq!(rules.len(), 2);
+        let short = rules.iter().find(|r| r.period_secs == 10).unwrap();
+        let long = rules.iter().find(|r| r.period_secs == 60).unwrap();
+        assert_eq!((short.max_hits, short.current_hits), (5, 4));
+        assert_eq!((long.max_hits, long.current_hits), (15, 7));
+
+        let partial = parse_ggg_rate_limit("5:10:60,15:60:300", "4:10:0");
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].period_secs, 10);
+    }
+
+    #[test]
+    fn partial_header_with_only_short_window_keeps_exhausted_long_window() {
+        let rl = RateLimiter::new();
+        let mut full = HeaderMap::new();
+        full.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60,15:60:300"),
+        );
+        full.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0,15:60:0"),
+        );
+        rl.update_from_headers("trade2_partial", &full, 200);
+        assert!(rl.status("trade2_partial").throttled);
+
+        let mut partial = HeaderMap::new();
+        partial.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        partial.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        rl.update_from_headers("trade2_partial", &partial, 200);
+        let status = rl.status("trade2_partial");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "10s-only header must not reset the exhausted 60s window: {status:?}"
+        );
     }
 
     fn ip_limit_headers(state: &'static str) -> HeaderMap {

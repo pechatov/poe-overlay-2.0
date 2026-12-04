@@ -15,20 +15,18 @@ pub(crate) struct CommodityQuote {
     pub(crate) divine_value: f64,
     pub(crate) exalted_value: f64,
     pub(crate) source: PriceSource,
-    pub(crate) volume: usize,
+    /// Exchange volume reported by poe.ninja (None for core currencies where API provides no volume).
+    pub(crate) volume: Option<usize>,
     pub(crate) change_7d: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
 struct CategorySnapshot {
     fetched_at: Instant,
-    /// Lowercase item name -> quote for this specific `(league, overview_type)`.
     quotes: HashMap<String, CommodityQuote>,
 }
 
 /// Bulk commodity pricer backed by poe.ninja PoE 2 exchange API.
-/// Stores snapshots per `(league, overview_type)` so loading Currency never blocks Essences,
-/// and replaces a category's map on refresh so removed quotes do not linger.
 pub struct CommodityPricer {
     http: Client,
     snapshots: RwLock<HashMap<(String, String), CategorySnapshot>>,
@@ -77,13 +75,15 @@ impl CommodityPricer {
             min: unit_price,
             median: unit_price,
             mean: unit_price,
-            total_listings: quote.volume,
+            total_listings: None,
+            exchange_volume: quote.volume,
             listings: vec![],
             stack_total: item.stack_size.map(|s| round2(unit_price * (s as f64))),
             trade_url: None,
             mode_used: "commodity".into(),
             cached: false,
             unpriced: false,
+            skip_cache: false,
             note,
         }))
     }
@@ -171,7 +171,7 @@ impl CommodityPricer {
                         divine_value: 1.0,
                         exalted_value: ex_per_primary,
                         source: PriceSource::PoeNinja,
-                        volume: 999,
+                        volume: None,
                         change_7d: None,
                     },
                 ));
@@ -181,7 +181,7 @@ impl CommodityPricer {
                         divine_value: 1.0 / ex_per_primary,
                         exalted_value: 1.0,
                         source: PriceSource::PoeNinja,
-                        volume: 999,
+                        volume: None,
                         change_7d: None,
                     },
                 ));
@@ -194,7 +194,7 @@ impl CommodityPricer {
                             divine_value: 1.0 / chaos_per_div,
                             exalted_value: ex_per_primary / chaos_per_div,
                             source: PriceSource::PoeNinja,
-                            volume: 999,
+                            volume: None,
                             change_7d: None,
                         },
                     ));
@@ -208,13 +208,17 @@ impl CommodityPricer {
             {
                 let div_val = line.primary_value;
                 let ex_val = div_val * ex_per_primary;
+                let volume = line
+                    .volume_primary_value
+                    .filter(|&v| v > 0.0)
+                    .map(|v| v.round().max(1.0) as usize);
                 out.push((
                     name.to_ascii_lowercase(),
                     CommodityQuote {
                         divine_value: div_val,
                         exalted_value: ex_val,
                         source: PriceSource::PoeNinja,
-                        volume: line.volume_primary_value.unwrap_or(1.0).ceil().max(1.0) as usize,
+                        volume,
                         change_7d: line.sparkline.and_then(|s| s.total_change),
                     },
                 ));
@@ -354,7 +358,7 @@ mod tests {
             divine_value: ex / 500.0,
             exalted_value: ex,
             source: PriceSource::PoeNinja,
-            volume: 10,
+            volume: Some(10),
             change_7d: None,
         }
     }
@@ -373,14 +377,12 @@ mod tests {
             )
             .await;
 
-        // Essences must still be considered missing even when Currency is fresh.
         {
             let guard = pricer.snapshots.read().await;
             assert!(guard.contains_key(&("Runes of Aldur".into(), "Currency".into())));
             assert!(!guard.contains_key(&("Runes of Aldur".into(), "Essences".into())));
         }
 
-        // Refreshing Currency replaces removed quotes instead of retaining them via extend.
         pricer
             .replace_category_snapshot(
                 "Runes of Aldur",

@@ -3,7 +3,7 @@ mod daemon;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use poe_core::clipboard::{ClipboardFrame, read_clipboard_text};
+use poe_core::clipboard::{ClipboardFrame, now_unix_ms, read_clipboard_text};
 use poe_core::config::{Config, SearchMode};
 use poe_core::hypr;
 use poe_core::ipc::ClientRequest;
@@ -153,11 +153,16 @@ async fn main() -> Result<()> {
         },
         Commands::Spike => run_spike_diagnostics().await,
         Commands::ClipFrame => {
+            // Capture selection arrival timestamp BEFORE reading payload from stdin.
+            let triggered_unix_ms = now_unix_ms();
             let mut limited = std::io::stdin().take(64 * 1024);
             let mut bytes = Vec::new();
             limited.read_to_end(&mut bytes)?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            let frame = ClipboardFrame { text };
+            let frame = ClipboardFrame {
+                triggered_unix_ms,
+                text,
+            };
             println!("{}", serde_json::to_string(&frame)?);
             Ok(())
         }

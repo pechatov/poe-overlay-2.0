@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
 #[derive(Debug, Error)]
@@ -56,7 +56,12 @@ pub struct PriceResult {
     pub min: f64,
     pub median: f64,
     pub mean: f64,
-    pub total_listings: usize,
+    /// Exact trade listing count (None for exchange/commodity sources that do not report listing counts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_listings: Option<usize>,
+    /// Reported exchange volume (e.g. from poe.ninja), kept distinct from listing counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_volume: Option<usize>,
     pub listings: Vec<Listing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_total: Option<f64>,
@@ -67,6 +72,9 @@ pub struct PriceResult {
     /// True when no reliable numeric price could be computed (e.g. unpriced listings or insufficient filters).
     #[serde(default)]
     pub unpriced: bool,
+    /// Internal flag preventing transient/incomplete results from being written to PriceCache.
+    #[serde(skip)]
+    pub skip_cache: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -78,6 +86,8 @@ pub struct PricingEngine {
     trade2_http: Client,
     config: Config,
     resolved_league: RwLock<Option<String>>,
+    /// Coalesces concurrent league auto-discovery calls into a single network request.
+    league_fetch_lock: Mutex<()>,
     rate_limiter: Arc<RateLimiter>,
     cache: Arc<PriceCache>,
     ninja: ninja::CommodityPricer,
@@ -118,6 +128,7 @@ impl PricingEngine {
             trade2_http,
             config,
             resolved_league: RwLock::new(None),
+            league_fetch_lock: Mutex::new(()),
             rate_limiter,
             cache,
             ninja,
@@ -146,9 +157,20 @@ impl PricingEngine {
         if let Some(cached) = self.resolved_league.read().await.clone() {
             return Ok(cached);
         }
+
+        // Coalesce concurrent discovery attempts (e.g. parallel `ipc status`) into a single probe.
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+            g = self.league_fetch_lock.lock() => g,
+        };
+        if let Some(cached) = self.resolved_league.read().await.clone() {
+            return Ok(cached);
+        }
         if cancel.is_cancelled() {
             return Err(PricingError::Cancelled.into());
         }
+
         if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
             *self.resolved_league.write().await = Some(league.clone());
@@ -190,7 +212,7 @@ impl PricingEngine {
 
         let mode = requested_mode.unwrap_or(self.config.pricing.default_mode);
         let league = self.active_league_cancellable(cancel).await?;
-        let cache_key = format!("{}:{}:{:?}", league, item.hash, mode);
+        let cache_key = pricing_cache_key(&self.config, &league, &item.hash, mode);
 
         if let Some(mut hit) = self.cache.get(&cache_key) {
             if let Some(stack) = item.stack_size
@@ -223,8 +245,8 @@ impl PricingEngine {
                 .await?
         };
 
-        // Never cache unpriced/indeterminate outcomes so transient issues don't poison the cache.
-        if !result.unpriced {
+        // Never cache unpriced or incomplete outcomes so transient issues don't poison the cache.
+        if !result.unpriced && !result.skip_cache {
             let ttl = if item.kind.is_commodity() {
                 self.config.cache.currency_ttl_secs
             } else {
@@ -242,6 +264,27 @@ impl PricingEngine {
 
         Ok(result)
     }
+}
+
+/// Build a cache key incorporating all search-affecting config settings so `ReloadConfig`
+/// automatically invalidates incompatible cached estimates.
+pub fn pricing_cache_key(
+    config: &Config,
+    league: &str,
+    item_hash: &str,
+    mode: SearchMode,
+) -> String {
+    format!(
+        "v2:{}:{}:{}:{:?}:{:.3}:{:.3}:{}:{}",
+        config.realm,
+        league,
+        item_hash,
+        mode,
+        config.pricing.narrow_stat_factor,
+        config.pricing.wide_stat_factor,
+        config.pricing.max_listings,
+        config.pricing.min_listings_before_widen,
+    )
 }
 
 fn build_public_headers(config: &Config) -> HeaderMap {
@@ -323,5 +366,26 @@ mod tests {
             ggg.get(COOKIE).and_then(|v| v.to_str().ok()),
             Some("POESESSID=secret_session_token")
         );
+    }
+
+    #[test]
+    fn cache_key_changes_when_realm_or_pricing_params_change() {
+        let base = Config::default();
+        let k1 = pricing_cache_key(&base, "Runes of Aldur", "abc", SearchMode::Narrow);
+
+        let mut diff_realm = base.clone();
+        diff_realm.realm = "sony".into();
+        let k2 = pricing_cache_key(&diff_realm, "Runes of Aldur", "abc", SearchMode::Narrow);
+        assert_ne!(k1, k2);
+
+        let mut diff_factor = base.clone();
+        diff_factor.pricing.narrow_stat_factor = 0.95;
+        let k3 = pricing_cache_key(&diff_factor, "Runes of Aldur", "abc", SearchMode::Narrow);
+        assert_ne!(k1, k3);
+
+        let mut diff_max = base.clone();
+        diff_max.pricing.max_listings = 5;
+        let k4 = pricing_cache_key(&diff_max, "Runes of Aldur", "abc", SearchMode::Narrow);
+        assert_ne!(k1, k4);
     }
 }

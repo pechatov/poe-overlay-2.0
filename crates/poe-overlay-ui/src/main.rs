@@ -270,7 +270,8 @@ Adds 24 to 48 Physical Damage
         min: 3.5,
         median: 4.0,
         mean: 4.2,
-        total_listings: 18,
+        total_listings: Some(18),
+        exchange_volume: None,
         listings: vec![
             Listing {
                 amount: 3.5,
@@ -296,6 +297,7 @@ Adds 24 to 48 Physical Damage
         mode_used: "narrow (3 mods)".into(),
         cached: false,
         unpriced: false,
+        skip_cache: false,
         note: None,
     };
     let placement = OverlayPlacement {

@@ -156,13 +156,15 @@ mod tests {
             min: val,
             median: val,
             mean: val,
-            total_listings: 42,
+            total_listings: Some(42),
+            exchange_volume: None,
             listings: vec![],
             stack_total: None,
             trade_url: None,
             mode_used: "commodity".into(),
             cached: false,
             unpriced: false,
+            skip_cache: false,
             note: None,
         }
     }

@@ -2,7 +2,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
@@ -38,7 +38,6 @@ impl RequestCancel {
         }
         loop {
             if rx.changed().await.is_err() {
-                // Sender dropped -> never cancelled unless value already changed.
                 std::future::pending::<()>().await;
             }
             if *rx.borrow() != self.expected_gen {
@@ -48,8 +47,16 @@ impl RequestCancel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitScope {
+    Ip,
+    Account,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitRule {
+    pub scope: RateLimitScope,
     pub max_hits: u32,
     pub period_secs: u64,
     pub penalty_secs: u64,
@@ -125,8 +132,9 @@ impl Drop for RateLimitPermit {
     }
 }
 
-/// Tracks GGG's `X-Rate-Limit-*` headers and `Retry-After` across endpoints with
-/// serialized permit issuance, monotonic in-window hit merging, and cancellation support.
+/// Tracks GGG's `X-Rate-Limit-*` headers and `Retry-After` (delta-seconds and HTTP-date)
+/// with serialized permit issuance, per-scope monotonic hit merging, cold-bucket single-flight
+/// protection, and immediate cancellation support.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: Mutex<HashMap<String, Arc<Bucket>>>,
@@ -260,18 +268,24 @@ impl RateLimiter {
 fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_code: u16) {
     let now = Instant::now();
 
-    if let Some(retry) = headers
+    if let Some(retry_dur) = headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|s| parse_retry_after(s, SystemTime::now()))
     {
-        let until = now + Duration::from_secs(retry);
-        state.blocked_until = Some(match state.blocked_until {
-            Some(prev) if prev > until => prev,
-            _ => until,
-        });
-        state.recovering_from_backoff = true;
-        warn!(retry_secs = retry, status_code, "received Retry-After");
+        if !retry_dur.is_zero() {
+            let until = now + retry_dur;
+            state.blocked_until = Some(match state.blocked_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+            state.recovering_from_backoff = true;
+            warn!(
+                retry_secs = retry_dur.as_secs(),
+                status_code,
+                "received Retry-After"
+            );
+        }
     } else if status_code == 429 {
         let until = now + Duration::from_secs(10);
         state.blocked_until = Some(match state.blocked_until {
@@ -279,19 +293,22 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
             _ => until,
         });
         state.recovering_from_backoff = true;
-        warn!("received 429 without Retry-After; backing off 10s");
+        warn!("received 429 without valid Retry-After; backing off 10s");
     } else if status_code < 400 {
         state.recovering_from_backoff = false;
     }
 
     let mut parsed_rules = Vec::new();
-    for prefix in ["x-rate-limit-ip", "x-rate-limit-account"] {
+    for (scope, prefix) in [
+        (RateLimitScope::Ip, "x-rate-limit-ip"),
+        (RateLimitScope::Account, "x-rate-limit-account"),
+    ] {
         let state_key = format!("{prefix}-state");
         if let (Some(limit_hdr), Some(state_hdr)) = (
             headers.get(prefix).and_then(|v| v.to_str().ok()),
             headers.get(&state_key).and_then(|v| v.to_str().ok()),
         ) {
-            parsed_rules.extend(parse_ggg_rate_limit(limit_hdr, state_hdr));
+            parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
         }
     }
 
@@ -306,10 +323,11 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
                 });
             }
 
-            // Merge monotonically against any still-active window for the same (max_hits, period_secs)
-            // so a delayed out-of-order response with a lower hit count cannot re-open an exhausted window.
+            // Merge monotonically ONLY within the same (scope, max_hits, period_secs) rule
+            // so IP and Account counters never overwrite each other.
             let prev_match = state.rules.iter().find(|t| {
-                t.rule.max_hits == incoming.max_hits
+                t.rule.scope == incoming.scope
+                    && t.rule.max_hits == incoming.max_hits
                     && t.rule.period_secs == incoming.period_secs
                     && now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
             });
@@ -333,6 +351,102 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
     }
 }
 
+/// Parse RFC 9110 `Retry-After`: either integer delay-seconds or HTTP-date (IMF-fixdate / RFC 850 / asctime).
+pub fn parse_retry_after(header_val: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = header_val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = parse_http_date(trimmed)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_http_date(s: &str) -> Option<SystemTime> {
+    // IMF-fixdate: "Fri, 04 Dec 2026 22:05:30 GMT"
+    // RFC 850:     "Friday, 04-Dec-26 22:05:30 GMT"
+    // asctime:     "Fri Dec  4 22:05:30 2026"
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let (day, month, year, hms) = if tokens.len() == 6 && tokens[5].eq_ignore_ascii_case("GMT") {
+        // IMF-fixdate
+        let day: u32 = tokens[1].parse().ok()?;
+        let month = parse_month(tokens[2])?;
+        let year: i32 = tokens[3].parse().ok()?;
+        (day, month, year, tokens[4])
+    } else if tokens.len() == 4 && tokens[3].eq_ignore_ascii_case("GMT") {
+        // RFC 850: dd-Mon-yy
+        let dmy: Vec<&str> = tokens[1].split('-').collect();
+        if dmy.len() != 3 {
+            return None;
+        }
+        let day: u32 = dmy[0].parse().ok()?;
+        let month = parse_month(dmy[1])?;
+        let yy: i32 = dmy[2].parse().ok()?;
+        let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+        (day, month, year, tokens[2])
+    } else if tokens.len() == 5 {
+        // asctime: "Fri Dec  4 22:05:30 2026"
+        let month = parse_month(tokens[1])?;
+        let day: u32 = tokens[2].parse().ok()?;
+        let year: i32 = tokens[4].parse().ok()?;
+        (day, month, year, tokens[3])
+    } else {
+        return None;
+    };
+
+    let hms_parts: Vec<&str> = hms.split(':').collect();
+    if hms_parts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = hms_parts[0].parse().ok()?;
+    let min: u32 = hms_parts[1].parse().ok()?;
+    let sec: u32 = hms_parts[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (min as i64) * 60 + (sec as i64))?;
+    if total_secs < 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + Duration::from_secs(total_secs as u64))
+}
+
+fn parse_month(m: &str) -> Option<u32> {
+    match m.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Howard Hinnant's civil-from-epoch algorithm: days since 1970-01-01.
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    let y = (year as i64) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
 fn effective_hits_for_rule(tracked: &TrackedRule, in_flight: u32, now: Instant) -> u32 {
     let period = Duration::from_secs(tracked.rule.period_secs);
     let elapsed = now.duration_since(tracked.observed_at);
@@ -351,8 +465,10 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
         return Some(until.duration_since(now));
     }
 
-    if state.recovering_from_backoff && state.in_flight > 0 {
-        return Some(Duration::from_millis(150));
+    // Before GGG has returned any rules for this bucket (or while recovering from a 429/Retry-After),
+    // allow at most 1 in-flight request so concurrent cold callers cannot burst past unknown limits.
+    if (state.rules.is_empty() || state.recovering_from_backoff) && state.in_flight > 0 {
+        return Some(Duration::from_millis(120));
     }
 
     let mut max_wait = Duration::ZERO;
@@ -386,10 +502,15 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
     }
 }
 
-/// Parse GGG header pairs like:
-/// `X-Rate-Limit-Ip: 5:10:60,15:60:300`
-/// `X-Rate-Limit-Ip-State: 3:10:0,7:60:0`
 pub fn parse_ggg_rate_limit(limit_hdr: &str, state_hdr: &str) -> Vec<RateLimitRule> {
+    parse_ggg_rate_limit_scoped(RateLimitScope::Ip, limit_hdr, state_hdr)
+}
+
+pub fn parse_ggg_rate_limit_scoped(
+    scope: RateLimitScope,
+    limit_hdr: &str,
+    state_hdr: &str,
+) -> Vec<RateLimitRule> {
     let limits: Vec<&str> = limit_hdr.split(',').map(str::trim).collect();
     let states: Vec<&str> = state_hdr.split(',').map(str::trim).collect();
     let mut out = Vec::new();
@@ -414,6 +535,7 @@ pub fn parse_ggg_rate_limit(limit_hdr: &str, state_hdr: &str) -> Vec<RateLimitRu
             )
         {
             out.push(RateLimitRule {
+                scope,
                 max_hits,
                 period_secs,
                 penalty_secs,
@@ -443,17 +565,61 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_marks_bucket_throttled() {
+    fn retry_after_supports_http_date_longer_than_10s() {
+        // 2026-12-04T22:00:00Z + 45s = 2026-12-04T22:00:45Z
+        let base = parse_http_date("Fri, 04 Dec 2026 22:00:00 GMT").unwrap();
+        let dur = parse_retry_after("Fri, 04 Dec 2026 22:00:45 GMT", base).unwrap();
+        assert_eq!(dur, Duration::from_secs(45));
+
+        // Live header test with future HTTP-date (> 10s from now).
         let rl = RateLimiter::new();
         let mut hdrs = HeaderMap::new();
         hdrs.insert(
             HeaderName::from_static("retry-after"),
-            HeaderValue::from_static("5"),
+            HeaderValue::from_static("Wed, 04 Dec 2030 22:00:45 GMT"),
         );
-        rl.update_from_headers("trade2_search", &hdrs, 429);
-        let st = rl.status("trade2_search");
+        rl.update_from_headers("trade2_date", &hdrs, 503);
+        let st = rl.status("trade2_date");
         assert!(st.throttled);
-        assert!(st.wait_secs >= 4);
+        assert!(st.wait_secs > 10, "expected wait > 10s, got {}", st.wait_secs);
+    }
+
+    #[test]
+    fn ip_and_account_rules_with_identical_limits_do_not_mix() {
+        let rl = RateLimiter::new();
+        let make_hdrs = |ip_state: &'static str, acc_state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("5:10:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(ip_state),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-account"),
+                HeaderValue::from_static("5:10:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-account-state"),
+                HeaderValue::from_static(acc_state),
+            );
+            h
+        };
+
+        // IP is 1/5, Account is exhausted at 5/5.
+        rl.update_from_headers("trade2_scopes", &make_hdrs("1:10:0", "5:10:0"), 200);
+        assert!(rl.status("trade2_scopes").throttled);
+
+        // Delayed response reports IP 1/5 and older Account 4/5 -> Account MUST remain 5/5 (throttled)!
+        rl.update_from_headers("trade2_scopes", &make_hdrs("1:10:0", "4:10:0"), 200);
+        let st = rl.status("trade2_scopes");
+        assert!(
+            st.throttled,
+            "account exhaustion was erroneously cleared by IP rule comparison"
+        );
+        assert_eq!(st.summary, "5/5 (10s)");
     }
 
     #[test]
@@ -472,18 +638,51 @@ mod tests {
             h
         };
 
-        // Request B arrives first reporting exhausted quota (2/2).
         rl.update_from_headers("trade2_ooo", &make_hdrs("2:10:0"), 200);
         assert!(rl.status("trade2_ooo").throttled);
 
-        // Delayed request A arrives second reporting older count (1/2).
         rl.update_from_headers("trade2_ooo", &make_hdrs("1:10:0"), 200);
         let st = rl.status("trade2_ooo");
-        assert!(
-            st.throttled,
-            "stale out-of-order response wrongly re-opened exhausted quota"
-        );
+        assert!(st.throttled);
         assert_eq!(st.summary, "2/2 (10s)");
+    }
+
+    #[tokio::test]
+    async fn cold_bucket_allows_only_one_request_until_rules_received() {
+        let rl = Arc::new(RateLimiter::new());
+        let rl1 = rl.clone();
+        let rl2 = rl.clone();
+        let start = Instant::now();
+
+        let (t1, t2) = tokio::join!(
+            async move {
+                let p = rl1.acquire("trade2_cold").await;
+                let got_at = start.elapsed();
+                tokio::time::sleep(Duration::from_millis(240)).await;
+                let mut h = HeaderMap::new();
+                h.insert(
+                    HeaderName::from_static("x-rate-limit-ip"),
+                    HeaderValue::from_static("5:10:60"),
+                );
+                h.insert(
+                    HeaderName::from_static("x-rate-limit-ip-state"),
+                    HeaderValue::from_static("1:10:0"),
+                );
+                p.finish_with_headers(&h, 200);
+                got_at
+            },
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _p = rl2.acquire("trade2_cold").await;
+                start.elapsed()
+            }
+        );
+
+        assert!(t1 < Duration::from_millis(100));
+        assert!(
+            t2 >= Duration::from_millis(220),
+            "second caller slipped through cold bucket before first finished: t2={t2:?}"
+        );
     }
 
     #[tokio::test]

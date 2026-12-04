@@ -73,6 +73,20 @@ impl Trade2Pricer {
             // Propagate errors (instead of silently falling back to an empty index) so transient
             // `/data/stats` timeouts or 429s are never cached as "No listings".
             self.load_or_fetch_stats(cancel).await?
+        } else if item.rarity == ItemRarity::Unique
+            && mode == SearchMode::Narrow
+            && !item.mods.is_empty()
+        {
+            // For Uniques in Narrow mode, try loading stats to filter high-value rolls; if stats
+            // fail transiently, continue with an explicit "unrolled" indicator.
+            match self.load_or_fetch_stats(cancel).await {
+                Ok(m) => m,
+                Err(e) if e.is::<PricingError>() => return Err(e),
+                Err(e) => {
+                    warn!(error = %e, "could not load stats for unique roll filtering; pricing unrolled");
+                    HashMap::new()
+                }
+            }
         } else {
             HashMap::new()
         };
@@ -89,13 +103,15 @@ impl Trade2Pricer {
                 min: 0.0,
                 median: 0.0,
                 mean: 0.0,
-                total_listings: 0,
+                total_listings: Some(0),
+                exchange_volume: None,
                 listings: vec![],
                 stack_total: None,
                 trade_url: None,
                 mode_used: format!("{mode:?}").to_ascii_lowercase(),
                 cached: false,
                 unpriced: true,
+                skip_cache: true,
                 note: Some(
                     "Insufficient comparable stats/filters for reliable price estimate".into(),
                 ),
@@ -106,15 +122,33 @@ impl Trade2Pricer {
             .execute_search(league, &config.realm, &built.payload, cancel)
             .await?;
 
-        let mut mode_used = match mode {
-            SearchMode::Narrow => format!("narrow ({} mods)", built.matched_mods),
-            SearchMode::Wide => format!("wide ({} mods)", built.matched_mods),
+        let mut mode_used = if item.rarity == ItemRarity::Unique {
+            if built.matched_mods > 0 {
+                format!("unique narrow ({} rolls)", built.matched_mods)
+            } else {
+                "unique (unrolled)".to_string()
+            }
+        } else {
+            match mode {
+                SearchMode::Narrow => format!("narrow ({} mods)", built.matched_mods),
+                SearchMode::Wide => format!("wide ({} mods)", built.matched_mods),
+            }
         };
 
-        // Auto-widen if Narrow produced too few listings on a Rare item.
+        let mut skip_cache = false;
+        let mut extra_note: Option<String> = if item.rarity == ItemRarity::Unique
+            && built.matched_mods == 0
+            && !item.mods.is_empty()
+        {
+            Some("Base unique price (rolls not filtered)".into())
+        } else {
+            None
+        };
+
+        // Auto-widen if Narrow produced too few listings on a Rare item or rolled Unique.
         if !cancel.is_cancelled()
             && mode == SearchMode::Narrow
-            && item.rarity == ItemRarity::Rare
+            && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Unique)
             && search.result.len() < config.pricing.min_listings_before_widen
             && built.matched_mods > 0
         {
@@ -126,9 +160,23 @@ impl Trade2Pricer {
                 {
                     Ok(wide_res) if wide_res.result.len() > search.result.len() => {
                         search = wide_res;
-                        mode_used = format!("auto-wide ({} mods)", wide.matched_mods);
+                        mode_used = if item.rarity == ItemRarity::Unique {
+                            extra_note = Some("Base unique price (rolls not filtered)".into());
+                            "unique auto-wide (unrolled)".to_string()
+                        } else {
+                            format!("auto-wide ({} mods)", wide.matched_mods)
+                        };
                     }
                     Err(e) if e.is::<PricingError>() => return Err(e),
+                    Err(e) => {
+                        if search.result.is_empty() {
+                            // Do not mask an auto-wide 429/network failure as a cached "No listings".
+                            return Err(e).context("auto-wide fallback failed after empty narrow search");
+                        }
+                        warn!(error = %e, "auto-wide search failed; returning partial narrow results uncached");
+                        skip_cache = true;
+                        extra_note = Some("Auto-wide failed; showing narrow results".into());
+                    }
                     _ => {}
                 }
             }
@@ -152,13 +200,15 @@ impl Trade2Pricer {
                 min: 0.0,
                 median: 0.0,
                 mean: 0.0,
-                total_listings: 0,
+                total_listings: Some(0),
+                exchange_volume: None,
                 listings: vec![],
                 stack_total: None,
                 trade_url,
                 mode_used,
                 cached: false,
                 unpriced: false,
+                skip_cache,
                 note: Some("No matching listings found".into()),
             });
         }
@@ -194,13 +244,15 @@ impl Trade2Pricer {
                 min: 0.0,
                 median: 0.0,
                 mean: 0.0,
-                total_listings: search.total,
+                total_listings: Some(search.total),
+                exchange_volume: None,
                 listings,
                 stack_total: None,
                 trade_url,
                 mode_used,
                 cached: false,
                 unpriced: true,
+                skip_cache: true,
                 note: Some("Listings found, but none have usable buyout prices".into()),
             });
         };
@@ -213,14 +265,16 @@ impl Trade2Pricer {
             min,
             median,
             mean,
-            total_listings: search.total,
+            total_listings: Some(search.total),
+            exchange_volume: None,
             listings,
             stack_total: None,
             trade_url,
             mode_used,
             cached: false,
             unpriced: false,
-            note: None,
+            skip_cache,
+            note: extra_note,
         })
     }
 
@@ -571,14 +625,20 @@ fn build_search_query(
     }
 
     let mut stat_filters: Vec<Value> = Vec::new();
-    if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) && !stats_map.is_empty() {
+    let should_match_stats = match item.rarity {
+        ItemRarity::Rare | ItemRarity::Magic => !stats_map.is_empty(),
+        ItemRarity::Unique => mode == SearchMode::Narrow && !stats_map.is_empty(),
+        _ => false,
+    };
+    if should_match_stats {
         let factor = match mode {
             SearchMode::Narrow => config.pricing.narrow_stat_factor,
             SearchMode::Wide => config.pricing.wide_stat_factor,
         };
-        let max_mods = match mode {
-            SearchMode::Narrow => 4,
-            SearchMode::Wide => 2,
+        let max_mods = match (item.rarity, mode) {
+            (ItemRarity::Unique, _) => 3,
+            (_, SearchMode::Narrow) => 4,
+            (_, SearchMode::Wide) => 2,
         };
 
         for m in &item.mods {
@@ -586,6 +646,10 @@ fn build_search_query(
                 break;
             }
             if matches!(m.kind, ModKind::Rune | ModKind::Enchant) {
+                continue;
+            }
+            // For Uniques, only add numeric roll filters (boolean unique effects are implied by name).
+            if item.rarity == ItemRarity::Unique && m.values.is_empty() {
                 continue;
             }
             if let Some(stat_id) = match_mod_to_stat_id(m, stats_map) {
@@ -907,6 +971,43 @@ Quality: +20%"#;
             built_corrupted.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
             "true"
         );
+    }
+
+    #[test]
+    fn unique_narrow_filters_numeric_rolls_while_wide_is_unrolled() {
+        let raw = r#"Item Class: Belts
+Rarity: Unique
+Ingenuity
+Utility Belt
+--------
+Item Level: 81
+--------
+74% increased bonuses gained from Equipped Rings"#;
+
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "#% increased bonuses gained from equipped rings"),
+            "explicit.stat_ingenuity_rings".into(),
+        );
+
+        let cfg = Config::default();
+        let narrow = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
+        assert!(narrow.has_comparability);
+        assert_eq!(narrow.matched_mods, 1);
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["id"],
+            "explicit.stat_ingenuity_rings"
+        );
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            62.0
+        );
+
+        let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
+        assert!(wide.has_comparability);
+        assert_eq!(wide.matched_mods, 0);
+        assert!(wide.payload["query"].get("stats").is_none());
     }
 
     #[test]

@@ -8,10 +8,12 @@ use poe_core::hypr::OverlayPlacement;
 use poe_core::item::{ItemRarity, ModKind, ParsedItem};
 use poe_core::pricing::PriceResult;
 use poe_core::ratelimit::RateLimitStatus;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
+
+const EDGE_PAD: i32 = 12;
 
 pub struct PricePanel {
     window: ApplicationWindow,
@@ -20,6 +22,7 @@ pub struct PricePanel {
     /// Any Show* command with `request_id <= dismissed_up_to` is ignored (prevents late
     /// in-flight responses from reopening an already-hidden overlay).
     dismissed_up_to: Rc<Cell<u64>>,
+    current_monitor: RefCell<Option<gdk::Monitor>>,
     timer_gen: Rc<Cell<u64>>,
 }
 
@@ -63,6 +66,7 @@ impl PricePanel {
             card,
             last_request_id: Cell::new(0),
             dismissed_up_to: Rc::new(Cell::new(0)),
+            current_monitor: RefCell::new(None),
             timer_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -117,7 +121,7 @@ impl PricePanel {
         let price_row = GtkBox::new(Orientation::Horizontal, 8);
         let main_text = if price.unpriced {
             "No usable prices".to_string()
-        } else if price.total_listings == 0 {
+        } else if price.total_listings == Some(0) {
             "No listings".to_string()
         } else {
             format!(
@@ -144,17 +148,23 @@ impl PricePanel {
         }
         self.card.append(&price_row);
 
-        // Sub-line: min / mean / count / stack total
+        // Sub-line: min / listings or exchange volume / stack total
         let mut sub_parts = Vec::new();
-        if price.total_listings > 0 {
-            if !price.unpriced && (price.min - price.median).abs() > 0.01 {
-                sub_parts.push(format!(
-                    "min {} {}",
-                    format_num(price.min),
-                    short_currency(&price.currency)
-                ));
-            }
-            sub_parts.push(format!("{} listings", price.total_listings));
+        if !price.unpriced && (price.min - price.median).abs() > 0.01 && price.min > 0.0 {
+            sub_parts.push(format!(
+                "min {} {}",
+                format_num(price.min),
+                short_currency(&price.currency)
+            ));
+        }
+        if let Some(count) = price.total_listings
+            && count > 0
+        {
+            sub_parts.push(format!("{count} listings"));
+        } else if let Some(vol) = price.exchange_volume
+            && vol > 0
+        {
+            sub_parts.push(format!("vol {vol} div"));
         }
         if let Some(stack_total) = price.stack_total
             && let Some(stack) = item.stack_size
@@ -416,24 +426,44 @@ impl PricePanel {
                 self.window.set_visible(false);
             }
 
-            if !placement.monitor_name.is_empty() {
-                if let Some(mon) = find_gdk_monitor(&placement.monitor_name) {
-                    self.window.set_monitor(Some(&mon));
-                } else {
+            let resolved_mon = if !placement.monitor_name.is_empty() {
+                let mon = find_gdk_monitor(&placement.monitor_name);
+                if mon.is_none() {
                     warn!(connector = %placement.monitor_name, "GdkMonitor not found for connector");
                 }
+                mon
+            } else {
+                None
+            };
+            if let Some(ref mon) = resolved_mon {
+                self.window.set_monitor(Some(mon));
             }
+            *self.current_monitor.borrow_mut() = resolved_mon;
 
-            self.window.set_margin(Edge::Left, placement.margin_left);
-            self.window.set_margin(Edge::Top, placement.margin_top);
+            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(
+                placement.margin_left,
+                placement.margin_top,
+            );
+            self.window.set_margin(Edge::Left, clamped_left);
+            self.window.set_margin(Edge::Top, clamped_top);
             self.window.present();
             apply_empty_input_region(&self.window);
             info!(
                 monitor = %placement.monitor_name,
-                left = placement.margin_left,
-                top = placement.margin_top,
+                left = clamped_left,
+                top = clamped_top,
                 "mapped poe-overlay layer surface"
             );
+        } else {
+            // Card content grew (e.g. ShowLoading -> ShowPrice): re-clamp margins against the
+            // monitor's logical bounds using the actual measured card size without calling set_monitor().
+            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(
+                placement.margin_left,
+                placement.margin_top,
+            );
+            self.window.set_margin(Edge::Left, clamped_left);
+            self.window.set_margin(Edge::Top, clamped_top);
+            apply_empty_input_region(&self.window);
         }
 
         self.last_request_id.set(request_id);
@@ -457,6 +487,32 @@ impl PricePanel {
                 }
             });
         }
+    }
+
+    fn clamp_margins_to_actual_card(&self, req_left: i32, req_top: i32) -> (i32, i32) {
+        let (_, nat_w, _, _) = self.card.measure(Orientation::Horizontal, -1);
+        let width = nat_w.max(360);
+        let (_, nat_h, _, _) = self.card.measure(Orientation::Vertical, width);
+        let height = nat_h.max(80);
+
+        let mon_opt = self.current_monitor.borrow().clone().or_else(|| {
+            gdk::Display::default().and_then(|d| {
+                d.monitors()
+                    .item(0)
+                    .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+            })
+        });
+
+        let Some(mon) = mon_opt else {
+            return (req_left.max(EDGE_PAD), req_top.max(EDGE_PAD));
+        };
+        let geom = mon.geometry();
+        let max_left = (geom.width() - width - EDGE_PAD).max(EDGE_PAD);
+        let max_top = (geom.height() - height - EDGE_PAD).max(EDGE_PAD);
+        (
+            req_left.clamp(EDGE_PAD, max_left),
+            req_top.clamp(EDGE_PAD, max_top),
+        )
     }
 }
 

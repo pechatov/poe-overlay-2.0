@@ -2,26 +2,41 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, warn};
 
+const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
 /// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection event.
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardEvent {
     pub seq: u64,
+    /// Wall-clock timestamp (ms since epoch) captured by `clip-frame` BEFORE reading payload.
+    pub triggered_unix_ms: u64,
     pub text: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClipboardFrame {
+    #[serde(default)]
+    pub triggered_unix_ms: u64,
     pub text: String,
 }
 
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// Tracks Wayland clipboard selection events via `wl-paste --watch <exe> clip-frame`,
-/// binding each monotonic `seq` to the exact UTF-8 payload delivered by that selection event.
+/// binding each monotonic `seq` and selection-arrival timestamp to the exact UTF-8 payload.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
     rx: watch::Receiver<ClipboardEvent>,
@@ -61,13 +76,18 @@ impl ClipboardWatcher {
                 if let Some(stdout) = child.stdout.take() {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let text = match serde_json::from_str::<ClipboardFrame>(&line) {
-                            Ok(frame) => frame.text,
-                            Err(_) => String::new(),
-                        };
+                        let (triggered_unix_ms, text) =
+                            match serde_json::from_str::<ClipboardFrame>(&line) {
+                                Ok(frame) => (frame.triggered_unix_ms, frame.text),
+                                Err(_) => (now_unix_ms(), String::new()),
+                            };
                         seq = seq.saturating_add(1);
-                        let _ = tx.send(ClipboardEvent { seq, text });
-                        debug!(seq, "clipboard selection captured atomically");
+                        let _ = tx.send(ClipboardEvent {
+                            seq,
+                            triggered_unix_ms,
+                            text,
+                        });
+                        debug!(seq, triggered_unix_ms, "clipboard selection captured atomically");
                     }
                 }
 
@@ -83,17 +103,18 @@ impl ClipboardWatcher {
         self.rx.borrow().seq
     }
 
-    /// Wait until a new selection event advances past `since_seq`, returning that event's
-    /// atomic `(seq, text)` snapshot.
-    pub async fn wait_for_event(
+    /// Wait for a selection event with `seq > since_seq` AND `triggered_unix_ms >= min_triggered_ms`
+    /// so a delayed frame from an earlier timed-out attempt cannot satisfy a newer check.
+    pub async fn wait_for_fresh_event(
         &self,
         since_seq: u64,
+        min_triggered_ms: u64,
         max_wait: Duration,
     ) -> Option<ClipboardEvent> {
         let mut rx = self.rx.clone();
         {
             let cur = rx.borrow_and_update().clone();
-            if cur.seq > since_seq {
+            if cur.seq > since_seq && cur.triggered_unix_ms >= min_triggered_ms {
                 return Some(cur);
             }
         }
@@ -103,7 +124,7 @@ impl ClipboardWatcher {
                     return None;
                 }
                 let cur = rx.borrow().clone();
-                if cur.seq > since_seq {
+                if cur.seq > since_seq && cur.triggered_unix_ms >= min_triggered_ms {
                     return Some(cur);
                 }
             }
@@ -112,30 +133,58 @@ impl ClipboardWatcher {
     }
 }
 
-/// Read current UTF-8 text from Wayland clipboard using `wl-paste --no-newline`.
+/// Read current UTF-8 text from Wayland clipboard with a strict deadline and child kill on timeout
+/// so a hung clipboard owner can never deadlock the daemon.
 pub async fn read_clipboard_text() -> Result<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain"])
-        .output()
-        .await
-        .context("failed to execute wl-paste")?;
+    if let Ok(text) = run_wl_paste_with_timeout(&["--no-newline", "--type", "text/plain"]).await {
+        return Ok(text);
+    }
+    run_wl_paste_with_timeout(&["--no-newline"]).await
+}
 
-    if !out.status.success() {
-        let fallback = Command::new("wl-paste")
-            .args(["--no-newline"])
-            .output()
-            .await
-            .context("failed to execute wl-paste fallback")?;
-        if !fallback.status.success() {
+async fn run_wl_paste_with_timeout(args: &[&str]) -> Result<String> {
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn wl-paste")?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("wl-paste stdout missing"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("wl-paste stderr missing"))?;
+
+    let work = async move {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut limited_out = (&mut stdout).take(MAX_CLIPBOARD_BYTES as u64);
+        let mut limited_err = (&mut stderr).take(4096);
+        let (o, e, status) = tokio::join!(
+            limited_out.read_to_end(&mut out_buf),
+            limited_err.read_to_end(&mut err_buf),
+            child.wait()
+        );
+        o?;
+        e?;
+        let status = status?;
+        if !status.success() {
             anyhow::bail!(
                 "wl-paste failed: {}",
-                String::from_utf8_lossy(&fallback.stderr).trim()
+                String::from_utf8_lossy(&err_buf).trim()
             );
         }
-        return Ok(String::from_utf8_lossy(&fallback.stdout).into_owned());
-    }
+        Ok(String::from_utf8_lossy(&out_buf).into_owned())
+    };
 
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    timeout(READ_CLIPBOARD_TIMEOUT, work)
+        .await
+        .map_err(|_| anyhow::anyhow!("wl-paste timed out after {}ms", READ_CLIPBOARD_TIMEOUT.as_millis()))?
 }
 
 pub type SharedClipboardWatcher = Arc<ClipboardWatcher>;

@@ -10,10 +10,12 @@ use reqwest::Client;
 use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
+
+const LEAGUE_DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Error)]
 pub enum PricingError {
@@ -85,7 +87,7 @@ pub struct PricingEngine {
     /// HTTP client dedicated to official pathofexile.com endpoints (attaches POESESSID if set).
     trade2_http: Client,
     config: Config,
-    resolved_league: RwLock<Option<String>>,
+    resolved_league: RwLock<Option<(String, Instant)>>,
     /// Coalesces concurrent league auto-discovery calls into a single network request.
     league_fetch_lock: Mutex<()>,
     rate_limiter: Arc<RateLimiter>,
@@ -161,8 +163,10 @@ impl PricingEngine {
         if !self.config.league.eq_ignore_ascii_case("auto") && !self.config.league.is_empty() {
             return Ok(self.config.league.clone());
         }
-        if let Some(cached) = self.resolved_league.read().await.clone() {
-            return Ok(cached);
+        if let Some((ref name, fetched_at)) = *self.resolved_league.read().await
+            && fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL
+        {
+            return Ok(name.clone());
         }
 
         // Coalesce concurrent discovery attempts (e.g. parallel `ipc status`) into a single probe.
@@ -171,16 +175,24 @@ impl PricingEngine {
             _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
             g = self.league_fetch_lock.lock() => g,
         };
-        if let Some(cached) = self.resolved_league.read().await.clone() {
-            return Ok(cached);
-        }
+        let stale_fallback = {
+            let guard = self.resolved_league.read().await;
+            if let Some((ref name, fetched_at)) = *guard {
+                if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL {
+                    return Ok(name.clone());
+                }
+                Some(name.clone())
+            } else {
+                None
+            }
+        };
         if cancel.is_cancelled() {
             return Err(PricingError::Cancelled.into());
         }
 
         if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
-            *self.resolved_league.write().await = Some(league.clone());
+            *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
             return Ok(league);
         }
         if cancel.is_cancelled() {
@@ -196,13 +208,14 @@ impl PricingEngine {
         {
             Ok(league) => {
                 info!(league = %league, "auto-detected active PoE 2 league via trade2");
-                *self.resolved_league.write().await = Some(league.clone());
+                *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
                 Ok(league)
             }
             Err(e) if e.is::<PricingError>() => Err(e),
             Err(e) => {
-                warn!(error = %e, "failed to auto-detect league; falling back to Standard");
-                Ok("Standard".to_string())
+                let fallback = stale_fallback.unwrap_or_else(|| "Standard".to_string());
+                warn!(error = %e, fallback = %fallback, "failed to refresh active league");
+                Ok(fallback)
             }
         }
     }

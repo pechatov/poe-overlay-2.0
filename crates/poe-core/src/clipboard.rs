@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
@@ -35,21 +36,57 @@ pub fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Tracks Wayland clipboard selection events via `wl-paste --watch <exe> clip-frame`,
-/// binding each monotonic `seq` and selection-arrival timestamp to the exact UTF-8 payload.
+struct WatcherTask {
+    stop_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
+/// Manages an optional background `wl-paste --watch` listener.
+/// Kept disabled in `CopyMode::Manual` so one-shot selections (`wl-copy --paste-once`)
+/// from other applications are never consumed in the background.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
+    tx: Arc<watch::Sender<ClipboardEvent>>,
     rx: watch::Receiver<ClipboardEvent>,
+    task: Arc<Mutex<Option<WatcherTask>>>,
+}
+
+impl Default for ClipboardWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ClipboardWatcher {
-    pub fn spawn() -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = watch::channel(ClipboardEvent::default());
-        tokio::spawn(async move {
-            let mut seq = 0u64;
+        Self {
+            tx: Arc::new(tx),
+            rx,
+            task: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Enable the background `wl-paste --watch` task (idempotent).
+    pub async fn enable(&self) {
+        let mut guard = self.task.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let event_tx = self.tx.clone();
+        let initial_seq = event_tx.borrow().seq;
+
+        let handle = tokio::spawn(async move {
+            let mut seq = initial_seq;
             let exe = std::env::current_exe().ok();
+            info!("starting wl-paste --watch clipboard listener (send_shortcut mode)");
 
             loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+
                 let mut cmd = Command::new("wl-paste");
                 cmd.args(["--type", "text/plain", "--watch"]);
                 if let Some(ref exe_path) = exe {
@@ -68,43 +105,72 @@ impl ClipboardWatcher {
                     Ok(c) => c,
                     Err(e) => {
                         warn!(error = %e, "wl-paste --watch failed to spawn; retrying in 2s");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        continue;
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        }
                     }
                 };
 
                 if let Some(stdout) = child.stdout.take() {
                     let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let (triggered_unix_ms, text) =
-                            match serde_json::from_str::<ClipboardFrame>(&line) {
-                                Ok(frame) => (frame.triggered_unix_ms, frame.text),
-                                Err(_) => (now_unix_ms(), String::new()),
-                            };
-                        seq = seq.saturating_add(1);
-                        let _ = tx.send(ClipboardEvent {
-                            seq,
-                            triggered_unix_ms,
-                            text,
-                        });
-                        debug!(seq, triggered_unix_ms, "clipboard selection captured atomically");
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                return;
+                            }
+                            line_res = lines.next_line() => {
+                                match line_res {
+                                    Ok(Some(line)) => {
+                                        let (triggered_unix_ms, text) =
+                                            match serde_json::from_str::<ClipboardFrame>(&line) {
+                                                Ok(frame) => (frame.triggered_unix_ms, frame.text),
+                                                Err(_) => (now_unix_ms(), String::new()),
+                                            };
+                                        seq = seq.saturating_add(1);
+                                        let _ = event_tx.send(ClipboardEvent {
+                                            seq,
+                                            triggered_unix_ms,
+                                            text,
+                                        });
+                                        debug!(seq, triggered_unix_ms, "clipboard selection captured");
+                                    }
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        }
                     }
                 }
 
                 let _ = child.wait().await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
+            info!("stopped wl-paste --watch clipboard listener");
         });
 
-        Self { rx }
+        *guard = Some(WatcherTask { stop_tx, handle });
+    }
+
+    /// Stop the background `wl-paste --watch` task and wait for its child process to exit.
+    pub async fn disable(&self) {
+        let existing = { self.task.lock().await.take() };
+        if let Some(w) = existing {
+            let _ = w.stop_tx.send(true);
+            let _ = timeout(Duration::from_millis(800), w.handle).await;
+        }
     }
 
     pub fn current_seq(&self) -> u64 {
         self.rx.borrow().seq
     }
 
-    /// Wait for a selection event with `seq > since_seq` AND `triggered_unix_ms >= min_triggered_ms`
-    /// so a delayed frame from an earlier timed-out attempt cannot satisfy a newer check.
+    /// Wait for a selection event with `seq > since_seq` AND `triggered_unix_ms >= min_triggered_ms`.
     pub async fn wait_for_fresh_event(
         &self,
         since_seq: u64,
@@ -184,7 +250,12 @@ async fn run_wl_paste_with_timeout(args: &[&str]) -> Result<String> {
 
     timeout(READ_CLIPBOARD_TIMEOUT, work)
         .await
-        .map_err(|_| anyhow::anyhow!("wl-paste timed out after {}ms", READ_CLIPBOARD_TIMEOUT.as_millis()))?
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "wl-paste timed out after {}ms",
+                READ_CLIPBOARD_TIMEOUT.as_millis()
+            )
+        })?
 }
 
 pub type SharedClipboardWatcher = Arc<ClipboardWatcher>;

@@ -594,6 +594,7 @@ fn build_search_query(
     query.insert("status".into(), json!({ "option": "online" }));
 
     let mut filters = serde_json::Map::new();
+    let mut type_filters_inner = serde_json::Map::new();
     let category = trade2_category_for_class(&item.item_class);
     let mut has_base_or_name = false;
 
@@ -604,14 +605,32 @@ fn build_search_query(
             {
                 query.insert("name".into(), json!(name));
                 query.insert("type".into(), json!(item.base_type));
+                type_filters_inner.insert("rarity".into(), json!({ "option": "unique" }));
                 has_base_or_name = true;
             }
         }
-        ItemRarity::Currency | ItemRarity::Gem | ItemRarity::Normal => {
+        ItemRarity::Currency | ItemRarity::Gem => {
             query.insert("type".into(), json!(item.base_type));
             has_base_or_name = true;
         }
+        ItemRarity::Normal => {
+            query.insert("type".into(), json!(item.base_type));
+            if !item.kind.is_commodity() {
+                type_filters_inner.insert("rarity".into(), json!({ "option": "normal" }));
+            }
+            has_base_or_name = true;
+        }
         ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Unknown => {
+            let rarity_opt = match (item.rarity, mode) {
+                (ItemRarity::Rare, SearchMode::Narrow) => Some("rare"),
+                (ItemRarity::Magic, SearchMode::Narrow) => Some("magic"),
+                (ItemRarity::Rare | ItemRarity::Magic, SearchMode::Wide) => Some("nonunique"),
+                _ => None,
+            };
+            if let Some(opt) = rarity_opt {
+                type_filters_inner.insert("rarity".into(), json!({ "option": opt }));
+            }
+
             if item.kind == ItemKind::Waystone {
                 if item.base_type_exact {
                     query.insert("type".into(), json!(item.base_type));
@@ -621,15 +640,19 @@ fn build_search_query(
                 query.insert("type".into(), json!(item.base_type));
                 has_base_or_name = true;
             } else if let Some(cat) = category {
-                filters.insert(
-                    "type_filters".into(),
-                    json!({ "filters": { "category": { "option": cat } } }),
-                );
+                type_filters_inner.insert("category".into(), json!({ "option": cat }));
             } else if item.base_type_exact {
                 query.insert("type".into(), json!(item.base_type));
                 has_base_or_name = true;
             }
         }
+    }
+
+    if !type_filters_inner.is_empty() {
+        filters.insert(
+            "type_filters".into(),
+            json!({ "filters": Value::Object(type_filters_inner) }),
+        );
     }
 
     let mut stat_filters: Vec<Value> = Vec::new();
@@ -966,6 +989,10 @@ Item Level: 82
             85.0
         );
         assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "rare"
+        );
+        assert_eq!(
             built.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
             "false"
         );
@@ -997,6 +1024,27 @@ Item Level: 82
         assert_eq!(
             built.payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
             "accessory.ring"
+        );
+        assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "nonunique"
+        );
+    }
+
+    #[test]
+    fn normal_equipment_restricts_rarity_to_normal() {
+        let raw = r#"Item Class: Amulets
+Rarity: Normal
+Stellar Amulet
+--------
+Item Level: 82"#;
+        let item = parse_item(raw).unwrap();
+        let built = build_search_query(&item, &HashMap::new(), &Config::default(), SearchMode::Narrow);
+        assert!(built.has_comparability);
+        assert_eq!(built.payload["query"]["type"], "Stellar Amulet");
+        assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "normal"
         );
     }
 

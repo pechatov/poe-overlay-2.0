@@ -60,15 +60,17 @@ impl CommodityPricer {
             return Ok(None);
         };
 
+        // Preserve full unit-price precision in PriceResult and cache so small quotes (e.g. 0.004 ex)
+        // do not round to 0 before multiplying by stack size; round only the stack total / display text.
         let (currency, unit_price, note) = if quote.divine_value >= 0.9 && key != "divine orb" {
             let mut n = format!("≈ {} ex", round2(quote.exalted_value));
             if let Some(chg) = quote.change_7d {
                 n.push_str(&format!("  •  7d {chg:+.1}%"));
             }
-            ("divine".to_string(), round2(quote.divine_value), Some(n))
+            ("divine".to_string(), quote.divine_value, Some(n))
         } else {
             let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
-            ("exalted".to_string(), round2(quote.exalted_value), note)
+            ("exalted".to_string(), quote.exalted_value, note)
         };
 
         Ok(Some(PriceResult {
@@ -421,5 +423,23 @@ mod tests {
             .get(&("Runes of Aldur".into(), "Currency".into()))
             .filter(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL);
         assert!(fresh.is_none());
+    }
+
+    #[tokio::test]
+    async fn small_unit_price_preserves_precision_for_stack_total() {
+        let pricer = CommodityPricer::new(Client::new());
+        pricer
+            .replace_category_snapshot(
+                "Runes of Aldur",
+                "Currency",
+                vec![("transmutation shard".into(), dummy_quote(0.004))],
+            )
+            .await;
+
+        let raw = "Item Class: Stackable Currency\nRarity: Currency\nTransmutation Shard\n--------\nStack Size: 20/20";
+        let item = crate::item::parse_item(raw).unwrap();
+        let res = pricer.lookup(&item, "Runes of Aldur").await.unwrap().unwrap();
+        assert!((res.median - 0.004).abs() < 1e-9);
+        assert_eq!(res.stack_total, Some(0.08));
     }
 }

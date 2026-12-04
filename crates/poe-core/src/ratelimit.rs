@@ -126,7 +126,7 @@ impl RateLimitPermit {
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
         let mut st = self.state.lock().unwrap();
         st.in_flight = st.in_flight.saturating_sub(1);
-        apply_headers_to_state(&mut st, headers, status_code);
+        apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
         self.settled = true;
     }
 }
@@ -250,7 +250,7 @@ impl RateLimiter {
     pub fn update_from_headers(&self, bucket_name: &str, headers: &HeaderMap, status_code: u16) {
         let bucket = self.bucket(bucket_name);
         let mut st = bucket.state.lock().unwrap();
-        apply_headers_to_state(&mut st, headers, status_code);
+        apply_headers_to_state(&mut st, headers, status_code, false);
     }
 
     pub fn status(&self, bucket_name: &str) -> RateLimitStatus {
@@ -298,7 +298,12 @@ impl RateLimiter {
     }
 }
 
-fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_code: u16) {
+fn apply_headers_to_state(
+    state: &mut BucketState,
+    headers: &HeaderMap,
+    status_code: u16,
+    was_dispatched: bool,
+) {
     let now = Instant::now();
 
     if let Some(retry_dur) = headers
@@ -332,6 +337,7 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
     }
 
     let mut parsed_rules = Vec::new();
+    let mut reported_scopes = Vec::new();
     for (scope, prefix) in [
         (RateLimitScope::Ip, "x-rate-limit-ip"),
         (RateLimitScope::Account, "x-rate-limit-account"),
@@ -341,46 +347,77 @@ fn apply_headers_to_state(state: &mut BucketState, headers: &HeaderMap, status_c
             headers.get(prefix).and_then(|v| v.to_str().ok()),
             headers.get(&state_key).and_then(|v| v.to_str().ok()),
         ) {
-            parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
+            let rules = parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr);
+            if !rules.is_empty() {
+                reported_scopes.push(scope);
+                parsed_rules.extend(rules);
+            }
         }
     }
 
-    if !parsed_rules.is_empty() {
-        let mut merged = Vec::with_capacity(parsed_rules.len());
-        for incoming in parsed_rules {
-            if incoming.active_penalty_secs > 0 {
-                let until = now + Duration::from_secs(incoming.active_penalty_secs);
-                state.blocked_until = Some(match state.blocked_until {
-                    Some(prev) if prev > until => prev,
-                    _ => until,
-                });
-            }
+    let mut next_rules = Vec::new();
 
-            // Merge monotonically ONLY within the same (scope, max_hits, period_secs) rule
-            // so IP and Account counters never overwrite each other.
-            let prev_match = state.rules.iter().find(|t| {
-                t.rule.scope == incoming.scope
-                    && t.rule.max_hits == incoming.max_hits
-                    && t.rule.period_secs == incoming.period_secs
-                    && now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
+    // Merge incoming rules monotonically within their exact (scope, max_hits, period_secs).
+    for incoming in parsed_rules {
+        if incoming.active_penalty_secs > 0 {
+            let until = now + Duration::from_secs(incoming.active_penalty_secs);
+            state.blocked_until = Some(match state.blocked_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
             });
-
-            let tracked = match prev_match {
-                Some(prev) if incoming.current_hits < prev.rule.current_hits => TrackedRule {
-                    rule: RateLimitRule {
-                        current_hits: prev.rule.current_hits,
-                        ..incoming
-                    },
-                    observed_at: prev.observed_at,
-                },
-                _ => TrackedRule {
-                    rule: incoming,
-                    observed_at: now,
-                },
-            };
-            merged.push(tracked);
         }
-        state.rules = merged;
+
+        let prev_match = state.rules.iter().find(|t| {
+            t.rule.scope == incoming.scope
+                && t.rule.max_hits == incoming.max_hits
+                && t.rule.period_secs == incoming.period_secs
+                && now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
+        });
+
+        let tracked = match prev_match {
+            Some(prev) if incoming.current_hits < prev.rule.current_hits => TrackedRule {
+                rule: RateLimitRule {
+                    current_hits: prev.rule.current_hits,
+                    ..incoming
+                },
+                observed_at: prev.observed_at,
+            },
+            _ => TrackedRule {
+                rule: incoming,
+                observed_at: now,
+            },
+        };
+        next_rules.push(tracked);
+    }
+
+    // Preserve any previously known rules whose scope was omitted from this response (e.g. partial
+    // headers or 503 without X-Rate-Limit-*), and conservatively account for the dispatched hit.
+    for prev in &state.rules {
+        if !reported_scopes.contains(&prev.rule.scope) {
+            let mut kept = prev.clone();
+            if was_dispatched {
+                let period = Duration::from_secs(kept.rule.period_secs);
+                if now.duration_since(kept.observed_at) >= period {
+                    kept.rule.current_hits = 1;
+                    kept.observed_at = now;
+                } else {
+                    kept.rule.current_hits = kept.rule.current_hits.saturating_add(1);
+                }
+            }
+            next_rules.push(kept);
+        }
+    }
+
+    if !next_rules.is_empty() {
+        state.rules = next_rules;
+    } else if was_dispatched && status_code >= 500 {
+        // Cold bucket received 5xx without any rate-limit headers: pace briefly before retrying.
+        let until = now + Duration::from_secs(2);
+        state.blocked_until = Some(match state.blocked_until {
+            Some(prev) if prev > until => prev,
+            _ => until,
+        });
+        state.recovering_from_backoff = true;
     }
 }
 
@@ -847,5 +884,67 @@ mod tests {
             "timed-out dispatched request must conservatively consume the last slot"
         );
         assert_eq!(st.summary, "2/2 (10s)");
+    }
+
+    #[tokio::test]
+    async fn headerless_503_and_partial_scope_headers_preserve_quota_accounting() {
+        let rl = RateLimiter::new();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-account"),
+            HeaderValue::from_static("2:10:60"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-account-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        rl.update_from_headers("trade2_partial", &hdrs, 200);
+
+        // Dispatched request receives 503 with ONLY IP headers (Account omitted):
+        // Account rule must be preserved and conservatively incremented from 1/2 -> 2/2 (throttled).
+        let mut ip_only = HeaderMap::new();
+        ip_only.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        ip_only.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("2:10:0"),
+        );
+        let mut permit = rl.acquire("trade2_partial").await;
+        permit.mark_dispatched();
+        permit.finish_with_headers(&ip_only, 503);
+
+        let st = rl.status("trade2_partial");
+        assert!(
+            st.throttled,
+            "omitted account scope must be preserved and incremented conservatively"
+        );
+        assert_eq!(st.summary, "2/2 (10s)");
+
+        // Separate bucket receiving 503 with zero rate-limit headers also consumes last slot.
+        let mut two_limit = HeaderMap::new();
+        two_limit.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:10:60"),
+        );
+        two_limit.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        rl.update_from_headers("trade2_503", &two_limit, 200);
+        let mut p2 = rl.acquire("trade2_503").await;
+        p2.mark_dispatched();
+        p2.finish_with_headers(&HeaderMap::new(), 503);
+        assert!(rl.status("trade2_503").throttled);
+        assert_eq!(rl.status("trade2_503").summary, "2/2 (10s)");
     }
 }

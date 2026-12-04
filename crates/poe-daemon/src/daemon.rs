@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
@@ -47,8 +48,6 @@ impl DaemonState {
         next
     }
 
-    /// Atomically advance generation ONLY if it still equals `expected`.
-    /// Prevents a check started before `Hide` (or a newer check) from reopening the overlay.
     fn try_advance_generation(&self, expected: u64) -> Option<u64> {
         try_advance_watch_gen(&self.gen_tx, expected)
     }
@@ -109,7 +108,14 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         rate_limiter.clone(),
         cache.clone(),
     )?);
-    let clipboard = ClipboardWatcher::spawn();
+
+    // Only start background `wl-paste --watch` in SendShortcut mode so Manual mode
+    // never consumes one-shot clipboards (`wl-copy --paste-once`) from other apps.
+    let clipboard = ClipboardWatcher::new();
+    if config.clipboard.copy_mode == CopyMode::SendShortcut {
+        clipboard.enable().await;
+    }
+
     let (gen_tx_raw, _gen_rx) = watch::channel(0u64);
     let gen_tx = Arc::new(gen_tx_raw);
 
@@ -138,10 +144,17 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         shutdown_tx,
     });
 
+    let mut sigterm = signal(SignalKind::terminate())
+        .context("failed to register SIGTERM handler")?;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("received SIGINT; shutting down daemon");
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM; shutting down daemon");
                 break;
             }
             Some(()) = shutdown_rx.recv() => {
@@ -166,6 +179,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         }
     }
 
+    state.clipboard.disable().await;
     state.ui.shutdown().await;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
@@ -247,8 +261,18 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
                 state.cache.clone(),
             ) {
                 Ok(new_engine) => {
+                    let copy_mode = new_cfg.clipboard.copy_mode;
+                    let new_renderer = new_cfg.overlay.renderer.clone();
                     *state.config.write().await = new_cfg;
                     *state.pricing.write().await = Arc::new(new_engine);
+
+                    if copy_mode == CopyMode::SendShortcut {
+                        state.clipboard.enable().await;
+                    } else {
+                        state.clipboard.disable().await;
+                    }
+                    state.ui.update_renderer(new_renderer).await;
+
                     ClientResponse::Ok {
                         message: Some("config reloaded".into()),
                     }
@@ -284,6 +308,11 @@ async fn write_response(
     Ok(())
 }
 
+async fn verify_focus_unchanged(expected_address: &str) -> Result<bool> {
+    let now_active = hypr::get_active_window().await?;
+    Ok(now_active.address == expected_address)
+}
+
 async fn handle_price_check(
     state: Arc<DaemonState>,
     mode: Option<SearchMode>,
@@ -304,8 +333,6 @@ async fn handle_price_check(
         *last = Some(Instant::now());
     }
 
-    // Record starting generation; we will ONLY advance it via atomic CAS after capturing
-    // and parsing a valid item, so neither failed checks nor pre-Hide checks can disrupt state.
     let gen_at_start = state.current_gen();
 
     let (item_text, verified_active) = if let Some(text) = raw_text {
@@ -317,9 +344,12 @@ async fn handle_price_check(
                 message: Some("cancelled".into()),
             };
         }
-        let active_opt = if !from_clipboard && !cfg.ignore_focus_guard {
+        let enforce_focus = !from_clipboard && !cfg.ignore_focus_guard;
+        let active_opt = if enforce_focus {
             match hypr::get_active_window().await {
-                Ok(w) if hypr::is_game_focused(&w, &cfg.game_window_classes) => Some(w),
+                Ok(w) if hypr::is_game_focused(&w, &cfg.game_window_classes) && !w.address.is_empty() => {
+                    Some(w)
+                }
                 Ok(w) => {
                     debug!(class = %w.class, "ignoring manual price-check: PoE 2 not focused");
                     return ClientResponse::Ok {
@@ -336,17 +366,36 @@ async fn handle_price_check(
             None
         };
 
-        match read_clipboard_text().await {
-            Ok(t) => (t, active_opt),
+        let text = match read_clipboard_text().await {
+            Ok(t) => t,
             Err(e) => {
                 return ClientResponse::Error {
                     message: format!("clipboard read failed: {e}"),
                 };
             }
+        };
+
+        // Re-verify focus AFTER async clipboard read when focus guard is active.
+        if let Some(ref expected) = active_opt {
+            match verify_focus_unchanged(&expected.address).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!("cancelling manual price-check: window lost focus during clipboard read");
+                    return ClientResponse::Ok {
+                        message: Some("cancelled (focus changed)".into()),
+                    };
+                }
+                Err(e) => {
+                    return ClientResponse::Error {
+                        message: format!("post-read focus verification failed: {e}"),
+                    };
+                }
+            }
         }
+
+        (text, active_opt)
     } else {
-        // Opt-in best-effort `send_shortcut` convenience mode (Wayland does not expose clipboard
-        // source PID; users who want strict provenance use the default `manual` CopyMode).
+        // Opt-in best-effort `send_shortcut` convenience mode.
         let _cap = state.capture_lock.lock().await;
         if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
@@ -411,31 +460,23 @@ async fn handle_price_check(
             };
         }
 
-        // Re-verify focus after copy; abort on BOTH mismatch AND IPC query failure.
-        if !cfg.ignore_focus_guard {
-            match hypr::get_active_window().await {
-                Ok(now_active) if now_active.address == target_address => {}
-                Ok(now_active) => {
-                    debug!(
-                        expected = %target_address,
-                        actual = %now_active.address,
-                        "cancelling price-check: target window lost focus during copy"
-                    );
-                    return ClientResponse::Ok {
-                        message: Some("cancelled (focus changed)".into()),
-                    };
-                }
-                Err(e) => {
-                    warn!(error = %e, "cancelling price-check: post-copy focus check failed");
-                    return ClientResponse::Error {
-                        message: format!("post-copy focus verification failed: {e}"),
-                    };
-                }
-            }
-        }
-
         match maybe_event {
             Some(ev) => {
+                if !cfg.ignore_focus_guard {
+                    match verify_focus_unchanged(&target_address).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return ClientResponse::Ok {
+                                message: Some("cancelled (focus changed)".into()),
+                            };
+                        }
+                        Err(e) => {
+                            return ClientResponse::Error {
+                                message: format!("post-copy focus verification failed: {e}"),
+                            };
+                        }
+                    }
+                }
                 if state.clipboard.current_seq() != ev.seq {
                     debug!(
                         captured_seq = ev.seq,
@@ -448,14 +489,33 @@ async fn handle_price_check(
                 }
                 (ev.text, Some(active_win))
             }
-            None if cfg.clipboard.fallback_to_existing_item => match read_clipboard_text().await {
-                Ok(t) => (t, Some(active_win)),
-                Err(e) => {
-                    return ClientResponse::Error {
-                        message: format!("clipboard read failed: {e}"),
-                    };
+            None if cfg.clipboard.fallback_to_existing_item => {
+                let text = match read_clipboard_text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return ClientResponse::Error {
+                            message: format!("clipboard read failed: {e}"),
+                        };
+                    }
+                };
+                // Re-verify focus AFTER fallback clipboard read as well.
+                if !cfg.ignore_focus_guard {
+                    match verify_focus_unchanged(&target_address).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return ClientResponse::Ok {
+                                message: Some("cancelled (focus changed)".into()),
+                            };
+                        }
+                        Err(e) => {
+                            return ClientResponse::Error {
+                                message: format!("post-fallback focus verification failed: {e}"),
+                            };
+                        }
+                    }
                 }
-            },
+                (text, Some(active_win))
+            }
             None => {
                 debug!("no fresh clipboard event after sendshortcut (cursor probably not over item)");
                 return ClientResponse::Ok {
@@ -480,10 +540,11 @@ async fn handle_price_check(
         }
     };
 
-    // Atomic compare-and-swap against `gen_at_start`: if `Hide` or another check intervened
-    // while reading the clipboard, abort cleanly instead of reopening a dismissed panel.
     let Some(req_gen) = state.try_advance_generation(gen_at_start) else {
-        debug!(gen_at_start, "cancelling price-check: generation changed during capture");
+        debug!(
+            gen_at_start,
+            "cancelling price-check: generation changed during capture"
+        );
         return ClientResponse::Ok {
             message: Some("cancelled".into()),
         };
@@ -509,7 +570,7 @@ async fn handle_price_check(
         opacity: cfg.overlay.opacity,
         auto_hide_secs: cfg.overlay.auto_hide_secs,
     };
-    state.ui.deliver_for_gen(req_gen, loading_cmd).await;
+    state.ui.deliver_for_gen(req_gen, loading_cmd, None).await;
 
     let title_for_resp = item.display_title();
 
@@ -523,6 +584,8 @@ async fn handle_price_check(
                     return;
                 }
                 let rl = pricing.rate_limit_status();
+                let expires_at = (cfg.overlay.auto_hide_secs > 0)
+                    .then(|| Instant::now() + Duration::from_secs(cfg.overlay.auto_hide_secs));
                 let cmd = UiCommand::ShowPrice {
                     request_id: req_gen,
                     item,
@@ -532,7 +595,7 @@ async fn handle_price_check(
                     opacity: cfg.overlay.opacity,
                     auto_hide_secs: cfg.overlay.auto_hide_secs,
                 };
-                st.ui.deliver_for_gen(req_gen, cmd).await;
+                st.ui.deliver_for_gen(req_gen, cmd, expires_at).await;
             }
             Err(e) if e.is::<PricingError>() => {
                 debug!(req_gen, "price lookup cancelled before completion");
@@ -543,6 +606,9 @@ async fn handle_price_check(
                     debug!(req_gen, "dropping stale ShowError response");
                     return;
                 }
+                let err_hide = cfg.overlay.auto_hide_secs.min(8);
+                let expires_at =
+                    (err_hide > 0).then(|| Instant::now() + Duration::from_secs(err_hide));
                 let cmd = UiCommand::ShowError {
                     request_id: req_gen,
                     title: item.display_title(),
@@ -551,7 +617,7 @@ async fn handle_price_check(
                     opacity: cfg.overlay.opacity,
                     auto_hide_secs: cfg.overlay.auto_hide_secs,
                 };
-                st.ui.deliver_for_gen(req_gen, cmd).await;
+                st.ui.deliver_for_gen(req_gen, cmd, expires_at).await;
             }
         }
     });
@@ -598,20 +664,47 @@ struct UiConn {
     tx: mpsc::UnboundedSender<String>,
 }
 
-/// Protected by a single mutex so registering a connection, replaying `last_active_cmd`,
-/// delivering `Show*`, and applying `Hide` are strictly linearizable with zero race window.
+struct ActiveOverlay {
+    req_gen: u64,
+    cmd: UiCommand,
+    /// Deadline after which the card auto-hid in the UI and must not be replayed on restart.
+    expires_at: Option<Instant>,
+}
+
+impl ActiveOverlay {
+    fn replay_command_if_live(&self, now: Instant) -> Option<UiCommand> {
+        let Some(exp) = self.expires_at else {
+            return Some(self.cmd.clone());
+        };
+        if now >= exp {
+            return None;
+        }
+        let rem_secs = exp.saturating_duration_since(now).as_secs().max(1);
+        let mut cmd = self.cmd.clone();
+        match &mut cmd {
+            UiCommand::ShowPrice { auto_hide_secs, .. }
+            | UiCommand::ShowError { auto_hide_secs, .. }
+            | UiCommand::ShowLoading { auto_hide_secs, .. } => {
+                *auto_hide_secs = rem_secs;
+            }
+            _ => {}
+        }
+        Some(cmd)
+    }
+}
+
 #[derive(Default)]
 struct UiState {
     conn: Option<UiConn>,
-    last_active_cmd: Option<(u64, UiCommand)>,
+    last_active_cmd: Option<ActiveOverlay>,
 }
 
-/// Manages the separate `poe-overlay-ui` process, supervised crash recovery, clean shutdown,
-/// and atomic delivery of the latest active generation's overlay command.
+/// Manages the separate `poe-overlay-ui` process, supervised crash recovery, renderer reload,
+/// clean shutdown, and atomic delivery of the latest active generation's overlay command.
 #[derive(Clone)]
 struct UiSupervisor {
     ui_sock_path: PathBuf,
-    renderer: String,
+    renderer: Arc<RwLock<String>>,
     gen_tx: Arc<watch::Sender<u64>>,
     conn_seq: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
@@ -623,12 +716,55 @@ impl UiSupervisor {
     fn new(ui_sock_path: PathBuf, renderer: String, gen_tx: Arc<watch::Sender<u64>>) -> Self {
         Self {
             ui_sock_path,
-            renderer,
+            renderer: Arc::new(RwLock::new(renderer)),
             gen_tx,
             conn_seq: Arc::new(AtomicU64::new(1)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(UiState::default())),
             child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn update_renderer(&self, new_renderer: String) {
+        let changed = {
+            let mut r = self.renderer.write().await;
+            if *r != new_renderer {
+                *r = new_renderer.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            info!(renderer = %new_renderer, "overlay renderer updated via reload; restarting UI");
+            self.restart_child().await;
+        }
+    }
+
+    async fn restart_child(&self) {
+        {
+            let mut st = self.state.lock().await;
+            if let Some(conn) = st.conn.as_ref()
+                && let Ok(mut line) = serde_json::to_string(&UiCommand::Quit)
+            {
+                line.push('\n');
+                let _ = conn.tx.send(line);
+            }
+            st.conn = None;
+        }
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            if tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        drop(child_guard);
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            self.ensure_running().await;
         }
     }
 
@@ -646,11 +782,24 @@ impl UiSupervisor {
                         {
                             let mut st = supervisor.state.lock().await;
                             let current_gen = *supervisor.gen_tx.borrow();
-                            if let Some((cmd_gen, ref cmd)) = st.last_active_cmd
-                                && cmd_gen == current_gen
-                                && let Ok(mut line) = serde_json::to_string(cmd)
-                            {
-                                line.push('\n');
+                            let now = Instant::now();
+                            let replay_line = match st.last_active_cmd.as_ref() {
+                                Some(active) if active.req_gen == current_gen => {
+                                    match active.replay_command_if_live(now) {
+                                        Some(cmd) => serde_json::to_string(&cmd).ok().map(|mut l| {
+                                            l.push('\n');
+                                            l
+                                        }),
+                                        None => {
+                                            // Card auto-hid before reconnect; clear it so it is never replayed.
+                                            st.last_active_cmd = None;
+                                            None
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(line) = replay_line {
                                 let _ = cmd_tx.send(line);
                             }
                             st.conn = Some(UiConn {
@@ -688,13 +837,26 @@ impl UiSupervisor {
                                 if was_active {
                                     st.conn = None;
                                 }
+                                let now = Instant::now();
+                                let live_card = match st.last_active_cmd.as_ref() {
+                                    Some(active)
+                                        if active.req_gen == *sup_cleanup.gen_tx.borrow()
+                                            && active.replay_command_if_live(now).is_some() =>
+                                    {
+                                        true
+                                    }
+                                    Some(_) => {
+                                        st.last_active_cmd = None;
+                                        false
+                                    }
+                                    None => false,
+                                };
                                 was_active
                                     && !sup_cleanup.shutting_down.load(Ordering::SeqCst)
-                                    && st.last_active_cmd.is_some()
+                                    && live_card
                             };
 
                             if should_recover {
-                                // UI crashed while an active card was visible: respawn so it replays cleanly.
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                                 if !sup_cleanup.shutting_down.load(Ordering::SeqCst) {
                                     sup_cleanup.ensure_running().await;
@@ -746,6 +908,7 @@ impl UiSupervisor {
             }
         }
 
+        let renderer = self.renderer.read().await.clone();
         let bin = find_ui_binary();
         let mut cmd = Command::new(&bin);
         cmd.arg("--socket")
@@ -754,13 +917,13 @@ impl UiSupervisor {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
 
-        if !self.renderer.is_empty() && !self.renderer.eq_ignore_ascii_case("auto") {
-            cmd.env("GSK_RENDERER", &self.renderer);
+        if !renderer.is_empty() && !renderer.eq_ignore_ascii_case("auto") {
+            cmd.env("GSK_RENDERER", &renderer);
         }
 
         match cmd.spawn() {
             Ok(child) => {
-                info!(bin = %bin.display(), renderer = %self.renderer, "spawned poe-overlay-ui");
+                info!(bin = %bin.display(), renderer = %renderer, "spawned poe-overlay-ui");
                 *child_guard = Some(child);
             }
             Err(e) => {
@@ -784,13 +947,17 @@ impl UiSupervisor {
         warn!("timed out waiting for poe-overlay-ui to connect");
     }
 
-    async fn deliver_for_gen(&self, req_gen: u64, cmd: UiCommand) {
+    async fn deliver_for_gen(&self, req_gen: u64, cmd: UiCommand, expires_at: Option<Instant>) {
         let need_spawn = {
             let mut st = self.state.lock().await;
             if *self.gen_tx.borrow() != req_gen {
                 return;
             }
-            st.last_active_cmd = Some((req_gen, cmd.clone()));
+            st.last_active_cmd = Some(ActiveOverlay {
+                req_gen,
+                cmd: cmd.clone(),
+                expires_at,
+            });
             match st.conn.as_ref() {
                 Some(conn) => match serde_json::to_string(&cmd) {
                     Ok(mut line) => {
@@ -819,8 +986,6 @@ impl UiSupervisor {
         }
     }
 
-    /// Gracefully stop the owned child UI process and wait for exit (killing if still alive)
-    /// so an un-connected or stalled child is never orphaned on daemon shutdown.
     async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         {
@@ -886,15 +1051,59 @@ mod tests {
         let (tx, _rx) = watch::channel(5u64);
         let gen_at_start = *tx.borrow();
 
-        // Hide bumps generation from 5 -> 6 while capture was in flight.
         tx.send_modify(|g| *g += 1);
 
-        // Pre-Hide check must NOT advance generation or reopen panel.
         assert_eq!(try_advance_watch_gen(&tx, gen_at_start), None);
         assert_eq!(*tx.borrow(), 6);
 
-        // A fresh check starting at 6 advances cleanly to 7.
         assert_eq!(try_advance_watch_gen(&tx, 6), Some(7));
         assert_eq!(*tx.borrow(), 7);
+    }
+
+    #[test]
+    fn expired_overlay_does_not_replay_and_live_overlay_uses_remaining_ttl() {
+        let now = Instant::now();
+        let expired = ActiveOverlay {
+            req_gen: 1,
+            cmd: UiCommand::ShowError {
+                request_id: 1,
+                title: "t".into(),
+                message: "m".into(),
+                placement: OverlayPlacement {
+                    monitor_name: "DP-1".into(),
+                    margin_left: 10,
+                    margin_top: 10,
+                    is_fallback: false,
+                },
+                opacity: 0.9,
+                auto_hide_secs: 15,
+            },
+            expires_at: Some(now - Duration::from_secs(1)),
+        };
+        assert!(expired.replay_command_if_live(now).is_none());
+
+        let live = ActiveOverlay {
+            req_gen: 2,
+            cmd: UiCommand::ShowError {
+                request_id: 2,
+                title: "t".into(),
+                message: "m".into(),
+                placement: OverlayPlacement {
+                    monitor_name: "DP-1".into(),
+                    margin_left: 10,
+                    margin_top: 10,
+                    is_fallback: false,
+                },
+                opacity: 0.9,
+                auto_hide_secs: 15,
+            },
+            expires_at: Some(now + Duration::from_secs(5)),
+        };
+        match live.replay_command_if_live(now) {
+            Some(UiCommand::ShowError { auto_hide_secs, .. }) => {
+                assert!((4..=5).contains(&auto_hide_secs));
+            }
+            other => panic!("unexpected replay result: {other:?}"),
+        }
     }
 }

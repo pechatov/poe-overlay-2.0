@@ -11,15 +11,24 @@ use tokio::time::{Duration, timeout};
 use tracing::{debug, info, warn};
 
 const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
+const INITIAL_SNAPSHOT_SETTLE: Duration = Duration::from_millis(120);
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
-/// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection event.
+/// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection change event.
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardEvent {
+    pub epoch: u64,
     pub seq: u64,
     /// Wall-clock timestamp (ms since epoch) captured by `clip-frame` BEFORE reading payload.
     pub triggered_unix_ms: u64,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WatcherState {
+    epoch: u64,
+    ready: bool,
+    event: ClipboardEvent,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,12 +51,13 @@ struct WatcherTask {
 }
 
 /// Manages an optional background `wl-paste --watch` listener.
-/// Kept disabled in `CopyMode::Manual` so one-shot selections (`wl-copy --paste-once`)
-/// from other applications are never consumed in the background.
+/// Separates the initial clipboard snapshot emitted at `wl-paste --watch` startup from genuine
+/// subsequent selection change events, and bumps `epoch` on every spawn/restart so waiters
+/// abort cleanly if the watcher restarts.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
-    tx: Arc<watch::Sender<ClipboardEvent>>,
-    rx: watch::Receiver<ClipboardEvent>,
+    tx: Arc<watch::Sender<WatcherState>>,
+    rx: watch::Receiver<WatcherState>,
     task: Arc<Mutex<Option<WatcherTask>>>,
 }
 
@@ -59,7 +69,7 @@ impl Default for ClipboardWatcher {
 
 impl ClipboardWatcher {
     pub fn new() -> Self {
-        let (tx, rx) = watch::channel(ClipboardEvent::default());
+        let (tx, rx) = watch::channel(WatcherState::default());
         Self {
             tx: Arc::new(tx),
             rx,
@@ -67,18 +77,19 @@ impl ClipboardWatcher {
         }
     }
 
-    /// Enable the background `wl-paste --watch` task (idempotent).
+    /// Enable the background `wl-paste --watch` task and wait briefly for its initial snapshot
+    /// to settle so the first hotkey cannot mistake pre-existing clipboard contents for Ctrl+C.
     pub async fn enable(&self) {
         let mut guard = self.task.lock().await;
         if guard.is_some() {
             return;
         }
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        let event_tx = self.tx.clone();
-        let initial_seq = event_tx.borrow().seq;
+        let state_tx = self.tx.clone();
 
         let handle = tokio::spawn(async move {
-            let mut seq = initial_seq;
+            let mut seq = state_tx.borrow().event.seq;
+            let mut epoch = state_tx.borrow().epoch;
             let exe = std::env::current_exe().ok();
             info!("starting wl-paste --watch clipboard listener (send_shortcut mode)");
 
@@ -86,6 +97,13 @@ impl ClipboardWatcher {
                 if *stop_rx.borrow() {
                     break;
                 }
+
+                // Mark not-ready and bump epoch on every spawn/restart.
+                epoch = epoch.saturating_add(1);
+                state_tx.send_modify(|s| {
+                    s.epoch = epoch;
+                    s.ready = false;
+                });
 
                 let mut cmd = Command::new("wl-paste");
                 cmd.args(["--type", "text/plain", "--watch"]);
@@ -114,12 +132,52 @@ impl ClipboardWatcher {
 
                 if let Some(stdout) = child.stdout.take() {
                     let mut lines = BufReader::new(stdout).lines();
+
+                    // Consume and discard the initial snapshot emitted immediately on startup
+                    // (or mark ready after INITIAL_SNAPSHOT_SETTLE if the clipboard is empty).
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            state_tx.send_modify(|s| s.ready = false);
+                            return;
+                        }
+                        first = lines.next_line() => {
+                            match first {
+                                Ok(Some(_initial)) => {
+                                    debug!(epoch, "discarded initial wl-paste --watch snapshot");
+                                    state_tx.send_modify(|s| {
+                                        s.epoch = epoch;
+                                        s.ready = true;
+                                    });
+                                }
+                                Ok(None) | Err(_) => {
+                                    let _ = child.wait().await;
+                                    tokio::select! {
+                                        _ = stop_rx.changed() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                                    }
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep(INITIAL_SNAPSHOT_SETTLE) => {
+                            debug!(epoch, "wl-paste --watch ready (no initial text selection)");
+                            state_tx.send_modify(|s| {
+                                s.epoch = epoch;
+                                s.ready = true;
+                            });
+                        }
+                    }
+
+                    // All subsequent lines represent genuine selection change events.
                     loop {
                         tokio::select! {
                             biased;
                             _ = stop_rx.changed() => {
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
+                                state_tx.send_modify(|s| s.ready = false);
                                 return;
                             }
                             line_res = lines.next_line() => {
@@ -131,12 +189,17 @@ impl ClipboardWatcher {
                                                 Err(_) => (now_unix_ms(), String::new()),
                                             };
                                         seq = seq.saturating_add(1);
-                                        let _ = event_tx.send(ClipboardEvent {
-                                            seq,
-                                            triggered_unix_ms,
-                                            text,
+                                        state_tx.send_modify(|s| {
+                                            s.epoch = epoch;
+                                            s.ready = true;
+                                            s.event = ClipboardEvent {
+                                                epoch,
+                                                seq,
+                                                triggered_unix_ms,
+                                                text,
+                                            };
                                         });
-                                        debug!(seq, triggered_unix_ms, "clipboard selection captured");
+                                        debug!(epoch, seq, triggered_unix_ms, "clipboard change captured");
                                     }
                                     Ok(None) | Err(_) => break,
                                 }
@@ -145,16 +208,30 @@ impl ClipboardWatcher {
                     }
                 }
 
+                state_tx.send_modify(|s| s.ready = false);
                 let _ = child.wait().await;
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
             }
+            state_tx.send_modify(|s| s.ready = false);
             info!("stopped wl-paste --watch clipboard listener");
         });
 
         *guard = Some(WatcherTask { stop_tx, handle });
+        drop(guard);
+
+        // Wait briefly for the initial snapshot to be discarded before returning.
+        let mut rx = self.rx.clone();
+        let _ = timeout(Duration::from_millis(300), async move {
+            while !rx.borrow().ready {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 
     /// Stop the background `wl-paste --watch` task and wait for its child process to exit.
@@ -164,15 +241,28 @@ impl ClipboardWatcher {
             let _ = w.stop_tx.send(true);
             let _ = timeout(Duration::from_millis(800), w.handle).await;
         }
+        self.tx.send_modify(|s| s.ready = false);
     }
 
     pub fn current_seq(&self) -> u64 {
-        self.rx.borrow().seq
+        self.rx.borrow().event.seq
     }
 
-    /// Wait for a selection event with `seq > since_seq` AND `triggered_unix_ms >= min_triggered_ms`.
+    /// Returns `Some((epoch, seq))` only when the watcher is active and past its initial snapshot.
+    pub fn ready_checkpoint(&self) -> Option<(u64, u64)> {
+        let s = self.rx.borrow();
+        if s.ready {
+            Some((s.epoch, s.event.seq))
+        } else {
+            None
+        }
+    }
+
+    /// Wait for a genuine post-startup selection change in the SAME `expected_epoch`.
+    /// Immediately returns `None` if the watcher restarts or becomes unready.
     pub async fn wait_for_fresh_event(
         &self,
+        expected_epoch: u64,
         since_seq: u64,
         min_triggered_ms: u64,
         max_wait: Duration,
@@ -180,8 +270,14 @@ impl ClipboardWatcher {
         let mut rx = self.rx.clone();
         {
             let cur = rx.borrow_and_update().clone();
-            if cur.seq > since_seq && cur.triggered_unix_ms >= min_triggered_ms {
-                return Some(cur);
+            if !cur.ready || cur.epoch != expected_epoch {
+                return None;
+            }
+            if cur.event.seq > since_seq
+                && cur.event.epoch == expected_epoch
+                && cur.event.triggered_unix_ms >= min_triggered_ms
+            {
+                return Some(cur.event);
             }
         }
         let fut = async {
@@ -190,8 +286,14 @@ impl ClipboardWatcher {
                     return None;
                 }
                 let cur = rx.borrow().clone();
-                if cur.seq > since_seq && cur.triggered_unix_ms >= min_triggered_ms {
-                    return Some(cur);
+                if !cur.ready || cur.epoch != expected_epoch {
+                    return None;
+                }
+                if cur.event.seq > since_seq
+                    && cur.event.epoch == expected_epoch
+                    && cur.event.triggered_unix_ms >= min_triggered_ms
+                {
+                    return Some(cur.event);
                 }
             }
         };

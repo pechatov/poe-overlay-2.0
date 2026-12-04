@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 const TRADE2_BASE: &str = "https://www.pathofexile.com/api/trade2";
@@ -22,6 +23,26 @@ struct StatIndexDisk {
     fetched_at_unix: u64,
     /// `group::normalized_template_lower` -> `stat_id`
     entries: HashMap<String, String>,
+}
+
+/// Shared across PricingEngine reloads so concurrent stats refreshes serialize cleanly
+/// and never collide on temporary files.
+pub struct Trade2StatsStore {
+    cache_path: PathBuf,
+    index: RwLock<Option<StatIndexDisk>>,
+    refresh_lock: Mutex<()>,
+    tmp_seq: AtomicU64,
+}
+
+impl Trade2StatsStore {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            cache_path: cache_dir.join("trade2_stats.json"),
+            index: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
+            tmp_seq: AtomicU64::new(1),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,24 +55,22 @@ struct BuiltQuery {
 pub struct Trade2Pricer {
     http: Client,
     rate_limiter: Arc<RateLimiter>,
-    stats_cache_path: PathBuf,
+    stats_store: Arc<Trade2StatsStore>,
     stats_ttl_secs: u64,
-    stats_index: RwLock<Option<StatIndexDisk>>,
 }
 
 impl Trade2Pricer {
     pub fn new(
         http: Client,
         rate_limiter: Arc<RateLimiter>,
-        cache_dir: PathBuf,
+        stats_store: Arc<Trade2StatsStore>,
         stats_ttl_secs: u64,
     ) -> Self {
         Self {
             http,
             rate_limiter,
-            stats_cache_path: cache_dir.join("trade2_stats.json"),
+            stats_store,
             stats_ttl_secs,
-            stats_index: RwLock::new(None),
         }
     }
 
@@ -395,10 +414,24 @@ impl Trade2Pricer {
 
     async fn load_or_fetch_stats(&self, cancel: &RequestCancel) -> Result<HashMap<String, String>> {
         let now = now_unix();
-        let mut stale_fallback: Option<HashMap<String, String>> = None;
-
         {
-            let guard = self.stats_index.read().await;
+            let guard = self.stats_store.index.read().await;
+            if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
+                return Ok(mem);
+            }
+        }
+
+        // Serialize refresh across concurrent callers and ReloadConfig generations.
+        let _refresh_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+            g = self.stats_store.refresh_lock.lock() => g,
+        };
+
+        let now = now_unix();
+        let mut stale_fallback: Option<HashMap<String, String>> = None;
+        {
+            let guard = self.stats_store.index.read().await;
             if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
                 return Ok(mem);
             }
@@ -409,14 +442,14 @@ impl Trade2Pricer {
             }
         }
 
-        if self.stats_cache_path.exists()
-            && let Ok(raw) = fs::read_to_string(&self.stats_cache_path)
+        if self.stats_store.cache_path.exists()
+            && let Ok(raw) = fs::read_to_string(&self.stats_store.cache_path)
             && let Ok(disk) = serde_json::from_str::<StatIndexDisk>(&raw)
             && !disk.entries.is_empty()
         {
             if now.saturating_sub(disk.fetched_at_unix) < self.stats_ttl_secs {
                 let entries = disk.entries.clone();
-                *self.stats_index.write().await = Some(disk);
+                *self.stats_store.index.write().await = Some(disk);
                 return Ok(entries);
             }
             if stale_fallback.is_none() {
@@ -476,7 +509,7 @@ impl Trade2Pricer {
             }
         }
 
-        if let Some(parent) = self.stats_cache_path.parent() {
+        if let Some(parent) = self.stats_store.cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let disk = StatIndexDisk {
@@ -484,15 +517,20 @@ impl Trade2Pricer {
             entries: entries.clone(),
         };
         if let Ok(json_str) = serde_json::to_string(&disk) {
-            let tmp = self
-                .stats_cache_path
-                .with_extension(format!("json.{}.tmp", std::process::id()));
-            if fs::write(&tmp, json_str).is_ok() {
-                let _ = fs::rename(&tmp, &self.stats_cache_path);
+            let seq = self.stats_store.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp = self.stats_store.cache_path.with_extension(format!(
+                "json.{}.{}.tmp",
+                std::process::id(),
+                seq
+            ));
+            if fs::write(&tmp, json_str).is_ok()
+                && fs::rename(&tmp, &self.stats_store.cache_path).is_err()
+            {
+                let _ = fs::remove_file(&tmp);
             }
         }
 
-        *self.stats_index.write().await = Some(disk);
+        *self.stats_store.index.write().await = Some(disk);
         Ok(entries)
     }
 }
@@ -718,12 +756,19 @@ fn build_search_query(
         );
     }
 
-    // Build `misc_filters` combining `gem_level` and `corrupted` without overwriting each other.
+    // Build `misc_filters` combining `gem_level`, `ilvl` (for Normal crafting bases), and `corrupted`.
     let mut misc_inner = serde_json::Map::new();
     if let Some(glvl) = item.gem_level
         && item.kind == ItemKind::Gem
     {
         misc_inner.insert("gem_level".into(), json!({ "min": glvl }));
+    }
+    if item.rarity == ItemRarity::Normal
+        && !item.kind.is_commodity()
+        && !matches!(item.kind, ItemKind::Gem | ItemKind::Waystone)
+        && let Some(ilvl) = item.item_level
+    {
+        misc_inner.insert("ilvl".into(), json!({ "min": ilvl }));
     }
     if !item.kind.is_commodity() && item.rarity != ItemRarity::Currency {
         misc_inner.insert(
@@ -1032,20 +1077,33 @@ Item Level: 82
     }
 
     #[test]
-    fn normal_equipment_restricts_rarity_to_normal() {
-        let raw = r#"Item Class: Amulets
+    fn normal_equipment_restricts_rarity_and_item_level() {
+        let raw_high = r#"Item Class: Amulets
 Rarity: Normal
 Stellar Amulet
 --------
 Item Level: 82"#;
-        let item = parse_item(raw).unwrap();
-        let built = build_search_query(&item, &HashMap::new(), &Config::default(), SearchMode::Narrow);
-        assert!(built.has_comparability);
-        assert_eq!(built.payload["query"]["type"], "Stellar Amulet");
+        let high = parse_item(raw_high).unwrap();
+        let built_high = build_search_query(&high, &HashMap::new(), &Config::default(), SearchMode::Narrow);
+        assert!(built_high.has_comparability);
+        assert_eq!(built_high.payload["query"]["type"], "Stellar Amulet");
         assert_eq!(
-            built.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            built_high.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
             "normal"
         );
+        assert_eq!(
+            built_high.payload["query"]["filters"]["misc_filters"]["filters"]["ilvl"]["min"],
+            82
+        );
+
+        let raw_low = raw_high.replace("82", "45");
+        let low = parse_item(&raw_low).unwrap();
+        let built_low = build_search_query(&low, &HashMap::new(), &Config::default(), SearchMode::Narrow);
+        assert_eq!(
+            built_low.payload["query"]["filters"]["misc_filters"]["filters"]["ilvl"]["min"],
+            45
+        );
+        assert_ne!(built_high.payload, built_low.payload);
     }
 
     #[test]
@@ -1189,7 +1247,7 @@ Item Level: 82
         let pricer = Trade2Pricer::new(
             Client::new(),
             Arc::new(RateLimiter::new()),
-            std::env::temp_dir(),
+            Arc::new(Trade2StatsStore::new(std::env::temp_dir())),
             60,
         );
         let mut entries = HashMap::new();

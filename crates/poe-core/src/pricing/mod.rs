@@ -98,10 +98,12 @@ pub struct PricingEngine {
 
 impl PricingEngine {
     pub fn new(config: Config) -> Result<Self> {
+        let cache_dir = Config::cache_dir();
         Self::new_with_shared(
             config,
             Arc::new(RateLimiter::new()),
-            Arc::new(PriceCache::load(Config::cache_dir())),
+            Arc::new(PriceCache::load(cache_dir.clone())),
+            Arc::new(trade2::Trade2StatsStore::new(cache_dir)),
         )
     }
 
@@ -109,6 +111,7 @@ impl PricingEngine {
         config: Config,
         rate_limiter: Arc<RateLimiter>,
         cache: Arc<PriceCache>,
+        stats_store: Arc<trade2::Trade2StatsStore>,
     ) -> Result<Self> {
         let public_headers = build_public_headers(&config);
         let trade2_headers = build_trade2_headers(&config);
@@ -128,7 +131,7 @@ impl PricingEngine {
         let trade2 = trade2::Trade2Pricer::new(
             trade2_http.clone(),
             rate_limiter.clone(),
-            Config::cache_dir(),
+            stats_store,
             config.cache.stats_ttl_secs,
         );
 

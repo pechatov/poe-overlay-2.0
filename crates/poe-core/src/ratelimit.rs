@@ -67,8 +67,12 @@ pub struct RateLimitRule {
 #[derive(Debug, Clone)]
 struct TrackedRule {
     rule: RateLimitRule,
-    /// When the high-water `current_hits` for this window was observed.
+    /// When the high-water `current_hits` for this window was observed from GGG headers.
     observed_at: Instant,
+    /// Individual expiration timestamps for dispatched requests whose outcome/headers
+    /// were not reported for this scope (timeouts, 503s, partial headers).
+    /// Each entry expires independently `period_secs` after its own dispatch/failure time.
+    unconfirmed_expiries: Vec<Instant>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -138,7 +142,8 @@ impl Drop for RateLimitPermit {
             st.in_flight = st.in_flight.saturating_sub(1);
             if self.dispatched {
                 // Request reached the network but no response headers arrived (timeout/reset):
-                // conservatively count 1 hit in every active rule so the next caller cannot exceed GGG limits.
+                // record an unconfirmed hit with its OWN expiration `now + period_secs` in every
+                // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over.
                 let now = Instant::now();
                 if st.rules.is_empty() {
                     let until = now + Duration::from_secs(2);
@@ -149,14 +154,9 @@ impl Drop for RateLimitPermit {
                     st.recovering_from_backoff = true;
                 } else {
                     for tracked in &mut st.rules {
-                        let period = Duration::from_secs(tracked.rule.period_secs);
-                        if now.duration_since(tracked.observed_at) >= period {
-                            tracked.rule.current_hits = 1;
-                            tracked.observed_at = now;
-                        } else {
-                            tracked.rule.current_hits =
-                                tracked.rule.current_hits.saturating_add(1);
-                        }
+                        tracked.unconfirmed_expiries.retain(|&exp| exp > now);
+                        let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                        tracked.unconfirmed_expiries.push(exp);
                     }
                 }
             }
@@ -371,38 +371,50 @@ fn apply_headers_to_state(
             t.rule.scope == incoming.scope
                 && t.rule.max_hits == incoming.max_hits
                 && t.rule.period_secs == incoming.period_secs
-                && now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
         });
 
-        let tracked = match prev_match {
+        let active_unconfirmed: Vec<Instant> = prev_match
+            .map(|p| {
+                p.unconfirmed_expiries
+                    .iter()
+                    .copied()
+                    .filter(|&exp| exp > now)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let prev_in_window = prev_match.filter(|t| {
+            now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
+        });
+
+        let tracked = match prev_in_window {
             Some(prev) if incoming.current_hits < prev.rule.current_hits => TrackedRule {
                 rule: RateLimitRule {
                     current_hits: prev.rule.current_hits,
                     ..incoming
                 },
                 observed_at: prev.observed_at,
+                unconfirmed_expiries: active_unconfirmed,
             },
             _ => TrackedRule {
                 rule: incoming,
                 observed_at: now,
+                // Fresh higher/reset server count supersedes prior unconfirmed estimates.
+                unconfirmed_expiries: Vec::new(),
             },
         };
         next_rules.push(tracked);
     }
 
     // Preserve any previously known rules whose scope was omitted from this response (e.g. partial
-    // headers or 503 without X-Rate-Limit-*), and conservatively account for the dispatched hit.
+    // headers or 503 without X-Rate-Limit-*), adding an unconfirmed hit with its own expiry.
     for prev in &state.rules {
         if !reported_scopes.contains(&prev.rule.scope) {
             let mut kept = prev.clone();
+            kept.unconfirmed_expiries.retain(|&exp| exp > now);
             if was_dispatched {
-                let period = Duration::from_secs(kept.rule.period_secs);
-                if now.duration_since(kept.observed_at) >= period {
-                    kept.rule.current_hits = 1;
-                    kept.observed_at = now;
-                } else {
-                    kept.rule.current_hits = kept.rule.current_hits.saturating_add(1);
-                }
+                let exp = now + Duration::from_secs(kept.rule.period_secs);
+                kept.unconfirmed_expiries.push(exp);
             }
             next_rules.push(kept);
         }
@@ -520,11 +532,19 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
 fn effective_hits_for_rule(tracked: &TrackedRule, in_flight: u32, now: Instant) -> u32 {
     let period = Duration::from_secs(tracked.rule.period_secs);
     let elapsed = now.duration_since(tracked.observed_at);
-    if elapsed >= period {
-        in_flight
+    let server_hits = if elapsed >= period {
+        0
     } else {
-        tracked.rule.current_hits.saturating_add(in_flight)
-    }
+        tracked.rule.current_hits
+    };
+    let unconfirmed = tracked
+        .unconfirmed_expiries
+        .iter()
+        .filter(|&&exp| exp > now)
+        .count() as u32;
+    server_hits
+        .saturating_add(unconfirmed)
+        .saturating_add(in_flight)
 }
 
 fn compute_delay(state: &BucketState) -> Option<Duration> {
@@ -548,7 +568,17 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
         let effective_hits = effective_hits_for_rule(tracked, state.in_flight, now);
 
         if tracked.rule.max_hits > 0 && effective_hits >= tracked.rule.max_hits {
-            if let Some(rem) = period.checked_sub(elapsed) {
+            let server_rem = period.checked_sub(elapsed).filter(|d| !d.is_zero());
+            let unconfirmed_rem = tracked
+                .unconfirmed_expiries
+                .iter()
+                .filter(|&&exp| exp > now)
+                .min()
+                .map(|exp| exp.duration_since(now));
+
+            if let Some(rem) = server_rem {
+                max_wait = max_wait.max(rem);
+            } else if let Some(rem) = unconfirmed_rem {
                 max_wait = max_wait.max(rem);
             } else if let Some(last_acq) = state.last_acquired
                 && let Some(rem) = period.checked_sub(now.duration_since(last_acq))
@@ -946,5 +976,37 @@ mod tests {
         p2.finish_with_headers(&HeaderMap::new(), 503);
         assert!(rl.status("trade2_503").throttled);
         assert_eq!(rl.status("trade2_503").summary, "2/2 (10s)");
+    }
+
+    #[tokio::test]
+    async fn timeout_near_window_boundary_retains_own_expiry_after_old_window_ends() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:1:10"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:1:0"),
+        );
+        rl.update_from_headers("trade2_boundary", &h, 200);
+
+        // Wait 700ms into the 1s window, then dispatch a request that times out (drops without headers).
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        {
+            let mut p = rl.acquire("trade2_boundary").await;
+            p.mark_dispatched();
+        }
+
+        // Wait 450ms -> old `observed_at` (1.15s ago) has expired, but our timed-out request
+        // was only 450ms ago so the 1s window from that request MUST STILL be throttled!
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let st = rl.status("trade2_boundary");
+        assert!(
+            st.throttled,
+            "timed-out request near window boundary was forgotten too early"
+        );
+        assert_eq!(st.summary, "1/1 (1s)");
     }
 }

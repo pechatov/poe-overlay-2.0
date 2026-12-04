@@ -1,7 +1,14 @@
 use crate::config::Corner;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::time::timeout;
+
+const HYPRCTL_TIMEOUT: Duration = Duration::from_millis(800);
+const MAX_HYPRCTL_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActiveWindow {
@@ -169,19 +176,59 @@ pub fn compute_placement(
     })
 }
 
-pub async fn get_active_window() -> Result<ActiveWindow> {
-    let out = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-        .await
-        .context("failed to execute hyprctl activewindow")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "hyprctl activewindow failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+async fn run_hyprctl(args: &[&str]) -> Result<Vec<u8>> {
+    let mut child = Command::new("hyprctl")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn hyprctl {:?}", args))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("hyprctl stdout missing"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("hyprctl stderr missing"))?;
+
+    let work = async move {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut lim_out = (&mut stdout).take(MAX_HYPRCTL_BYTES as u64);
+        let mut lim_err = (&mut stderr).take(4096);
+        let (o, e, status) = tokio::join!(
+            lim_out.read_to_end(&mut out_buf),
+            lim_err.read_to_end(&mut err_buf),
+            child.wait()
         );
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+        o?;
+        e?;
+        let status = status?;
+        if !status.success() {
+            anyhow::bail!(
+                "hyprctl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&err_buf).trim()
+            );
+        }
+        Ok(out_buf)
+    };
+
+    timeout(HYPRCTL_TIMEOUT, work).await.map_err(|_| {
+        anyhow::anyhow!(
+            "hyprctl {:?} timed out after {}ms",
+            args,
+            HYPRCTL_TIMEOUT.as_millis()
+        )
+    })?
+}
+
+pub async fn get_active_window() -> Result<ActiveWindow> {
+    let stdout = run_hyprctl(&["activewindow", "-j"]).await?;
+    let text = String::from_utf8_lossy(&stdout);
     if text.trim().is_empty() || text.trim() == "{}" {
         return Ok(ActiveWindow::default());
     }
@@ -191,36 +238,16 @@ pub async fn get_active_window() -> Result<ActiveWindow> {
 }
 
 pub async fn get_monitors() -> Result<Vec<Monitor>> {
-    let out = Command::new("hyprctl")
-        .args(["monitors", "-j"])
-        .output()
-        .await
-        .context("failed to execute hyprctl monitors")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "hyprctl monitors failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let stdout = run_hyprctl(&["monitors", "-j"]).await?;
     let parsed: Vec<Monitor> =
-        serde_json::from_slice(&out.stdout).context("failed to parse monitors JSON")?;
+        serde_json::from_slice(&stdout).context("failed to parse monitors JSON")?;
     Ok(parsed)
 }
 
 pub async fn get_cursor_pos() -> Result<CursorPos> {
-    let out = Command::new("hyprctl")
-        .args(["cursorpos", "-j"])
-        .output()
-        .await
-        .context("failed to execute hyprctl cursorpos")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "hyprctl cursorpos failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let stdout = run_hyprctl(&["cursorpos", "-j"]).await?;
     let parsed: CursorPos =
-        serde_json::from_slice(&out.stdout).context("failed to parse cursorpos JSON")?;
+        serde_json::from_slice(&stdout).context("failed to parse cursorpos JSON")?;
     Ok(parsed)
 }
 
@@ -228,21 +255,14 @@ pub async fn get_cursor_pos() -> Result<CursorPos> {
 /// focus changes cannot accidentally dispatch to a different window of the same class.
 pub async fn send_copy_shortcut_to_address(window_address: &str) -> Result<()> {
     let addr = window_address.trim();
-    if addr.is_empty() || !addr.starts_with("0x") || !addr[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+    if addr.is_empty()
+        || !addr.starts_with("0x")
+        || !addr[2..].chars().all(|c| c.is_ascii_hexdigit())
+    {
         anyhow::bail!("invalid Hyprland window address: {window_address:?}");
     }
     let arg = format!("CTRL, C, address:{addr}");
-    let out = Command::new("hyprctl")
-        .args(["dispatch", "sendshortcut", &arg])
-        .output()
-        .await
-        .context("failed to execute hyprctl sendshortcut")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "hyprctl sendshortcut failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    run_hyprctl(&["dispatch", "sendshortcut", &arg]).await?;
     Ok(())
 }
 

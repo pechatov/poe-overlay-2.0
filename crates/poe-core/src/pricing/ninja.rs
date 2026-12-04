@@ -12,10 +12,13 @@ const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommodityQuote {
-    pub(crate) divine_value: f64,
-    pub(crate) exalted_value: f64,
+    /// Confirmed currency of `primary_value` (e.g. "divine" or "exalted").
+    pub(crate) primary_currency: String,
+    pub(crate) primary_value: f64,
+    /// Optional converted value in Exalted Orbs (only populated when API supplies a verified rate).
+    pub(crate) exalted_value: Option<f64>,
     pub(crate) source: PriceSource,
-    /// Exchange volume reported by poe.ninja (None for core currencies where API provides no volume).
+    /// Exchange volume reported by poe.ninja (None when API provides no volume).
     pub(crate) volume: Option<usize>,
     pub(crate) change_7d: Option<f64>,
 }
@@ -60,17 +63,27 @@ impl CommodityPricer {
             return Ok(None);
         };
 
-        // Preserve full unit-price precision in PriceResult and cache so small quotes (e.g. 0.004 ex)
-        // do not round to 0 before multiplying by stack size; round only the stack total / display text.
-        let (currency, unit_price, note) = if quote.divine_value >= 0.9 && key != "divine orb" {
-            let mut n = format!("≈ {} ex", round2(quote.exalted_value));
-            if let Some(chg) = quote.change_7d {
-                n.push_str(&format!("  •  7d {chg:+.1}%"));
+        // Preserve full unit-price precision before stack multiplication; only convert to exalted
+        // when a verified rate exists, otherwise report in the confirmed primary currency.
+        let (currency, unit_price, note) = if quote.primary_currency == "divine" {
+            if let Some(ex_val) = quote.exalted_value {
+                if quote.primary_value >= 0.9 && key != "divine orb" {
+                    let mut n = format!("≈ {} ex", round2(ex_val));
+                    if let Some(chg) = quote.change_7d {
+                        n.push_str(&format!("  •  7d {chg:+.1}%"));
+                    }
+                    ("divine".to_string(), quote.primary_value, Some(n))
+                } else {
+                    let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
+                    ("exalted".to_string(), ex_val, note)
+                }
+            } else {
+                let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
+                ("divine".to_string(), quote.primary_value, note)
             }
-            ("divine".to_string(), quote.divine_value, Some(n))
         } else {
             let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
-            ("exalted".to_string(), quote.exalted_value, note)
+            (quote.primary_currency.clone(), quote.primary_value, note)
         };
 
         Ok(Some(PriceResult {
@@ -150,94 +163,116 @@ impl CommodityPricer {
         }
 
         let body: PoeNinjaExchangeResponse = resp.json().await?;
-        let ex_per_primary = body
-            .core
-            .as_ref()
-            .and_then(|c| c.rates.get("exalted").copied())
-            .filter(|&r| r > 0.0)
-            .unwrap_or(1.0);
-
-        let mut id_to_name: HashMap<String, String> =
-            body.items.into_iter().map(|i| (i.id, i.name)).collect();
-
-        let mut out = Vec::new();
-
-        if let Some(core) = &body.core {
-            for c_item in &core.items {
-                id_to_name
-                    .entry(c_item.id.clone())
-                    .or_insert_with(|| c_item.name.clone());
-            }
-            if core.primary == "divine" {
-                out.push((
-                    "divine orb".to_string(),
-                    CommodityQuote {
-                        divine_value: 1.0,
-                        exalted_value: ex_per_primary,
-                        source: PriceSource::PoeNinja,
-                        volume: None,
-                        change_7d: None,
-                    },
-                ));
-                out.push((
-                    "exalted orb".to_string(),
-                    CommodityQuote {
-                        divine_value: 1.0 / ex_per_primary,
-                        exalted_value: 1.0,
-                        source: PriceSource::PoeNinja,
-                        volume: None,
-                        change_7d: None,
-                    },
-                ));
-                if let Some(&chaos_per_div) = core.rates.get("chaos")
-                    && chaos_per_div > 0.0
-                {
-                    out.push((
-                        "chaos orb".to_string(),
-                        CommodityQuote {
-                            divine_value: 1.0 / chaos_per_div,
-                            exalted_value: ex_per_primary / chaos_per_div,
-                            source: PriceSource::PoeNinja,
-                            volume: None,
-                            change_7d: None,
-                        },
-                    ));
-                }
-            }
-        }
-
-        for line in body.lines {
-            if let Some(name) = id_to_name.get(&line.id)
-                && line.primary_value > 0.0
-            {
-                let div_val = line.primary_value;
-                let ex_val = div_val * ex_per_primary;
-                let volume = line
-                    .volume_primary_value
-                    .filter(|&v| v > 0.0)
-                    .map(|v| v.round().max(1.0) as usize);
-                out.push((
-                    name.to_ascii_lowercase(),
-                    CommodityQuote {
-                        divine_value: div_val,
-                        exalted_value: ex_val,
-                        source: PriceSource::PoeNinja,
-                        volume,
-                        change_7d: line.sparkline.and_then(|s| s.total_change),
-                    },
-                ));
-            }
-        }
-
+        let out = parse_poe_ninja_response(body)?;
         info!(
             league,
             overview_type,
             count = out.len(),
-            ex_per_primary,
             "loaded poe.ninja exchange snapshot"
         );
         Ok(out)
     }
+}
+
+fn parse_poe_ninja_response(
+    body: PoeNinjaExchangeResponse,
+) -> Result<Vec<(String, CommodityQuote)>> {
+    let core = body
+        .core
+        .ok_or_else(|| anyhow::anyhow!("poe.ninja response missing core metadata"))?;
+    let primary = core.primary.trim().to_ascii_lowercase();
+    if primary.is_empty() {
+        anyhow::bail!("poe.ninja response missing core.primary currency");
+    }
+
+    let ex_per_primary: Option<f64> = if primary == "exalted" {
+        Some(1.0)
+    } else {
+        core.rates
+            .get("exalted")
+            .copied()
+            .filter(|&r| r.is_finite() && r > 0.0)
+    };
+
+    let mut id_to_name: HashMap<String, String> =
+        body.items.into_iter().map(|i| (i.id, i.name)).collect();
+    for c_item in &core.items {
+        id_to_name
+            .entry(c_item.id.clone())
+            .or_insert_with(|| c_item.name.clone());
+    }
+
+    let mut out = Vec::new();
+
+    // Synthesize core currency pairs ONLY when the required exchange rates are actually present.
+    if primary == "divine"
+        && let Some(ex_rate) = ex_per_primary
+    {
+        out.push((
+            "divine orb".to_string(),
+            CommodityQuote {
+                primary_currency: "divine".into(),
+                primary_value: 1.0,
+                exalted_value: Some(ex_rate),
+                source: PriceSource::PoeNinja,
+                volume: None,
+                change_7d: None,
+            },
+        ));
+        out.push((
+            "exalted orb".to_string(),
+            CommodityQuote {
+                primary_currency: "divine".into(),
+                primary_value: 1.0 / ex_rate,
+                exalted_value: Some(1.0),
+                source: PriceSource::PoeNinja,
+                volume: None,
+                change_7d: None,
+            },
+        ));
+        if let Some(&chaos_per_div) = core.rates.get("chaos")
+            && chaos_per_div.is_finite()
+            && chaos_per_div > 0.0
+        {
+            out.push((
+                "chaos orb".to_string(),
+                CommodityQuote {
+                    primary_currency: "divine".into(),
+                    primary_value: 1.0 / chaos_per_div,
+                    exalted_value: Some(ex_rate / chaos_per_div),
+                    source: PriceSource::PoeNinja,
+                    volume: None,
+                    change_7d: None,
+                },
+            ));
+        }
+    }
+
+    for line in body.lines {
+        if let Some(name) = id_to_name.get(&line.id)
+            && line.primary_value.is_finite()
+            && line.primary_value > 0.0
+        {
+            let ex_val = ex_per_primary.map(|rate| line.primary_value * rate);
+            let volume = line
+                .volume_primary_value
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .map(|v| v.round().max(1.0) as usize);
+            out.push((
+                name.to_ascii_lowercase(),
+                CommodityQuote {
+                    primary_currency: primary.clone(),
+                    primary_value: line.primary_value,
+                    exalted_value: ex_val,
+                    source: PriceSource::PoeNinja,
+                    volume,
+                    change_7d: line.sparkline.and_then(|s| s.total_change),
+                },
+            ));
+        }
+    }
+
+    Ok(out)
 }
 
 fn overview_types_for_kind(kind: ItemKind) -> &'static [&'static str] {
@@ -359,8 +394,9 @@ mod tests {
 
     fn dummy_quote(ex: f64) -> CommodityQuote {
         CommodityQuote {
-            divine_value: ex / 500.0,
-            exalted_value: ex,
+            primary_currency: "divine".into(),
+            primary_value: ex / 500.0,
+            exalted_value: Some(ex),
             source: PriceSource::PoeNinja,
             volume: Some(10),
             change_7d: None,
@@ -397,7 +433,7 @@ mod tests {
         {
             let guard = pricer.snapshots.read().await;
             let snap = &guard[&("Runes of Aldur".into(), "Currency".into())];
-            assert_eq!(snap.quotes["divine orb"].exalted_value, 550.0);
+            assert_eq!(snap.quotes["divine orb"].exalted_value, Some(550.0));
             assert!(!snap.quotes.contains_key("removed orb"));
         }
     }
@@ -441,5 +477,41 @@ mod tests {
         let res = pricer.lookup(&item, "Runes of Aldur").await.unwrap().unwrap();
         assert!((res.median - 0.004).abs() < 1e-9);
         assert_eq!(res.stack_total, Some(0.08));
+    }
+
+    #[tokio::test]
+    async fn missing_exalted_rate_never_fabricates_one_to_one_quote() {
+        let body = PoeNinjaExchangeResponse {
+            core: Some(PoeNinjaCore {
+                primary: "divine".into(),
+                rates: HashMap::new(), // missing exalted rate!
+                items: vec![],
+            }),
+            items: vec![PoeNinjaItemMeta {
+                id: "mirror".into(),
+                name: "Mirror of Kalandra".into(),
+            }],
+            lines: vec![PoeNinjaLine {
+                id: "mirror".into(),
+                primary_value: 250.0,
+                volume_primary_value: Some(4.0),
+                sparkline: None,
+            }],
+        };
+
+        let parsed = parse_poe_ninja_response(body).unwrap();
+        // Must NOT synthesize fake "divine orb = 1 ex".
+        assert!(!parsed.iter().any(|(k, _)| k == "divine orb"));
+
+        let pricer = CommodityPricer::new(Client::new());
+        pricer
+            .replace_category_snapshot("Runes of Aldur", "Currency", parsed)
+            .await;
+
+        let raw = "Item Class: Stackable Currency\nRarity: Currency\nMirror of Kalandra\n--------\nStack Size: 1/10";
+        let item = crate::item::parse_item(raw).unwrap();
+        let res = pricer.lookup(&item, "Runes of Aldur").await.unwrap().unwrap();
+        assert_eq!(res.currency, "divine");
+        assert_eq!(res.median, 250.0);
     }
 }

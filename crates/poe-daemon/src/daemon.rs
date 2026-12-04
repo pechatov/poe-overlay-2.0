@@ -5,6 +5,7 @@ use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
 use poe_core::ipc::{ClientRequest, ClientResponse, DaemonStatus, UiCommand};
 use poe_core::item::{is_poe_item_text, parse_item};
+use poe_core::pricing::trade2::Trade2StatsStore;
 use poe_core::pricing::{PricingEngine, PricingError};
 use poe_core::ratelimit::{RateLimiter, RequestCancel};
 use std::fs::{self, File, OpenOptions};
@@ -16,9 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 struct DaemonState {
@@ -27,12 +28,14 @@ struct DaemonState {
     rate_limiter: Arc<RateLimiter>,
     /// Shared across ReloadConfig so concurrent disk cache writes remain serialized.
     cache: Arc<PriceCache>,
+    /// Shared across ReloadConfig so concurrent trade2 stats refreshes remain serialized.
+    stats_store: Arc<Trade2StatsStore>,
     pricing: RwLock<Arc<PricingEngine>>,
     clipboard: ClipboardWatcher,
     ui: UiSupervisor,
     /// Single source of truth for request/hide generation; updated atomically via watch locks.
     gen_tx: Arc<watch::Sender<u64>>,
-    /// Serializes clipboard capture operations.
+    /// Serializes clipboard capture operations AND ReloadConfig copy-mode transitions.
     capture_lock: Mutex<()>,
     last_trigger: Mutex<Option<Instant>>,
     shutdown_tx: mpsc::UnboundedSender<()>,
@@ -101,12 +104,15 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         "poe-overlay headless daemon started"
     );
 
+    let cache_dir = Config::cache_dir();
     let rate_limiter = Arc::new(RateLimiter::new());
-    let cache = Arc::new(PriceCache::load(Config::cache_dir()));
+    let cache = Arc::new(PriceCache::load(cache_dir.clone()));
+    let stats_store = Arc::new(Trade2StatsStore::new(cache_dir));
     let pricing = Arc::new(PricingEngine::new_with_shared(
         config.clone(),
         rate_limiter.clone(),
         cache.clone(),
+        stats_store.clone(),
     )?);
 
     // Only start background `wl-paste --watch` in SendShortcut mode so Manual mode
@@ -135,6 +141,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         config: RwLock::new(config),
         rate_limiter,
         cache,
+        stats_store,
         pricing: RwLock::new(pricing),
         clipboard,
         ui,
@@ -144,8 +151,8 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         shutdown_tx,
     });
 
-    let mut sigterm = signal(SignalKind::terminate())
-        .context("failed to register SIGTERM handler")?;
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to register SIGTERM handler")?;
 
     loop {
         tokio::select! {
@@ -229,12 +236,13 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
         }
     };
 
+    let mut trigger_shutdown = false;
     let resp = match req {
         ClientRequest::PriceCheck {
             mode,
             raw_text,
             from_clipboard,
-        } => handle_price_check(state, mode, raw_text, from_clipboard).await,
+        } => handle_price_check(state.clone(), mode, raw_text, from_clipboard).await,
         ClientRequest::Hide => {
             let hide_gen = state.bump_generation();
             state.ui.hide(hide_gen).await;
@@ -259,18 +267,24 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
                 new_cfg.clone(),
                 state.rate_limiter.clone(),
                 state.cache.clone(),
+                state.stats_store.clone(),
             ) {
                 Ok(new_engine) => {
-                    let copy_mode = new_cfg.clipboard.copy_mode;
-                    let new_renderer = new_cfg.overlay.renderer.clone();
-                    *state.config.write().await = new_cfg;
-                    *state.pricing.write().await = Arc::new(new_engine);
-
-                    if copy_mode == CopyMode::SendShortcut {
-                        state.clipboard.enable().await;
-                    } else {
-                        state.clipboard.disable().await;
-                    }
+                    // Synchronize config publication + clipboard watcher transition with capture_lock
+                    // so queued price checks never execute with a stale copy_mode against a stopped watcher.
+                    let new_renderer = {
+                        let _cap = state.capture_lock.lock().await;
+                        let copy_mode = new_cfg.clipboard.copy_mode;
+                        let renderer = new_cfg.overlay.renderer.clone();
+                        *state.config.write().await = new_cfg;
+                        *state.pricing.write().await = Arc::new(new_engine);
+                        if copy_mode == CopyMode::SendShortcut {
+                            state.clipboard.enable().await;
+                        } else {
+                            state.clipboard.disable().await;
+                        }
+                        renderer
+                    };
                     state.ui.update_renderer(new_renderer).await;
 
                     ClientResponse::Ok {
@@ -286,14 +300,18 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             },
         },
         ClientRequest::Quit => {
-            let _ = state.shutdown_tx.send(());
+            trigger_shutdown = true;
             ClientResponse::Ok {
                 message: Some("shutting down".into()),
             }
         }
     };
 
+    // Always flush the response to the CLI BEFORE signalling the main loop to shut down.
     write_response(&mut writer, &resp).await?;
+    if trigger_shutdown {
+        let _ = state.shutdown_tx.send(());
+    }
     Ok(())
 }
 
@@ -319,12 +337,11 @@ async fn handle_price_check(
     raw_text: Option<String>,
     from_clipboard: bool,
 ) -> ClientResponse {
-    let cfg = state.config.read().await.clone();
-
     if raw_text.is_none() {
+        let debounce_ms = state.config.read().await.clipboard.debounce_ms;
         let mut last = state.last_trigger.lock().await;
         if let Some(prev) = *last
-            && prev.elapsed() < Duration::from_millis(cfg.clipboard.debounce_ms)
+            && prev.elapsed() < Duration::from_millis(debounce_ms)
         {
             return ClientResponse::Ok {
                 message: Some("debounced".into()),
@@ -335,192 +352,207 @@ async fn handle_price_check(
 
     let gen_at_start = state.current_gen();
 
-    let (item_text, verified_active) = if let Some(text) = raw_text {
-        (text, None)
-    } else if from_clipboard || cfg.clipboard.copy_mode == CopyMode::Manual {
+    let (item_text, verified_active, cfg) = if let Some(text) = raw_text {
+        let cfg = state.config.read().await.clone();
+        (text, None, cfg)
+    } else {
+        // Acquire capture_lock FIRST, then read the latest Config so ReloadConfig transitions
+        // between `send_shortcut` and `manual` are always observed atomically.
         let _cap = state.capture_lock.lock().await;
         if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
                 message: Some("cancelled".into()),
             };
         }
-        let enforce_focus = !from_clipboard && !cfg.ignore_focus_guard;
-        let active_opt = if enforce_focus {
-            match hypr::get_active_window().await {
-                Ok(w) if hypr::is_game_focused(&w, &cfg.game_window_classes) && !w.address.is_empty() => {
-                    Some(w)
+        let cfg = state.config.read().await.clone();
+
+        if from_clipboard || cfg.clipboard.copy_mode == CopyMode::Manual {
+            let enforce_focus = !from_clipboard && !cfg.ignore_focus_guard;
+            let active_opt = if enforce_focus {
+                match hypr::get_active_window().await {
+                    Ok(w)
+                        if hypr::is_game_focused(&w, &cfg.game_window_classes)
+                            && !w.address.is_empty() =>
+                    {
+                        Some(w)
+                    }
+                    Ok(w) => {
+                        debug!(class = %w.class, "ignoring manual price-check: PoE 2 not focused");
+                        return ClientResponse::Ok {
+                            message: Some(format!("ignored (active window: {})", w.class)),
+                        };
+                    }
+                    Err(e) => {
+                        return ClientResponse::Error {
+                            message: format!("failed to query active window: {e}"),
+                        };
+                    }
                 }
-                Ok(w) => {
-                    debug!(class = %w.class, "ignoring manual price-check: PoE 2 not focused");
-                    return ClientResponse::Ok {
-                        message: Some(format!("ignored (active window: {})", w.class)),
+            } else {
+                None
+            };
+
+            let text = match read_clipboard_text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    return ClientResponse::Error {
+                        message: format!("clipboard read failed: {e}"),
                     };
                 }
+            };
+
+            if let Some(ref expected) = active_opt {
+                match verify_focus_unchanged(&expected.address).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!(
+                            "cancelling manual price-check: window lost focus during clipboard read"
+                        );
+                        return ClientResponse::Ok {
+                            message: Some("cancelled (focus changed)".into()),
+                        };
+                    }
+                    Err(e) => {
+                        return ClientResponse::Error {
+                            message: format!("post-read focus verification failed: {e}"),
+                        };
+                    }
+                }
+            }
+
+            (text, active_opt, cfg)
+        } else {
+            // Opt-in best-effort `send_shortcut` mode: require watcher to be ready (past its
+            // initial startup snapshot) BEFORE sending Ctrl+C.
+            let Some((watch_epoch, seq_before)) = state.clipboard.ready_checkpoint() else {
+                warn!("clipboard watcher is not ready; skipping sendshortcut");
+                return ClientResponse::Ok {
+                    message: Some("clipboard watcher starting; try again".into()),
+                };
+            };
+
+            let active_win = match hypr::get_active_window().await {
+                Ok(w) => w,
                 Err(e) => {
                     return ClientResponse::Error {
                         message: format!("failed to query active window: {e}"),
                     };
                 }
-            }
-        } else {
-            None
-        };
+            };
 
-        let text = match read_clipboard_text().await {
-            Ok(t) => t,
-            Err(e) => {
-                return ClientResponse::Error {
-                    message: format!("clipboard read failed: {e}"),
+            if !cfg.ignore_focus_guard
+                && !hypr::is_game_focused(&active_win, &cfg.game_window_classes)
+            {
+                debug!(
+                    class = %active_win.class,
+                    "ignoring price-check: active window is not PoE 2"
+                );
+                return ClientResponse::Ok {
+                    message: Some(format!("ignored (active window: {})", active_win.class)),
                 };
             }
-        };
 
-        // Re-verify focus AFTER async clipboard read when focus guard is active.
-        if let Some(ref expected) = active_opt {
-            match verify_focus_unchanged(&expected.address).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    debug!("cancelling manual price-check: window lost focus during clipboard read");
-                    return ClientResponse::Ok {
-                        message: Some("cancelled (focus changed)".into()),
-                    };
-                }
-                Err(e) => {
-                    return ClientResponse::Error {
-                        message: format!("post-read focus verification failed: {e}"),
-                    };
-                }
-            }
-        }
-
-        (text, active_opt)
-    } else {
-        // Opt-in best-effort `send_shortcut` convenience mode.
-        let _cap = state.capture_lock.lock().await;
-        if !state.is_current_gen(gen_at_start) {
-            return ClientResponse::Ok {
-                message: Some("cancelled".into()),
-            };
-        }
-
-        let active_win = match hypr::get_active_window().await {
-            Ok(w) => w,
-            Err(e) => {
-                return ClientResponse::Error {
-                    message: format!("failed to query active window: {e}"),
+            let target_address = active_win.address.clone();
+            if target_address.is_empty() {
+                return ClientResponse::Ok {
+                    message: Some("ignored (active window has no address)".into()),
                 };
             }
-        };
 
-        if !cfg.ignore_focus_guard
-            && !hypr::is_game_focused(&active_win, &cfg.game_window_classes)
-        {
-            debug!(
-                class = %active_win.class,
-                "ignoring price-check: active window is not PoE 2"
-            );
-            return ClientResponse::Ok {
-                message: Some(format!("ignored (active window: {})", active_win.class)),
-            };
-        }
+            if !state.is_current_gen(gen_at_start) {
+                return ClientResponse::Ok {
+                    message: Some("cancelled".into()),
+                };
+            }
 
-        let target_address = active_win.address.clone();
-        if target_address.is_empty() {
-            return ClientResponse::Ok {
-                message: Some("ignored (active window has no address)".into()),
-            };
-        }
+            let send_ms = now_unix_ms();
+            if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
+                return ClientResponse::Error {
+                    message: format!("sendshortcut failed: {e}"),
+                };
+            }
 
-        if !state.is_current_gen(gen_at_start) {
-            return ClientResponse::Ok {
-                message: Some("cancelled".into()),
-            };
-        }
+            let maybe_event = state
+                .clipboard
+                .wait_for_fresh_event(
+                    watch_epoch,
+                    seq_before,
+                    send_ms,
+                    Duration::from_millis(cfg.clipboard.copy_timeout_ms),
+                )
+                .await;
 
-        let seq_before = state.clipboard.current_seq();
-        let send_ms = now_unix_ms();
-        if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
-            return ClientResponse::Error {
-                message: format!("sendshortcut failed: {e}"),
-            };
-        }
+            if !state.is_current_gen(gen_at_start) {
+                return ClientResponse::Ok {
+                    message: Some("cancelled".into()),
+                };
+            }
 
-        let maybe_event = state
-            .clipboard
-            .wait_for_fresh_event(
-                seq_before,
-                send_ms,
-                Duration::from_millis(cfg.clipboard.copy_timeout_ms),
-            )
-            .await;
-
-        if !state.is_current_gen(gen_at_start) {
-            return ClientResponse::Ok {
-                message: Some("cancelled".into()),
-            };
-        }
-
-        match maybe_event {
-            Some(ev) => {
-                if !cfg.ignore_focus_guard {
-                    match verify_focus_unchanged(&target_address).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return ClientResponse::Ok {
-                                message: Some("cancelled (focus changed)".into()),
-                            };
-                        }
-                        Err(e) => {
-                            return ClientResponse::Error {
-                                message: format!("post-copy focus verification failed: {e}"),
-                            };
+            match maybe_event {
+                Some(ev) => {
+                    if !cfg.ignore_focus_guard {
+                        match verify_focus_unchanged(&target_address).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return ClientResponse::Ok {
+                                    message: Some("cancelled (focus changed)".into()),
+                                };
+                            }
+                            Err(e) => {
+                                return ClientResponse::Error {
+                                    message: format!("post-copy focus verification failed: {e}"),
+                                };
+                            }
                         }
                     }
-                }
-                if state.clipboard.current_seq() != ev.seq {
-                    debug!(
-                        captured_seq = ev.seq,
-                        latest_seq = state.clipboard.current_seq(),
-                        "discarding clipboard capture: selection changed mid-flight"
-                    );
-                    return ClientResponse::Ok {
-                        message: Some("cancelled (clipboard changed)".into()),
-                    };
-                }
-                (ev.text, Some(active_win))
-            }
-            None if cfg.clipboard.fallback_to_existing_item => {
-                let text = match read_clipboard_text().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return ClientResponse::Error {
-                            message: format!("clipboard read failed: {e}"),
+                    if state.clipboard.current_seq() != ev.seq {
+                        debug!(
+                            captured_seq = ev.seq,
+                            latest_seq = state.clipboard.current_seq(),
+                            "discarding clipboard capture: selection changed mid-flight"
+                        );
+                        return ClientResponse::Ok {
+                            message: Some("cancelled (clipboard changed)".into()),
                         };
                     }
-                };
-                // Re-verify focus AFTER fallback clipboard read as well.
-                if !cfg.ignore_focus_guard {
-                    match verify_focus_unchanged(&target_address).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return ClientResponse::Ok {
-                                message: Some("cancelled (focus changed)".into()),
-                            };
-                        }
+                    (ev.text, Some(active_win), cfg)
+                }
+                None if cfg.clipboard.fallback_to_existing_item => {
+                    let text = match read_clipboard_text().await {
+                        Ok(t) => t,
                         Err(e) => {
                             return ClientResponse::Error {
-                                message: format!("post-fallback focus verification failed: {e}"),
+                                message: format!("clipboard read failed: {e}"),
                             };
                         }
+                    };
+                    if !cfg.ignore_focus_guard {
+                        match verify_focus_unchanged(&target_address).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return ClientResponse::Ok {
+                                    message: Some("cancelled (focus changed)".into()),
+                                };
+                            }
+                            Err(e) => {
+                                return ClientResponse::Error {
+                                    message: format!(
+                                        "post-fallback focus verification failed: {e}"
+                                    ),
+                                };
+                            }
+                        }
                     }
+                    (text, Some(active_win), cfg)
                 }
-                (text, Some(active_win))
-            }
-            None => {
-                debug!("no fresh clipboard event after sendshortcut (cursor probably not over item)");
-                return ClientResponse::Ok {
-                    message: Some("no item copied".into()),
-                };
+                None => {
+                    debug!(
+                        "no fresh clipboard event after sendshortcut (cursor probably not over item)"
+                    );
+                    return ClientResponse::Ok {
+                        message: Some("no item copied".into()),
+                    };
+                }
             }
         }
     };
@@ -667,7 +699,6 @@ struct UiConn {
 struct ActiveOverlay {
     req_gen: u64,
     cmd: UiCommand,
-    /// Deadline after which the card auto-hid in the UI and must not be replayed on restart.
     expires_at: Option<Instant>,
 }
 
@@ -699,17 +730,24 @@ struct UiState {
     last_active_cmd: Option<ActiveOverlay>,
 }
 
-/// Manages the separate `poe-overlay-ui` process, supervised crash recovery, renderer reload,
-/// clean shutdown, and atomic delivery of the latest active generation's overlay command.
+struct SupervisedChild {
+    id: u64,
+    stop_tx: Option<oneshot::Sender<()>>,
+    done_rx: watch::Receiver<bool>,
+}
+
+/// Manages the separate `poe-overlay-ui` process, supervising child exit even if the UI crashes
+/// BEFORE connecting to `ui.sock`, handling renderer reloads, clean shutdown, and atomic replay.
 #[derive(Clone)]
 struct UiSupervisor {
     ui_sock_path: PathBuf,
     renderer: Arc<RwLock<String>>,
     gen_tx: Arc<watch::Sender<u64>>,
     conn_seq: Arc<AtomicU64>,
+    child_seq: Arc<AtomicU64>,
     shutting_down: Arc<AtomicBool>,
     state: Arc<Mutex<UiState>>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<SupervisedChild>>>,
 }
 
 impl UiSupervisor {
@@ -719,6 +757,7 @@ impl UiSupervisor {
             renderer: Arc::new(RwLock::new(renderer)),
             gen_tx,
             conn_seq: Arc::new(AtomicU64::new(1)),
+            child_seq: Arc::new(AtomicU64::new(1)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(UiState::default())),
             child: Arc::new(Mutex::new(None)),
@@ -741,7 +780,7 @@ impl UiSupervisor {
         }
     }
 
-    async fn restart_child(&self) {
+    async fn stop_current_child(&self) {
         {
             let mut st = self.state.lock().await;
             if let Some(conn) = st.conn.as_ref()
@@ -752,19 +791,46 @@ impl UiSupervisor {
             }
             st.conn = None;
         }
-        let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            if tokio::time::timeout(Duration::from_millis(500), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+
+        let existing = { self.child.lock().await.take() };
+        if let Some(mut sup_child) = existing {
+            if let Some(stop_tx) = sup_child.stop_tx.take() {
+                let _ = stop_tx.send(());
             }
+            let mut done = sup_child.done_rx;
+            let _ = tokio::time::timeout(Duration::from_millis(800), async move {
+                while !*done.borrow() {
+                    if done.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
         }
-        drop(child_guard);
+    }
+
+    async fn restart_child(&self) {
+        self.stop_current_child().await;
         if !self.shutting_down.load(Ordering::SeqCst) {
             self.ensure_running().await;
+        }
+    }
+
+    async fn has_live_card(&self) -> bool {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        match st.last_active_cmd.as_ref() {
+            Some(active)
+                if active.req_gen == *self.gen_tx.borrow()
+                    && active.replay_command_if_live(now).is_some() =>
+            {
+                true
+            }
+            Some(_) => {
+                st.last_active_cmd = None;
+                false
+            }
+            None => false,
         }
     }
 
@@ -791,7 +857,6 @@ impl UiSupervisor {
                                             l
                                         }),
                                         None => {
-                                            // Card auto-hid before reconnect; clear it so it is never replayed.
                                             st.last_active_cmd = None;
                                             None
                                         }
@@ -831,36 +896,9 @@ impl UiSupervisor {
                                 }
                             }
                             info!(conn_id, "poe-overlay-ui disconnected");
-                            let should_recover = {
-                                let mut st = sup_cleanup.state.lock().await;
-                                let was_active = st.conn.as_ref().is_some_and(|c| c.id == conn_id);
-                                if was_active {
-                                    st.conn = None;
-                                }
-                                let now = Instant::now();
-                                let live_card = match st.last_active_cmd.as_ref() {
-                                    Some(active)
-                                        if active.req_gen == *sup_cleanup.gen_tx.borrow()
-                                            && active.replay_command_if_live(now).is_some() =>
-                                    {
-                                        true
-                                    }
-                                    Some(_) => {
-                                        st.last_active_cmd = None;
-                                        false
-                                    }
-                                    None => false,
-                                };
-                                was_active
-                                    && !sup_cleanup.shutting_down.load(Ordering::SeqCst)
-                                    && live_card
-                            };
-
-                            if should_recover {
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                                if !sup_cleanup.shutting_down.load(Ordering::SeqCst) {
-                                    sup_cleanup.ensure_running().await;
-                                }
+                            let mut st = sup_cleanup.state.lock().await;
+                            if st.conn.as_ref().is_some_and(|c| c.id == conn_id) {
+                                st.conn = None;
                             }
                         });
                     }
@@ -885,27 +923,23 @@ impl UiSupervisor {
             .is_some_and(|c| !c.tx.is_closed())
     }
 
-    async fn ensure_running(&self) {
+    fn ensure_running(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.ensure_running_inner())
+    }
+
+    async fn ensure_running_inner(&self) {
         if self.shutting_down.load(Ordering::SeqCst) || self.is_connected().await {
             return;
         }
 
         let mut child_guard = self.child.lock().await;
-        if let Some(child) = child_guard.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(?status, "previous poe-overlay-ui exited; respawning");
-                    *child_guard = None;
-                }
-                Ok(None) => {
-                    drop(child_guard);
-                    self.wait_until_connected(Duration::from_millis(1200)).await;
-                    return;
-                }
-                Err(_) => {
-                    *child_guard = None;
-                }
+        if let Some(existing) = child_guard.as_ref() {
+            if !*existing.done_rx.borrow() {
+                drop(child_guard);
+                self.wait_until_connected(Duration::from_millis(1200)).await;
+                return;
             }
+            *child_guard = None;
         }
 
         let renderer = self.renderer.read().await.clone();
@@ -921,17 +955,62 @@ impl UiSupervisor {
             cmd.env("GSK_RENDERER", &renderer);
         }
 
-        match cmd.spawn() {
-            Ok(child) => {
-                info!(bin = %bin.display(), renderer = %renderer, "spawned poe-overlay-ui");
-                *child_guard = Some(child);
-            }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(e) => {
                 error!(bin = %bin.display(), error = %e, "failed to spawn poe-overlay-ui");
                 return;
             }
-        }
+        };
+
+        let child_id = self.child_seq.fetch_add(1, Ordering::SeqCst);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = watch::channel(false);
+        info!(child_id, bin = %bin.display(), renderer = %renderer, "spawned poe-overlay-ui");
+
+        *child_guard = Some(SupervisedChild {
+            id: child_id,
+            stop_tx: Some(stop_tx),
+            done_rx,
+        });
         drop(child_guard);
+
+        // Supervise child process lifecycle independently of socket connection: recovers crashes
+        // even if `poe-overlay-ui` exits before connecting to `ui.sock`.
+        let sup = self.clone();
+        tokio::spawn(async move {
+            let intentional_stop = tokio::select! {
+                _ = &mut stop_rx => {
+                    if tokio::time::timeout(Duration::from_millis(500), child.wait()).await.is_err() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    true
+                }
+                status = child.wait() => {
+                    warn!(child_id, ?status, "poe-overlay-ui process exited");
+                    false
+                }
+            };
+
+            let _ = done_tx.send(true);
+            {
+                let mut cg = sup.child.lock().await;
+                if cg.as_ref().is_some_and(|c| c.id == child_id) {
+                    *cg = None;
+                }
+            }
+
+            if !intentional_stop
+                && !sup.shutting_down.load(Ordering::SeqCst)
+                && sup.has_live_card().await
+            {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                if !sup.shutting_down.load(Ordering::SeqCst) && sup.has_live_card().await {
+                    sup.ensure_running().await;
+                }
+            }
+        });
 
         self.wait_until_connected(Duration::from_millis(1500)).await;
     }
@@ -991,24 +1070,8 @@ impl UiSupervisor {
         {
             let mut st = self.state.lock().await;
             st.last_active_cmd = None;
-            if let Some(conn) = st.conn.as_ref()
-                && let Ok(mut line) = serde_json::to_string(&UiCommand::Quit)
-            {
-                line.push('\n');
-                let _ = conn.tx.send(line);
-            }
-            st.conn = None;
         }
-
-        let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            let waited = tokio::time::timeout(Duration::from_millis(600), child.wait()).await;
-            if waited.is_err() {
-                warn!("poe-overlay-ui did not exit promptly on shutdown; killing child");
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-        }
+        self.stop_current_child().await;
     }
 }
 

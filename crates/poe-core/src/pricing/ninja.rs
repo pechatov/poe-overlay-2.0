@@ -283,7 +283,7 @@ fn overview_types_for_kind(kind: ItemKind) -> &'static [&'static str] {
         ItemKind::Omen => &["Ritual", "Omens", "Currency"],
         ItemKind::Catalyst => &["Breach", "Catalysts", "Currency"],
         ItemKind::DistilledEmotion => &["Delirium", "Currency"],
-        ItemKind::FragmentOrTablet => &["Fragments", "Expedition", "Ultimatum", "Currency"],
+        ItemKind::Fragment => &["Fragments", "Expedition", "Ultimatum", "Currency"],
         _ => &["Currency"],
     }
 }

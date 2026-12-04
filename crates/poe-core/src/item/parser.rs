@@ -350,8 +350,11 @@ fn classify_kind(item_class: &str, rarity: ItemRarity, base_type: &str) -> ItemK
     if base.contains("essence of ") {
         return ItemKind::Essence;
     }
-    if cls.contains("tablet") || cls.contains("fragment") || cls.contains("pinnacle") {
-        return ItemKind::FragmentOrTablet;
+    if cls.contains("tablet") || base.contains("tablet") {
+        return ItemKind::Tablet;
+    }
+    if cls.contains("fragment") || cls.contains("pinnacle") {
+        return ItemKind::Fragment;
     }
     if rarity == ItemRarity::Currency || cls.contains("currency") {
         return ItemKind::Currency;
@@ -978,6 +981,20 @@ Item Level: 75
 +50 to maximum Life"#;
         let unk = parse_item(raw_unknown).unwrap();
         assert!(!unk.base_type_exact);
+
+        let raw_tablet = r#"Item Class: Tablets
+Rarity: Magic
+Teeming Breach Precursor Tablet of Radiance
+--------
+Item Level: 80
+--------
+10% increased Quantity of Items found in your Maps
+5% increased Monster Pack Size in your Maps"#;
+        let tab = parse_item(raw_tablet).unwrap();
+        assert_eq!(tab.kind, ItemKind::Tablet);
+        assert!(!tab.kind.is_commodity());
+        assert_eq!(tab.base_type, "Breach Precursor Tablet");
+        assert!(tab.base_type_exact);
     }
 
     #[test]

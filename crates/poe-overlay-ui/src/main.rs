@@ -32,6 +32,9 @@ struct Cli {
     /// Path to daemon UI Unix socket
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Expected parent daemon PID; exit immediately if parent disappears before connect
+    #[arg(long)]
+    parent_pid: Option<u32>,
     /// Show a local demo price card for N seconds and exit (for Hyprland spike verification)
     #[arg(long)]
     demo_secs: Option<u64>,
@@ -64,6 +67,7 @@ fn main() {
             }
         },
     };
+    let parent_pid = cli.parent_pid;
     let demo_secs = cli.demo_secs;
     let demo_monitor = cli.monitor.unwrap_or_default();
     let demo_left = cli.left;
@@ -93,7 +97,13 @@ fn main() {
             return;
         }
 
-        spawn_socket_reader(socket_path.clone(), panel.clone(), app.clone(), hold_guard.clone());
+        spawn_socket_reader(
+            socket_path.clone(),
+            parent_pid,
+            panel.clone(),
+            app.clone(),
+            hold_guard.clone(),
+        );
     });
 
     // Pass empty args to GTK so our clap flags are not rejected by GApplication.
@@ -113,8 +123,18 @@ fn load_css() {
     }
 }
 
+const MAX_INITIAL_CONNECT_ATTEMPTS: u32 = 20;
+
+fn parent_still_alive(expected_parent_pid: Option<u32>) -> bool {
+    match expected_parent_pid {
+        Some(expected) => std::os::unix::process::parent_id() == expected,
+        None => true,
+    }
+}
+
 fn spawn_socket_reader(
     socket_path: PathBuf,
+    parent_pid: Option<u32>,
     panel: Rc<PricePanel>,
     app: Application,
     hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
@@ -196,7 +216,13 @@ fn spawn_socket_reader(
     });
 
     thread::spawn(move || {
+        let mut attempts = 0u32;
         loop {
+            if !parent_still_alive(parent_pid) {
+                warn!(?parent_pid, "parent daemon exited before UI connected; exiting");
+                let _ = tx.send(UiCommand::Quit);
+                return;
+            }
             match UnixStream::connect(&socket_path) {
                 Ok(stream) => {
                     info!(socket = %socket_path.display(), "connected to poe-overlay daemon");
@@ -226,7 +252,23 @@ fn spawn_socket_reader(
                     return;
                 }
                 Err(e) => {
-                    error!(socket = %socket_path.display(), error = %e, "waiting for daemon socket");
+                    attempts += 1;
+                    if !parent_still_alive(parent_pid) || attempts >= MAX_INITIAL_CONNECT_ATTEMPTS {
+                        error!(
+                            socket = %socket_path.display(),
+                            attempts,
+                            error = %e,
+                            "could not connect to daemon socket; exiting"
+                        );
+                        let _ = tx.send(UiCommand::Quit);
+                        return;
+                    }
+                    warn!(
+                        socket = %socket_path.display(),
+                        attempt = attempts,
+                        error = %e,
+                        "waiting for daemon socket"
+                    );
                     thread::sleep(Duration::from_millis(250));
                 }
             }

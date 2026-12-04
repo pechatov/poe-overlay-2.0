@@ -38,7 +38,8 @@ pub enum ItemKind {
     Omen,
     Catalyst,
     DistilledEmotion,
-    FragmentOrTablet,
+    Fragment,
+    Tablet,
     Gem,
     Waystone,
     UniqueGear,
@@ -59,7 +60,7 @@ impl ItemKind {
                 | Self::Omen
                 | Self::Catalyst
                 | Self::DistilledEmotion
-                | Self::FragmentOrTablet
+                | Self::Fragment
         )
     }
 }

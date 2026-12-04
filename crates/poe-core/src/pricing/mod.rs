@@ -156,6 +156,20 @@ impl PricingEngine {
         self.rate_limiter.status("trade2_search")
     }
 
+    /// Non-blocking local league label for `ipc status` (never triggers network calls or waits on rate limits).
+    pub async fn status_league_label(&self) -> String {
+        if !self.config.league.eq_ignore_ascii_case("auto") && !self.config.league.is_empty() {
+            return self.config.league.clone();
+        }
+        match *self.resolved_league.read().await {
+            Some((ref name, fetched_at)) if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL => {
+                name.clone()
+            }
+            Some((ref name, _)) => format!("{name} (stale)"),
+            None => "auto (unresolved)".to_string(),
+        }
+    }
+
     pub async fn active_league(&self) -> String {
         self.active_league_cancellable(&RequestCancel::never())
             .await

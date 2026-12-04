@@ -756,12 +756,15 @@ fn build_search_query(
         );
     }
 
-    // Build `misc_filters` combining `gem_level`, `ilvl` (for Normal crafting bases), and `corrupted`.
+    // Build `misc_filters` combining `gem_level`, `gem_sockets`, `ilvl` (for Normal crafting bases), and `corrupted`.
     let mut misc_inner = serde_json::Map::new();
-    if let Some(glvl) = item.gem_level
-        && item.kind == ItemKind::Gem
-    {
-        misc_inner.insert("gem_level".into(), json!({ "min": glvl }));
+    if item.kind == ItemKind::Gem {
+        if let Some(glvl) = item.gem_level {
+            misc_inner.insert("gem_level".into(), json!({ "min": glvl }));
+        }
+        if item.sockets > 0 {
+            misc_inner.insert("gem_sockets".into(), json!({ "min": item.sockets }));
+        }
     }
     if item.rarity == ItemRarity::Normal
         && !item.kind.is_commodity()
@@ -1107,37 +1110,81 @@ Item Level: 82"#;
     }
 
     #[test]
-    fn gem_query_preserves_both_gem_level_and_corrupted_state() {
-        let raw_clean = r#"Item Class: Skill Gems
+    fn gem_query_preserves_gem_level_sockets_and_corrupted_state() {
+        let raw_2s = r#"Item Class: Skill Gems
 Rarity: Gem
 Spark
 --------
 Level: 20
-Quality: +20%"#;
-        let clean = parse_item(raw_clean).unwrap();
+Quality: +20%
+--------
+Sockets: S S"#;
+        let gem_2s = parse_item(raw_2s).unwrap();
         let cfg = Config::default();
-        let built_clean = build_search_query(&clean, &HashMap::new(), &cfg, SearchMode::Narrow);
+        let built_2s = build_search_query(&gem_2s, &HashMap::new(), &cfg, SearchMode::Narrow);
         assert_eq!(
-            built_clean.payload["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
+            built_2s.payload["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
             20
         );
         assert_eq!(
-            built_clean.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            built_2s.payload["query"]["filters"]["misc_filters"]["filters"]["gem_sockets"]["min"],
+            2
+        );
+        assert_eq!(
+            built_2s.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
             "false"
         );
 
-        let raw_corrupted = format!("{raw_clean}\n--------\nCorrupted");
-        let corrupted = parse_item(&raw_corrupted).unwrap();
-        let built_corrupted =
-            build_search_query(&corrupted, &HashMap::new(), &cfg, SearchMode::Narrow);
+        let raw_5s_corrupted = r#"Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 20
+Quality: +20%
+--------
+Sockets: S S S S S
+--------
+Corrupted"#;
+        let gem_5s = parse_item(raw_5s_corrupted).unwrap();
+        let built_5s = build_search_query(&gem_5s, &HashMap::new(), &cfg, SearchMode::Narrow);
         assert_eq!(
-            built_corrupted.payload["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
-            20
+            built_5s.payload["query"]["filters"]["misc_filters"]["filters"]["gem_sockets"]["min"],
+            5
         );
         assert_eq!(
-            built_corrupted.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            built_5s.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
             "true"
         );
+        assert_ne!(built_2s.payload, built_5s.payload);
+    }
+
+    #[test]
+    fn magic_tablet_builds_trade2_query_with_base_mods_and_corrupted() {
+        let raw = r#"Item Class: Tablets
+Rarity: Magic
+Teeming Breach Precursor Tablet of Radiance
+--------
+Item Level: 80
+--------
+10% increased Quantity of Items found in your Maps"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "#% increased quantity of items found in your maps"),
+            "explicit.stat_tablet_iiq".into(),
+        );
+        let built = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        assert!(built.has_comparability);
+        assert_eq!(built.payload["query"]["type"], "Breach Precursor Tablet");
+        assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "magic"
+        );
+        assert_eq!(
+            built.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
+        assert_eq!(built.matched_mods, 1);
     }
 
     #[test]

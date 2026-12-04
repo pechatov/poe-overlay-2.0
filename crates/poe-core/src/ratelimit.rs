@@ -65,13 +65,20 @@ pub struct RateLimitRule {
 }
 
 #[derive(Debug, Clone)]
+struct ServerObservation {
+    hits: u32,
+    observed_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 struct TrackedRule {
     rule: RateLimitRule,
-    /// When the high-water `current_hits` for this window was observed from GGG headers.
-    observed_at: Instant,
+    /// Active server-reported `(hits, observed_at)` observations within `period_secs`.
+    /// Retaining non-dominated newer observations ensures a lower fresh server count near
+    /// the end of an older window is never forgotten once the older window expires.
+    observations: Vec<ServerObservation>,
     /// Individual expiration timestamps for dispatched requests whose outcome/headers
     /// were not reported for this scope (timeouts, 503s, partial headers).
-    /// Each entry expires independently `period_secs` after its own dispatch/failure time.
     unconfirmed_expiries: Vec<Instant>,
 }
 
@@ -373,7 +380,36 @@ fn apply_headers_to_state(
                 && t.rule.period_secs == incoming.period_secs
         });
 
-        let active_unconfirmed: Vec<Instant> = prev_match
+        let period = Duration::from_secs(incoming.period_secs);
+        let prev_high_hits = prev_match
+            .map(|p| {
+                p.observations
+                    .iter()
+                    .filter(|o| now.duration_since(o.observed_at) < period)
+                    .map(|o| o.hits)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+
+        let mut observations: Vec<ServerObservation> = prev_match
+            .map(|p| {
+                p.observations
+                    .iter()
+                    .filter(|o| now.duration_since(o.observed_at) < period)
+                    // Any older observation with hits <= incoming.current_hits is strictly dominated
+                    // by the fresher observation at `now`.
+                    .filter(|o| o.hits > incoming.current_hits)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        observations.push(ServerObservation {
+            hits: incoming.current_hits,
+            observed_at: now,
+        });
+
+        let mut active_unconfirmed: Vec<Instant> = prev_match
             .map(|p| {
                 p.unconfirmed_expiries
                     .iter()
@@ -382,28 +418,26 @@ fn apply_headers_to_state(
                     .collect()
             })
             .unwrap_or_default();
+        // Only retire unconfirmed hits to the extent the fresh server count actually rose above
+        // the prior server high-water mark; an equal or lower out-of-order response cannot erase
+        // an unconfirmed timeout/headerless request.
+        let newly_confirmed = incoming.current_hits.saturating_sub(prev_high_hits) as usize;
+        if newly_confirmed >= active_unconfirmed.len() {
+            active_unconfirmed.clear();
+        } else if newly_confirmed > 0 {
+            active_unconfirmed.sort_unstable();
+            active_unconfirmed.drain(0..newly_confirmed);
+        }
 
-        let prev_in_window = prev_match.filter(|t| {
-            now.duration_since(t.observed_at) < Duration::from_secs(t.rule.period_secs)
+        let high_hits = observations.iter().map(|o| o.hits).max().unwrap_or(incoming.current_hits);
+        next_rules.push(TrackedRule {
+            rule: RateLimitRule {
+                current_hits: high_hits,
+                ..incoming
+            },
+            observations,
+            unconfirmed_expiries: active_unconfirmed,
         });
-
-        let tracked = match prev_in_window {
-            Some(prev) if incoming.current_hits < prev.rule.current_hits => TrackedRule {
-                rule: RateLimitRule {
-                    current_hits: prev.rule.current_hits,
-                    ..incoming
-                },
-                observed_at: prev.observed_at,
-                unconfirmed_expiries: active_unconfirmed,
-            },
-            _ => TrackedRule {
-                rule: incoming,
-                observed_at: now,
-                // Fresh higher/reset server count supersedes prior unconfirmed estimates.
-                unconfirmed_expiries: Vec::new(),
-            },
-        };
-        next_rules.push(tracked);
     }
 
     // Preserve any previously known rules whose scope was omitted from this response (e.g. partial
@@ -531,12 +565,13 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
 
 fn effective_hits_for_rule(tracked: &TrackedRule, in_flight: u32, now: Instant) -> u32 {
     let period = Duration::from_secs(tracked.rule.period_secs);
-    let elapsed = now.duration_since(tracked.observed_at);
-    let server_hits = if elapsed >= period {
-        0
-    } else {
-        tracked.rule.current_hits
-    };
+    let server_hits = tracked
+        .observations
+        .iter()
+        .filter(|o| now.duration_since(o.observed_at) < period)
+        .map(|o| o.hits)
+        .max()
+        .unwrap_or(0);
     let unconfirmed = tracked
         .unconfirmed_expiries
         .iter()
@@ -564,25 +599,33 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
     let mut max_wait = Duration::ZERO;
     for tracked in &state.rules {
         let period = Duration::from_secs(tracked.rule.period_secs);
-        let elapsed = now.duration_since(tracked.observed_at);
         let effective_hits = effective_hits_for_rule(tracked, state.in_flight, now);
 
         if tracked.rule.max_hits > 0 && effective_hits >= tracked.rule.max_hits {
-            let server_rem = period.checked_sub(elapsed).filter(|d| !d.is_zero());
-            let unconfirmed_rem = tracked
+            // Find the earliest active observation/unconfirmed expiry so we re-check as soon
+            // as any blocking hit ages out.
+            let earliest_obs_rem = tracked
+                .observations
+                .iter()
+                .filter_map(|o| period.checked_sub(now.duration_since(o.observed_at)))
+                .filter(|d| !d.is_zero())
+                .min();
+            let earliest_unconf_rem = tracked
                 .unconfirmed_expiries
                 .iter()
                 .filter(|&&exp| exp > now)
                 .min()
                 .map(|exp| exp.duration_since(now));
 
-            if let Some(rem) = server_rem {
-                max_wait = max_wait.max(rem);
-            } else if let Some(rem) = unconfirmed_rem {
-                max_wait = max_wait.max(rem);
-            } else if let Some(last_acq) = state.last_acquired
-                && let Some(rem) = period.checked_sub(now.duration_since(last_acq))
-            {
+            let wait = match (earliest_obs_rem, earliest_unconf_rem) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => state
+                    .last_acquired
+                    .and_then(|acq| period.checked_sub(now.duration_since(acq))),
+            };
+            if let Some(rem) = wait {
                 max_wait = max_wait.max(rem);
             }
         } else if tracked.rule.max_hits >= 3
@@ -1008,5 +1051,36 @@ mod tests {
             "timed-out request near window boundary was forgotten too early"
         );
         assert_eq!(st.summary, "1/1 (1s)");
+    }
+
+    #[tokio::test]
+    async fn lower_server_count_near_old_window_expiry_is_retained_after_old_window_ends() {
+        let rl = RateLimiter::new();
+        let make_hdrs = |hits: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("5:1:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(hits),
+            );
+            h
+        };
+
+        // Observe 4/5 at t = 0.
+        rl.update_from_headers("trade2_slide", &make_hdrs("4:1:0"), 200);
+        assert_eq!(rl.status("trade2_slide").summary, "4/5 (1s)");
+
+        // At t = 750ms, server window rolled over and fresh request reports 1/5.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        rl.update_from_headers("trade2_slide", &make_hdrs("1:1:0"), 200);
+        // While old observation is still active, high-water stays 4/5.
+        assert_eq!(rl.status("trade2_slide").summary, "4/5 (1s)");
+
+        // At t = 1150ms, old 4/5 observation has expired, but fresh 1/5 at 750ms is STILL active!
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(rl.status("trade2_slide").summary, "1/5 (1s)");
     }
 }

@@ -252,7 +252,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
         }
         ClientRequest::Status => {
             let pricing = state.pricing.read().await.clone();
-            let league = pricing.active_league().await;
+            let league = pricing.status_league_label().await;
             ClientResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 league,
@@ -422,14 +422,13 @@ async fn handle_price_check(
 
             (text, active_opt, cfg)
         } else {
-            // Opt-in best-effort `send_shortcut` mode: require watcher to be ready (past its
-            // initial startup snapshot) BEFORE sending Ctrl+C.
-            let Some((watch_epoch, seq_before)) = state.clipboard.ready_checkpoint() else {
+            // Opt-in best-effort `send_shortcut` mode: fail fast if watcher is not yet ready.
+            if state.clipboard.ready_checkpoint().is_none() {
                 warn!("clipboard watcher is not ready; skipping sendshortcut");
                 return ClientResponse::Ok {
                     message: Some("clipboard watcher starting; try again".into()),
                 };
-            };
+            }
 
             let active_win = match hypr::get_active_window().await {
                 Ok(w) => w,
@@ -465,10 +464,35 @@ async fn handle_price_check(
                 };
             }
 
-            let send_ms = now_unix_ms();
+            // Refresh checkpoint right before dispatching Ctrl+C so clipboard events during
+            // `hyprctl activewindow` are excluded from the dispatch window.
+            let Some((watch_epoch, seq_before)) = state.clipboard.ready_checkpoint() else {
+                warn!("clipboard watcher became unready; skipping sendshortcut");
+                return ClientResponse::Ok {
+                    message: Some("clipboard watcher restarting; try again".into()),
+                };
+            };
+
             if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                 return ClientResponse::Error {
                     message: format!("sendshortcut failed: {e}"),
+                };
+            }
+
+            // Capture dispatch confirmation timestamp AFTER Hyprland confirms sendshortcut.
+            // Any clipboard event already observed before dispatch confirmation is ambiguous
+            // (could be a clipboard manager republishing an older item) and is rejected.
+            let dispatch_confirmed_ms = now_unix_ms();
+            if state.clipboard.current_seq() != seq_before {
+                debug!(
+                    seq_before,
+                    latest_seq = state.clipboard.current_seq(),
+                    "rejecting ambiguous clipboard change observed before sendshortcut confirmation"
+                );
+                return ClientResponse::Ok {
+                    message: Some(
+                        "ambiguous clipboard change during Ctrl+C; press Ctrl+C manually".into(),
+                    ),
                 };
             }
 
@@ -477,7 +501,7 @@ async fn handle_price_check(
                 .wait_for_fresh_event(
                     watch_epoch,
                     seq_before,
-                    send_ms,
+                    dispatch_confirmed_ms,
                     Duration::from_millis(cfg.clipboard.copy_timeout_ms),
                 )
                 .await;
@@ -947,6 +971,8 @@ impl UiSupervisor {
         let mut cmd = Command::new(&bin);
         cmd.arg("--socket")
             .arg(&self.ui_sock_path)
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -1056,7 +1082,13 @@ impl UiSupervisor {
 
     async fn hide(&self, up_to_request_id: u64) {
         let mut st = self.state.lock().await;
-        st.last_active_cmd = None;
+        if st
+            .last_active_cmd
+            .as_ref()
+            .is_some_and(|active| active.req_gen <= up_to_request_id)
+        {
+            st.last_active_cmd = None;
+        }
         if let Some(conn) = st.conn.as_ref()
             && let Ok(mut line) = serde_json::to_string(&UiCommand::Hide { up_to_request_id })
         {
@@ -1168,5 +1200,43 @@ mod tests {
             }
             other => panic!("unexpected replay result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn delayed_hide_does_not_clear_newer_active_overlay() {
+        let (gen_tx, _rx) = watch::channel(10u64);
+        let sup = UiSupervisor::new(
+            PathBuf::from("/tmp/nonexistent-poe-overlay-test.sock"),
+            "cairo".into(),
+            Arc::new(gen_tx),
+        );
+        {
+            let mut st = sup.state.lock().await;
+            st.last_active_cmd = Some(ActiveOverlay {
+                req_gen: 10,
+                cmd: UiCommand::ShowError {
+                    request_id: 10,
+                    title: "newer".into(),
+                    message: "live".into(),
+                    placement: OverlayPlacement {
+                        monitor_name: "DP-1".into(),
+                        margin_left: 10,
+                        margin_top: 10,
+                        is_fallback: false,
+                    },
+                    opacity: 0.9,
+                    auto_hide_secs: 15,
+                },
+                expires_at: Some(Instant::now() + Duration::from_secs(15)),
+            });
+        }
+
+        // Delayed hide for an older generation (9) must preserve generation 10's replay state.
+        sup.hide(9).await;
+        assert!(sup.has_live_card().await);
+
+        // Hide covering generation 10 clears the replay state.
+        sup.hide(10).await;
+        assert!(!sup.has_live_card().await);
     }
 }

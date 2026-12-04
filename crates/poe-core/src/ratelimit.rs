@@ -161,33 +161,87 @@ impl RateLimitPermit {
 impl Drop for RateLimitPermit {
     fn drop(&mut self) {
         if !self.settled {
+            let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
             {
                 let mut st = self.state.lock().unwrap();
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
                     // Request reached the network but no response headers arrived (timeout/reset):
                     // record an unconfirmed hit with its OWN expiration `now + period_secs` in every
-                    // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over.
+                    // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over,
+                    // AND persist any newly exhausted window so daemon restarts cannot bypass it.
                     let now = Instant::now();
                     if st.rules.is_empty() {
-                        let until = now + Duration::from_secs(2);
+                        let dur = Duration::from_secs(2);
+                        let until = now + dur;
                         st.blocked_until = Some(match st.blocked_until {
                             Some(prev) if prev > until => prev,
                             _ => until,
                         });
                         st.recovering_from_backoff = true;
+                        persisted_deadlines.push(("cold_timeout".to_string(), dur));
                     } else {
                         for tracked in &mut st.rules {
                             tracked.unconfirmed_expiries.retain(|&exp| exp > now);
                             let exp = now + Duration::from_secs(tracked.rule.period_secs);
                             tracked.unconfirmed_expiries.push(exp);
+                            if let Some((scope_key, rem)) =
+                                exhausted_rule_deadline(tracked, now)
+                            {
+                                persisted_deadlines.push((scope_key, rem));
+                            }
                         }
                     }
+                }
+            }
+            if let Some(persister) = self.persister.as_ref() {
+                for (scope_key, rem) in persisted_deadlines {
+                    persister.record_deadline(&self.bucket_name, &scope_key, rem);
                 }
             }
             self.released.notify_waiters();
         }
     }
+}
+
+fn exhausted_rule_deadline(tracked: &TrackedRule, now: Instant) -> Option<(String, Duration)> {
+    if tracked.rule.max_hits == 0 {
+        return None;
+    }
+    let effective = effective_hits_for_rule(tracked, 0, now);
+    if effective < tracked.rule.max_hits {
+        return None;
+    }
+    let period = Duration::from_secs(tracked.rule.period_secs);
+    let earliest_obs_rem = tracked
+        .observations
+        .iter()
+        .filter_map(|o| period.checked_sub(now.duration_since(o.observed_at)))
+        .filter(|d| !d.is_zero())
+        .min();
+    let earliest_unconf_rem = tracked
+        .unconfirmed_expiries
+        .iter()
+        .filter(|&&exp| exp > now)
+        .min()
+        .map(|exp| exp.duration_since(now));
+    let rem = match (earliest_obs_rem, earliest_unconf_rem) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => period,
+    };
+    let scope_label = match tracked.rule.scope {
+        RateLimitScope::Ip => "ip",
+        RateLimitScope::Account => "account",
+    };
+    Some((
+        format!(
+            "{scope_label}_{}_{}",
+            tracked.rule.max_hits, tracked.rule.period_secs
+        ),
+        rem,
+    ))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -568,28 +622,18 @@ fn apply_headers_to_state(
             .unwrap_or_default();
 
         let high_hits = observations.iter().map(|o| o.hits).max().unwrap_or(incoming.current_hits);
-        if incoming.max_hits > 0 && high_hits >= incoming.max_hits {
-            // Persist exhausted window deadline per bucket + scope so a daemon restart cannot
-            // exceed an already-saturated GGG quota before the window expires.
-            let exhaust_rem = observations
-                .iter()
-                .filter_map(|o| period.checked_sub(now.duration_since(o.observed_at)))
-                .filter(|d| !d.is_zero())
-                .min()
-                .unwrap_or(period);
-            persisted_deadlines.push((
-                format!("{scope_label}_{}_{}", incoming.max_hits, incoming.period_secs),
-                exhaust_rem,
-            ));
-        }
-        next_rules.push(TrackedRule {
+        let tracked = TrackedRule {
             rule: RateLimitRule {
                 current_hits: high_hits,
                 ..incoming
             },
             observations,
             unconfirmed_expiries: active_unconfirmed,
-        });
+        };
+        if let Some((scope_key, rem)) = exhausted_rule_deadline(&tracked, now) {
+            persisted_deadlines.push((scope_key, rem));
+        }
+        next_rules.push(tracked);
     }
 
     // Preserve any previously known rules whose scope was omitted from this response (e.g. partial
@@ -601,6 +645,9 @@ fn apply_headers_to_state(
             if was_dispatched {
                 let exp = now + Duration::from_secs(kept.rule.period_secs);
                 kept.unconfirmed_expiries.push(exp);
+            }
+            if let Some((scope_key, rem)) = exhausted_rule_deadline(&kept, now) {
+                persisted_deadlines.push((scope_key, rem));
             }
             next_rules.push(kept);
         }
@@ -1395,6 +1442,53 @@ mod tests {
         assert!(
             start.elapsed() >= Duration::from_millis(800),
             "restarted RateLimiter bypassed exhausted HTTP 200 window: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_timeout_exhausted_quota_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-timeout-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:1:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static("1:1:0"),
+            );
+            rl1.update_from_headers("trade2_search", &h, 200);
+            assert!(!rl1.status("trade2_search").throttled);
+
+            // Second request is dispatched and times out (drops without headers) -> saturates 2/2.
+            let mut p = rl1.acquire("trade2_search").await;
+            p.mark_dispatched();
+            drop(p);
+            assert!(rl1.status("trade2_search").throttled);
+        }
+
+        // New limiter created after daemon restart must restore the timeout-exhausted window.
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_search").throttled,
+            "timeout-exhausted quota must persist across daemon restart"
+        );
+        let start = Instant::now();
+        let _permit = rl2.acquire("trade2_search").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "restarted RateLimiter bypassed timeout-exhausted window: {:?}",
             start.elapsed()
         );
 

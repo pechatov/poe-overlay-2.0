@@ -436,7 +436,9 @@ pub fn summarize_prices(mut values: Vec<f64>) -> (f64, f64, f64) {
     };
     let mean = slice.iter().sum::<f64>() / (slice.len() as f64);
 
-    (round2(min), round2(median), round2(mean))
+    // Keep full floating-point precision so sub-0.01 unit prices (e.g. 1/300 exalted) are not
+    // zeroed out before `stack_total` multiplication; UI handles display rounding.
+    (min, median, mean)
 }
 
 pub fn round2(v: f64) -> f64 {
@@ -537,5 +539,36 @@ mod tests {
         empty.median = 2.5;
         apply_stack_total(&mut empty, Some(10));
         assert_eq!(empty.stack_total, Some(25.0));
+    }
+
+    #[test]
+    fn cheap_stack_unit_price_preserves_precision_for_stack_total() {
+        let unit = 1.0 / 300.0;
+        let (min, median, mean) = summarize_prices(vec![unit, unit, unit]);
+        assert!(min > 0.0 && median > 0.0 && mean > 0.0);
+
+        let mut res = PriceResult {
+            source: PriceSource::Trade2,
+            currency: "exalted".into(),
+            min,
+            median,
+            mean,
+            total_listings: Some(3),
+            exchange_volume: None,
+            exchange_volume_currency: None,
+            listings: vec![],
+            stack_total: None,
+            trade_url: None,
+            mode_used: "narrow".into(),
+            cached: false,
+            unpriced: false,
+            skip_cache: false,
+            note: None,
+            league: Some("Runes of Aldur".into()),
+            league_stale: false,
+        };
+        assert!(res.has_numeric_quote());
+        apply_stack_total(&mut res, Some(300));
+        assert_eq!(res.stack_total, Some(1.0));
     }
 }

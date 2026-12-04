@@ -282,13 +282,23 @@ impl Trade2Pricer {
             });
         };
 
+        let (sample_incomplete, sample_note) =
+            assess_sample_completeness(amounts.len(), ids.len());
+        if sample_incomplete {
+            skip_cache = true;
+        }
         let (min, median, mean) = summarize_prices(amounts);
-        let note = match (extra_note, secondary_note) {
-            (Some(a), Some(b)) => Some(format!("{a}  •  {b}")),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let mut note_parts = Vec::new();
+        if let Some(a) = extra_note {
+            note_parts.push(a);
+        }
+        if let Some(s) = sample_note {
+            note_parts.push(s);
+        }
+        if let Some(b) = secondary_note {
+            note_parts.push(b);
+        }
+        let note = (!note_parts.is_empty()).then(|| note_parts.join("  •  "));
 
         Ok(PriceResult {
             source: PriceSource::Trade2,
@@ -963,6 +973,25 @@ fn parse_fractional_note_ratio(note: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// Compare usable priced listings against the requested fetch sample size.
+/// When fewer than half of the expected sample (for samples >= 3) survived fetch/filtering,
+/// mark the estimate `skip_cache` and disclose the exact usable sample size.
+fn assess_sample_completeness(
+    usable_prices: usize,
+    expected_sample: usize,
+) -> (bool, Option<String>) {
+    if expected_sample >= 3 && usable_prices * 2 < expected_sample {
+        (
+            true,
+            Some(format!(
+                "partial sample ({usable_prices}/{expected_sample} priced)"
+            )),
+        )
+    } else {
+        (false, None)
+    }
+}
+
 /// Normalize fetched trade2 listings to per-unit prices.
 /// For stackable items, preserves `item.stackSize`, normalizes whole-stack buyouts (`~b/o` / `~price`)
 /// to a per-unit price (without double-dividing fractional ratios like `100/20`), and excludes
@@ -1559,6 +1588,21 @@ Item Level: 82
             select_trade2_league(&poe2_leagues, "poe2").unwrap(),
             "Runes of Aldur"
         );
+    }
+
+    #[test]
+    fn incomplete_fetched_sample_marks_skip_cache_and_reports_usable_count() {
+        let (skip, note) = assess_sample_completeness(1, 10);
+        assert!(skip);
+        assert_eq!(note.as_deref(), Some("partial sample (1/10 priced)"));
+
+        let (skip_ok, note_ok) = assess_sample_completeness(8, 10);
+        assert!(!skip_ok);
+        assert!(note_ok.is_none());
+
+        let (skip_small, note_small) = assess_sample_completeness(1, 2);
+        assert!(!skip_small);
+        assert!(note_small.is_none());
     }
 
     #[test]

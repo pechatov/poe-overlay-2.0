@@ -1,33 +1,44 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader as StdBufReader};
-use std::os::unix::process::CommandExt;
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time::{Duration, timeout};
 use tracing::{debug, info, warn};
 
 const READ_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1200);
-const INITIAL_SNAPSHOT_PROBE_INTERVAL: Duration = Duration::from_millis(120);
-const LIST_TYPES_TIMEOUT: Duration = Duration::from_millis(500);
+const SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(500);
+const OFFER_RECEIVE_TIMEOUT_MS: u64 = 1000;
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
-/// Atomic snapshot captured directly from a Wayland `wl-paste --watch` selection change event.
+// Wayland protocol object IDs allocated by our lightweight client.
+const WL_DISPLAY_ID: u32 = 1;
+const WL_REGISTRY_ID: u32 = 2;
+const INITIAL_REG_SYNC_ID: u32 = 3;
+const WL_SEAT_ID: u32 = 4;
+const DATA_CONTROL_MGR_ID: u32 = 5;
+const DATA_CONTROL_DEV_ID: u32 = 6;
+const INITIAL_DEV_SYNC_ID: u32 = 7;
+const FIRST_DYNAMIC_ID: u32 = 8;
+
+/// Atomic clipboard snapshot captured directly from Wayland `zwlr_data_control_device_v1::selection`
+/// (or `ext_data_control_device_v1::selection`).
+/// Both `seq` and `triggered_mono_ms` are assigned synchronously at the exact moment the Wayland
+/// `selection` event arrives on the compositor socket — before any data transfer begins.
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardEvent {
     pub epoch: u64,
     pub seq: u64,
-    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ms) captured at `clip-frame` process entry
-    /// BEFORE reading stdin payload.
+    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ms) recorded when the Wayland `selection`
+    /// event arrived on the subscriber socket.
     pub triggered_mono_ms: u64,
-    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ms) captured in the watcher OS thread
-    /// when the frame arrived from `wl-paste`.
-    pub received_mono_ms: u64,
     pub text: String,
 }
 
@@ -38,15 +49,8 @@ struct WatcherState {
     event: ClipboardEvent,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ClipboardFrame {
-    #[serde(default)]
-    pub triggered_mono_ms: u64,
-    pub text: String,
-}
-
 /// Process-wide monotonic timestamp in milliseconds (`CLOCK_MONOTONIC`), immune to wall-clock
-/// adjustments and comparable across `poe-overlay` daemon and `clip-frame` child processes.
+/// adjustments.
 pub fn now_monotonic_ms() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -62,79 +66,68 @@ pub fn now_monotonic_ms() -> u64 {
     }
 }
 
-/// Synchronous `clip-frame` fast-path (runs BEFORE Tokio/clap startup so `triggered_mono_ms`
-/// is captured immediately at process entry with sub-millisecond overhead).
-/// Reads up to 64 KiB from stdin within a strict 1000ms monotonic deadline.
-pub fn run_clip_frame_blocking(triggered_mono_ms: u64) -> Result<bool> {
-    let deadline = triggered_mono_ms.saturating_add(1000);
-    let mut bytes = Vec::new();
-    let mut buf = [0u8; 4096];
+type SyncReply = oneshot::Sender<Option<(u64, u64)>>;
 
-    while bytes.len() < MAX_CLIPBOARD_BYTES {
-        let now = now_monotonic_ms();
-        if now >= deadline {
-            return Ok(false);
-        }
-        let rem_ms = (deadline - now).min(i32::MAX as u64) as i32;
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
-        if prc == 0 {
-            return Ok(false);
-        }
-        if prc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
-        }
-        let to_read = (MAX_CLIPBOARD_BYTES - bytes.len()).min(buf.len());
-        let n = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                buf.as_mut_ptr().cast::<libc::c_void>(),
-                to_read,
+struct WatcherControl {
+    stop: Arc<AtomicBool>,
+    wake_write_fd: RawFd,
+    sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WatcherControl {
+    fn wake(&self) {
+        let byte: u8 = 1;
+        let _ = unsafe {
+            libc::write(
+                self.wake_write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
             )
         };
-        if n == 0 {
-            break;
-        }
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
-        }
-        bytes.extend_from_slice(&buf[..n as usize]);
     }
 
-    let frame = ClipboardFrame {
-        triggered_mono_ms,
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-    };
-    println!("{}", serde_json::to_string(&frame)?);
-    Ok(true)
+    fn request_sync(&self) -> oneshot::Receiver<Option<(u64, u64)>> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut q = self.sync_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(tx);
+        }
+        self.wake();
+        rx
+    }
 }
 
-struct WatcherTask {
-    stop_tx: watch::Sender<bool>,
-    handle: JoinHandle<()>,
+impl Drop for WatcherControl {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            libc::close(self.wake_write_fd);
+        }
+    }
 }
 
-/// Manages an optional background `wl-paste --watch` listener.
-/// Separates the initial clipboard snapshot emitted at `wl-paste --watch` startup from genuine
-/// subsequent selection change events, and bumps `epoch` on every spawn/restart so waiters
-/// abort cleanly if the watcher restarts.
+/// Native Wayland `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1` clipboard
+/// subscriber.
+///
+/// Compared to spawning `wl-paste --watch`:
+/// - Zero child processes (no `fork+exec` latency, no orphan processes on `SIGKILL`).
+/// - Exact FIFO ordering via `wl_display::sync` barriers:
+///   - On startup, initial pre-existing selection offers are destroyed WITHOUT calling `receive`
+///     (never consuming `wl-copy --paste-once`) and `ready` is confirmed strictly by `wl_callback::done`.
+///   - Before `sendshortcut`, `sync_checkpoint()` runs a `wl_display::sync` roundtrip so every
+///     pre-dispatch `selection` event is guaranteed to have `seq <= seq_before`.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
     tx: Arc<watch::Sender<WatcherState>>,
     rx: watch::Receiver<WatcherState>,
-    task: Arc<Mutex<Option<WatcherTask>>>,
+    assigned_seq: Arc<AtomicU64>,
+    current_epoch: Arc<AtomicU64>,
+    control: Arc<Mutex<Option<WatcherControl>>>,
 }
 
 impl Default for ClipboardWatcher {
@@ -149,160 +142,77 @@ impl ClipboardWatcher {
         Self {
             tx: Arc::new(tx),
             rx,
-            task: Arc::new(Mutex::new(None)),
+            assigned_seq: Arc::new(AtomicU64::new(0)),
+            current_epoch: Arc::new(AtomicU64::new(0)),
+            control: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Enable the background `wl-paste --watch` task and wait briefly for its initial snapshot
-    /// to settle so the first hotkey cannot mistake pre-existing clipboard contents for Ctrl+C.
+    /// Start the native Wayland clipboard subscriber and wait briefly for its initial
+    /// `wl_display::sync` handshake to complete.
     pub async fn enable(&self) {
-        let mut guard = self.task.lock().await;
+        let mut guard = self.control.lock().await;
         if guard.is_some() {
             return;
         }
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let mut pipe_fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc != 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "failed to create clipboard watcher wake pipe"
+            );
+            return;
+        }
+        let wake_read_fd = pipe_fds[0];
+        let wake_write_fd = pipe_fds[1];
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+
         let state_tx = self.tx.clone();
+        let assigned_seq = self.assigned_seq.clone();
+        let current_epoch = self.current_epoch.clone();
+        let stop_bg = stop.clone();
+        let sync_queue_bg = sync_queue.clone();
 
-        let handle = tokio::spawn(async move {
-            let mut seq = state_tx.borrow().event.seq;
-            let mut epoch = state_tx.borrow().epoch;
-            let exe = std::env::current_exe().ok();
-            info!("starting wl-paste --watch clipboard listener (send_shortcut mode)");
-
-            loop {
-                if *stop_rx.borrow() {
-                    break;
+        let thread = match std::thread::Builder::new()
+            .name("poe-wl-clipboard".into())
+            .spawn(move || {
+                run_wayland_watcher_loop(
+                    wake_read_fd,
+                    stop_bg,
+                    sync_queue_bg,
+                    state_tx,
+                    assigned_seq,
+                    current_epoch,
+                );
+                unsafe {
+                    libc::close(wake_read_fd);
                 }
-
-                // Mark not-ready and bump epoch on every spawn/restart.
-                epoch = epoch.saturating_add(1);
-                state_tx.send_modify(|s| {
-                    s.epoch = epoch;
-                    s.ready = false;
-                });
-
-                let mut watch_proc = match spawn_pdeathsig_wl_paste(exe.clone()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(error = %e, "wl-paste --watch failed to spawn; retrying in 2s");
-                        tokio::select! {
-                            _ = stop_rx.changed() => break,
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                        }
-                    }
-                };
-
-                // Confirm readiness ONLY via an explicit discarded initial frame OR an explicit
-                // `wl-paste --list-types` confirmation that no plain-text selection is offered.
-                // Never treat a bare timeout as proof that the clipboard is empty.
-                let mut initialized = false;
-                while !initialized {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => {
-                            watch_proc.terminate();
-                            state_tx.send_modify(|s| s.ready = false);
-                            return;
-                        }
-                        first = watch_proc.line_rx.recv() => {
-                            match first {
-                                Some(_initial) => {
-                                    debug!(epoch, "discarded initial wl-paste --watch snapshot");
-                                    state_tx.send_modify(|s| {
-                                        s.epoch = epoch;
-                                        s.ready = true;
-                                    });
-                                    initialized = true;
-                                }
-                                None => break,
-                            }
-                        }
-                        _ = tokio::time::sleep(INITIAL_SNAPSHOT_PROBE_INTERVAL) => {
-                            match probe_clipboard_plain_text_offer().await {
-                                ClipboardOfferProbe::NoPlainText => {
-                                    debug!(epoch, "wl-paste --watch ready (confirmed no text/plain clipboard offer)");
-                                    state_tx.send_modify(|s| {
-                                        s.epoch = epoch;
-                                        s.ready = true;
-                                    });
-                                    initialized = true;
-                                }
-                                ClipboardOfferProbe::HasPlainText => {
-                                    debug!(epoch, "text/plain clipboard offer present; awaiting initial snapshot frame");
-                                }
-                                ClipboardOfferProbe::Unknown => {
-                                    debug!(epoch, "clipboard MIME probe inconclusive; keeping watcher not-ready");
-                                }
-                            }
-                        }
-                    }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    libc::close(wake_read_fd);
+                    libc::close(wake_write_fd);
                 }
-
-                if initialized {
-                    // All subsequent lines represent genuine selection change events.
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx.changed() => {
-                                watch_proc.terminate();
-                                state_tx.send_modify(|s| s.ready = false);
-                                return;
-                            }
-                            line_opt = watch_proc.line_rx.recv() => {
-                                match line_opt {
-                                    Some((received_mono_ms, line)) => {
-                                        let (triggered_mono_ms, text) =
-                                            match serde_json::from_str::<ClipboardFrame>(&line) {
-                                                Ok(frame) if frame.triggered_mono_ms > 0 => {
-                                                    (frame.triggered_mono_ms, frame.text)
-                                                }
-                                                Ok(frame) => (received_mono_ms, frame.text),
-                                                Err(_) => (received_mono_ms, String::new()),
-                                            };
-                                        seq = seq.saturating_add(1);
-                                        state_tx.send_modify(|s| {
-                                            s.epoch = epoch;
-                                            s.ready = true;
-                                            s.event = ClipboardEvent {
-                                                epoch,
-                                                seq,
-                                                triggered_mono_ms,
-                                                received_mono_ms,
-                                                text,
-                                            };
-                                        });
-                                        debug!(
-                                            epoch,
-                                            seq,
-                                            triggered_mono_ms,
-                                            received_mono_ms,
-                                            "clipboard change captured"
-                                        );
-                                    }
-                                    None => break,
-                                }
-                            }
-                        }
-                    }
-                }
-
-                watch_proc.terminate();
-                state_tx.send_modify(|s| s.ready = false);
-                tokio::select! {
-                    _ = stop_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
+                warn!(error = %e, "failed to spawn Wayland clipboard watcher thread");
+                return;
             }
-            state_tx.send_modify(|s| s.ready = false);
-            info!("stopped wl-paste --watch clipboard listener");
-        });
+        };
 
-        *guard = Some(WatcherTask { stop_tx, handle });
+        *guard = Some(WatcherControl {
+            stop,
+            wake_write_fd,
+            sync_queue,
+            thread: Some(thread),
+        });
         drop(guard);
 
-        // Wait briefly for the initial snapshot to be discarded before returning.
         let mut rx = self.rx.clone();
-        let _ = timeout(Duration::from_millis(300), async move {
+        let _ = timeout(Duration::from_millis(500), async move {
             while !rx.borrow().ready {
                 if rx.changed().await.is_err() {
                     break;
@@ -312,34 +222,46 @@ impl ClipboardWatcher {
         .await;
     }
 
-    /// Stop the background `wl-paste --watch` task and wait for its child process to exit.
+    /// Stop the native Wayland clipboard subscriber cleanly.
     pub async fn disable(&self) {
-        let existing = { self.task.lock().await.take() };
-        if let Some(w) = existing {
-            let _ = w.stop_tx.send(true);
-            let _ = timeout(Duration::from_millis(800), w.handle).await;
+        let existing = { self.control.lock().await.take() };
+        if let Some(ctrl) = existing {
+            let _ = tokio::task::spawn_blocking(move || drop(ctrl)).await;
         }
         self.tx.send_modify(|s| s.ready = false);
     }
 
     pub fn current_seq(&self) -> u64 {
-        self.rx.borrow().event.seq
+        self.assigned_seq.load(Ordering::SeqCst)
     }
 
-    /// Returns `Some((epoch, seq))` only when the watcher is active and past its initial snapshot.
+    /// Returns `Some((epoch, seq))` only when the subscriber is connected and past its initial
+    /// Wayland `sync` handshake. Uses `assigned_seq` so even an in-flight newer `selection` whose
+    /// pipe is still transferring immediately invalidates an older checkpoint.
     pub fn ready_checkpoint(&self) -> Option<(u64, u64)> {
         let s = self.rx.borrow();
         if s.ready {
-            Some((s.epoch, s.event.seq))
+            Some((s.epoch, self.assigned_seq.load(Ordering::SeqCst)))
         } else {
             None
         }
     }
 
-    /// Wait for a genuine post-startup selection change in the SAME `expected_epoch`, requiring
-    /// both the hook entry timestamp (`triggered_mono_ms`) and watcher arrival timestamp
-    /// (`received_mono_ms`) to be at or after `min_triggered_mono_ms`.
-    /// Immediately returns `None` if the watcher restarts or becomes unready.
+    /// Perform a Wayland `wl_display::sync` roundtrip on the subscriber socket and return
+    /// `(epoch, seq)` strictly AFTER the compositor has flushed all prior `selection` events.
+    /// Any `selection` event with `seq > returned_seq` in the same `epoch` is guaranteed by
+    /// Wayland FIFO ordering to have occurred strictly after this barrier.
+    pub async fn sync_checkpoint(&self) -> Option<(u64, u64)> {
+        let rx = {
+            let guard = self.control.lock().await;
+            let ctrl = guard.as_ref()?;
+            ctrl.request_sync()
+        };
+        timeout(SYNC_BARRIER_TIMEOUT, rx).await.ok()?.ok()?
+    }
+
+    /// Wait for a genuine post-barrier `selection` event in the SAME `expected_epoch`.
+    /// Immediately returns `None` if the subscriber disconnects/restarts or becomes unready.
     pub async fn wait_for_fresh_event(
         &self,
         expected_epoch: u64,
@@ -356,7 +278,6 @@ impl ClipboardWatcher {
             if cur.event.seq > since_seq
                 && cur.event.epoch == expected_epoch
                 && cur.event.triggered_mono_ms >= min_triggered_mono_ms
-                && cur.event.received_mono_ms >= min_triggered_mono_ms
             {
                 return Some(cur.event);
             }
@@ -373,7 +294,6 @@ impl ClipboardWatcher {
                 if cur.event.seq > since_seq
                     && cur.event.epoch == expected_epoch
                     && cur.event.triggered_mono_ms >= min_triggered_mono_ms
-                    && cur.event.received_mono_ms >= min_triggered_mono_ms
                 {
                     return Some(cur.event);
                 }
@@ -383,8 +303,656 @@ impl ClipboardWatcher {
     }
 }
 
+fn run_wayland_watcher_loop(
+    wake_read_fd: RawFd,
+    stop: Arc<AtomicBool>,
+    sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    state_tx: Arc<watch::Sender<WatcherState>>,
+    assigned_seq: Arc<AtomicU64>,
+    current_epoch: Arc<AtomicU64>,
+) {
+    info!("starting native Wayland data-control clipboard subscriber (send_shortcut mode)");
+
+    while !stop.load(Ordering::SeqCst) {
+        let epoch = current_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        state_tx.send_modify(|s| {
+            s.epoch = epoch;
+            s.ready = false;
+        });
+
+        match run_wayland_session(
+            epoch,
+            wake_read_fd,
+            &stop,
+            &sync_queue,
+            &state_tx,
+            &assigned_seq,
+            &current_epoch,
+        ) {
+            Ok(()) => break,
+            Err(e) => {
+                // Fail any pending sync_checkpoint callers immediately on disconnect.
+                drain_sync_queue_as_none(&sync_queue);
+                state_tx.send_modify(|s| s.ready = false);
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                warn!(epoch, error = %e, "Wayland clipboard subscriber disconnected; retrying in 1s");
+                let mut pfd = libc::pollfd {
+                    fd: wake_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                drain_wake_pipe(wake_read_fd);
+            }
+        }
+    }
+
+    drain_sync_queue_as_none(&sync_queue);
+    state_tx.send_modify(|s| s.ready = false);
+    info!("stopped native Wayland clipboard subscriber");
+}
+
+fn run_wayland_session(
+    epoch: u64,
+    wake_read_fd: RawFd,
+    stop: &Arc<AtomicBool>,
+    sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    state_tx: &Arc<watch::Sender<WatcherState>>,
+    assigned_seq: &Arc<AtomicU64>,
+    current_epoch: &Arc<AtomicU64>,
+) -> Result<()> {
+    let sock_path = resolve_wayland_socket_path()?;
+    let mut stream = UnixStream::connect(&sock_path)
+        .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
+    let sock_fd = stream.as_raw_fd();
+
+    // 1. Request global registry and perform initial roundtrip to discover seat & data-control manager.
+    write_wl_msg(&mut stream, WL_DISPLAY_ID, 1, &WL_REGISTRY_ID.to_ne_bytes())?; // get_registry
+    write_wl_msg(
+        &mut stream,
+        WL_DISPLAY_ID,
+        0,
+        &INITIAL_REG_SYNC_ID.to_ne_bytes(),
+    )?; // sync
+
+    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut seat_global: Option<(u32, u32)> = None;
+    let mut dc_global: Option<(u32, u32, String)> = None;
+    let mut reg_done = false;
+
+    while !reg_done {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        poll_readable_pair(sock_fd, wake_read_fd, 2000)?;
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        recv_into_buf(sock_fd, &mut read_buf)?;
+        while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
+            if obj_id == WL_DISPLAY_ID && opcode == 0 {
+                bail!("Wayland protocol error during registry sync");
+            }
+            if obj_id == WL_REGISTRY_ID && opcode == 0 {
+                if let Some((name, iface, ver)) = parse_registry_global(&payload) {
+                    if iface == "wl_seat" && seat_global.is_none() {
+                        seat_global = Some((name, ver.min(1)));
+                    } else if iface == "zwlr_data_control_manager_v1" {
+                        dc_global = Some((name, ver.min(1), iface));
+                    } else if iface == "ext_data_control_manager_v1" && dc_global.is_none() {
+                        dc_global = Some((name, ver.min(1), iface));
+                    }
+                }
+            } else if obj_id == INITIAL_REG_SYNC_ID && opcode == 0 {
+                reg_done = true;
+            }
+        }
+    }
+
+    let (seat_name, seat_ver) = seat_global.context("compositor did not advertise wl_seat")?;
+    let (dc_name, dc_ver, dc_iface) = dc_global.context(
+        "compositor advertised neither zwlr_data_control_manager_v1 nor ext_data_control_manager_v1",
+    )?;
+
+    // 2. Bind wl_seat + data-control manager, create data device, and issue startup sync barrier.
+    send_registry_bind(&mut stream, seat_name, "wl_seat", seat_ver, WL_SEAT_ID)?;
+    send_registry_bind(&mut stream, dc_name, &dc_iface, dc_ver, DATA_CONTROL_MGR_ID)?;
+    // get_data_device (opcode 1 on both zwlr_data_control_manager_v1 and ext_data_control_manager_v1)
+    let mut dev_args = Vec::with_capacity(8);
+    dev_args.extend_from_slice(&DATA_CONTROL_DEV_ID.to_ne_bytes());
+    dev_args.extend_from_slice(&WL_SEAT_ID.to_ne_bytes());
+    write_wl_msg(&mut stream, DATA_CONTROL_MGR_ID, 1, &dev_args)?;
+    write_wl_msg(
+        &mut stream,
+        WL_DISPLAY_ID,
+        0,
+        &INITIAL_DEV_SYNC_ID.to_ne_bytes(),
+    )?;
+
+    let mut offers: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut pending_syncs: HashMap<u32, SyncReply> = HashMap::new();
+    let mut free_client_ids: Vec<u32> = Vec::new();
+    let mut next_cb_id: u32 = FIRST_DYNAMIC_ID;
+    let mut ready = false;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = write_wl_msg(&mut stream, DATA_CONTROL_DEV_ID, 1, &[]); // destroy
+            return Ok(());
+        }
+
+        // Flush any sync_checkpoint requests queued while ready.
+        if ready {
+            let queued: Vec<SyncReply> = {
+                let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
+            for reply_tx in queued {
+                let cb_id = free_client_ids.pop().unwrap_or_else(|| {
+                    let id = next_cb_id;
+                    next_cb_id = next_cb_id.saturating_add(1);
+                    id
+                });
+                write_wl_msg(&mut stream, WL_DISPLAY_ID, 0, &cb_id.to_ne_bytes())?;
+                pending_syncs.insert(cb_id, reply_tx);
+            }
+        }
+
+        let (wl_ready, wake_ready) = poll_readable_pair(sock_fd, wake_read_fd, -1)?;
+        if wake_ready {
+            drain_wake_pipe(wake_read_fd);
+        }
+        if stop.load(Ordering::SeqCst) {
+            let _ = write_wl_msg(&mut stream, DATA_CONTROL_DEV_ID, 1, &[]);
+            return Ok(());
+        }
+        if !wl_ready {
+            continue;
+        }
+
+        recv_into_buf(sock_fd, &mut read_buf)?;
+        while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
+            if obj_id == WL_DISPLAY_ID && opcode == 0 {
+                let err_msg = parse_display_error(&payload);
+                bail!("Wayland display error: {err_msg}");
+            }
+            if obj_id == WL_DISPLAY_ID && opcode == 1 {
+                // wl_display::delete_id — recycle freed client object IDs per libwayland rules.
+                if let Some(freed) = read_u32(&payload, 0)
+                    && freed >= FIRST_DYNAMIC_ID
+                {
+                    free_client_ids.push(freed);
+                }
+                continue;
+            }
+            if obj_id == INITIAL_DEV_SYNC_ID && opcode == 0 {
+                ready = true;
+                state_tx.send_modify(|s| {
+                    s.epoch = epoch;
+                    s.ready = true;
+                });
+                debug!(epoch, iface = %dc_iface, "Wayland clipboard subscriber ready");
+                continue;
+            }
+            if opcode == 0
+                && let Some(reply_tx) = pending_syncs.remove(&obj_id)
+            {
+                let seq_now = assigned_seq.load(Ordering::SeqCst);
+                let _ = reply_tx.send(Some((epoch, seq_now)));
+                continue;
+            }
+            if obj_id == DATA_CONTROL_DEV_ID {
+                match opcode {
+                    0 => {
+                        // data_offer(new_id)
+                        if let Some(offer_id) = read_u32(&payload, 0) {
+                            offers.insert(offer_id, Vec::new());
+                        }
+                    }
+                    1 => {
+                        // selection(offer_id)
+                        let offer_id = read_u32(&payload, 0).unwrap_or(0);
+                        let mimes = if offer_id != 0 {
+                            offers.remove(&offer_id).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                        if !ready {
+                            // Startup pre-existing selection: destroy offer without calling
+                            // `receive` so one-shot clipboards are never consumed.
+                            if offer_id != 0 {
+                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                            }
+                            debug!(epoch, offer_id, "discarded initial Wayland selection offer");
+                            continue;
+                        }
+
+                        // Record exact monotonic arrival timestamp and sequence number
+                        // synchronously on the Wayland subscriber socket BEFORE data transfer.
+                        let selection_mono_ms = now_monotonic_ms();
+                        let this_seq = assigned_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+                        if offer_id == 0 {
+                            state_tx.send_modify(|s| {
+                                s.epoch = epoch;
+                                s.ready = true;
+                                s.event = ClipboardEvent {
+                                    epoch,
+                                    seq: this_seq,
+                                    triggered_mono_ms: selection_mono_ms,
+                                    text: String::new(),
+                                };
+                            });
+                            continue;
+                        }
+
+                        if let Some(mime) = select_best_text_mime(&mimes) {
+                            let mut fds = [0i32; 2];
+                            let prc = unsafe {
+                                libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK)
+                            };
+                            if prc == 0 {
+                                let read_fd = fds[0];
+                                let write_fd = fds[1];
+                                let send_res =
+                                    send_offer_receive(sock_fd, offer_id, mime, write_fd);
+                                unsafe {
+                                    libc::close(write_fd);
+                                }
+                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]); // destroy offer
+                                if send_res.is_ok() {
+                                    let st_tx = state_tx.clone();
+                                    let seq_ref = assigned_seq.clone();
+                                    let ep_ref = current_epoch.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("poe-wl-offer-read".into())
+                                        .spawn(move || {
+                                            let text = read_fd_with_deadline(
+                                                read_fd,
+                                                selection_mono_ms,
+                                                OFFER_RECEIVE_TIMEOUT_MS,
+                                            );
+                                            unsafe {
+                                                libc::close(read_fd);
+                                            }
+                                            if let Some(text) = text
+                                                && ep_ref.load(Ordering::SeqCst) == epoch
+                                                && seq_ref.load(Ordering::SeqCst) == this_seq
+                                            {
+                                                st_tx.send_modify(|s| {
+                                                    if s.epoch == epoch {
+                                                        s.event = ClipboardEvent {
+                                                            epoch,
+                                                            seq: this_seq,
+                                                            triggered_mono_ms: selection_mono_ms,
+                                                            text,
+                                                        };
+                                                    }
+                                                });
+                                                debug!(
+                                                    epoch,
+                                                    seq = this_seq,
+                                                    triggered_mono_ms = selection_mono_ms,
+                                                    "Wayland selection payload captured"
+                                                );
+                                            }
+                                        });
+                                } else {
+                                    unsafe {
+                                        libc::close(read_fd);
+                                    }
+                                }
+                            } else {
+                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                            }
+                        } else {
+                            // Non-text selection (e.g. image): destroy offer and advance seq.
+                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                            state_tx.send_modify(|s| {
+                                s.epoch = epoch;
+                                s.ready = true;
+                                s.event = ClipboardEvent {
+                                    epoch,
+                                    seq: this_seq,
+                                    triggered_mono_ms: selection_mono_ms,
+                                    text: String::new(),
+                                };
+                            });
+                        }
+                    }
+                    2 => {
+                        // finished
+                        bail!("Wayland data-control device finished");
+                    }
+                    3 => {
+                        // primary_selection(offer_id) — unused; destroy to avoid leaking offer IDs.
+                        let offer_id = read_u32(&payload, 0).unwrap_or(0);
+                        if offer_id != 0 {
+                            offers.remove(&offer_id);
+                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if opcode == 0
+                && let Some(mime_list) = offers.get_mut(&obj_id)
+            {
+                let mut off = 0usize;
+                if let Some(mime) = decode_wl_str(&payload, &mut off) {
+                    mime_list.push(mime);
+                }
+            }
+        }
+    }
+}
+
+fn select_best_text_mime(mimes: &[String]) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+        "TEXT",
+        "STRING",
+    ];
+    for &pref in PREFERRED {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(pref)) {
+            return Some(found.as_str());
+        }
+    }
+    mimes
+        .iter()
+        .find(|m| m.to_ascii_lowercase().starts_with("text/plain;"))
+        .map(String::as_str)
+}
+
+fn resolve_wayland_socket_path() -> Result<PathBuf> {
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
+    let path = PathBuf::from(&display);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let runtime_dir =
+        std::env::var("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set for Wayland")?;
+    Ok(PathBuf::from(runtime_dir).join(display))
+}
+
+fn encode_wl_str(buf: &mut Vec<u8>, s: &str) {
+    let len_with_nul = (s.len() + 1) as u32;
+    buf.extend_from_slice(&len_with_nul.to_ne_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+}
+
+fn decode_wl_str(payload: &[u8], offset: &mut usize) -> Option<String> {
+    let len_with_nul = read_u32(payload, *offset)? as usize;
+    *offset += 4;
+    let padded = (len_with_nul + 3) & !3;
+    if len_with_nul == 0 || *offset + padded > payload.len() {
+        return None;
+    }
+    let slice = &payload[*offset..*offset + len_with_nul - 1];
+    *offset += padded;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn read_u32(payload: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = payload.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(bytes))
+}
+
+fn build_wl_msg(obj_id: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+    let total = 8 + payload.len();
+    let header_word = ((total as u32) << 16) | (opcode as u32);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&obj_id.to_ne_bytes());
+    out.extend_from_slice(&header_word.to_ne_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn write_wl_msg(stream: &mut UnixStream, obj_id: u32, opcode: u16, payload: &[u8]) -> Result<()> {
+    let bytes = build_wl_msg(obj_id, opcode, payload);
+    stream.write_all(&bytes)?;
+    Ok(())
+}
+
+fn send_registry_bind(
+    stream: &mut UnixStream,
+    name: u32,
+    iface: &str,
+    version: u32,
+    new_id: u32,
+) -> Result<()> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&name.to_ne_bytes());
+    encode_wl_str(&mut payload, iface);
+    payload.extend_from_slice(&version.to_ne_bytes());
+    payload.extend_from_slice(&new_id.to_ne_bytes());
+    write_wl_msg(stream, WL_REGISTRY_ID, 0, &payload)
+}
+
+fn send_offer_receive(sock_fd: RawFd, offer_id: u32, mime: &str, pass_fd: RawFd) -> Result<()> {
+    let mut payload = Vec::new();
+    encode_wl_str(&mut payload, mime);
+    let msg_bytes = build_wl_msg(offer_id, 0, &payload);
+
+    let mut iov = libc::iovec {
+        iov_base: msg_bytes.as_ptr() as *mut libc::c_void,
+        iov_len: msg_bytes.len(),
+    };
+
+    #[repr(C)]
+    union CmsgSpace {
+        buf: [u8; 64],
+        _align: libc::cmsghdr,
+    }
+    let mut cmsg_space = CmsgSpace { buf: [0u8; 64] };
+    let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_iov = &mut iov;
+    hdr.msg_iovlen = 1;
+    hdr.msg_control = unsafe { cmsg_space.buf.as_mut_ptr().cast::<libc::c_void>() };
+    hdr.msg_controllen = cmsg_len;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+        std::ptr::copy_nonoverlapping(
+            (&pass_fd as *const RawFd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+
+    loop {
+        let rc = unsafe { libc::sendmsg(sock_fd, &hdr, libc::MSG_NOSIGNAL) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err.into());
+    }
+}
+
+fn poll_readable_pair(
+    sock_fd: RawFd,
+    wake_fd: RawFd,
+    timeout_ms: i32,
+) -> Result<(bool, bool)> {
+    let mut pfds = [
+        libc::pollfd {
+            fd: sock_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if rc == 0 {
+            bail!("timed out waiting for Wayland socket");
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            bail!("Wayland socket closed");
+        }
+        return Ok((
+            (pfds[0].revents & libc::POLLIN) != 0,
+            (pfds[1].revents & libc::POLLIN) != 0,
+        ));
+    }
+}
+
+fn recv_into_buf(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe {
+            libc::recv(
+                sock_fd,
+                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+                0,
+            )
+        };
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n as usize]);
+            return Ok(());
+        }
+        if n == 0 {
+            bail!("Wayland compositor closed connection");
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err.into());
+    }
+}
+
+fn next_wl_msg(buf: &mut Vec<u8>) -> Option<(u32, u16, Vec<u8>)> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let obj_id = read_u32(buf, 0)?;
+    let word = read_u32(buf, 4)?;
+    let size = (word >> 16) as usize;
+    let opcode = (word & 0xffff) as u16;
+    if size < 8 || buf.len() < size {
+        return None;
+    }
+    let payload = buf[8..size].to_vec();
+    buf.drain(0..size);
+    Some((obj_id, opcode, payload))
+}
+
+fn parse_registry_global(payload: &[u8]) -> Option<(u32, String, u32)> {
+    let name = read_u32(payload, 0)?;
+    let mut off = 4usize;
+    let iface = decode_wl_str(payload, &mut off)?;
+    let version = read_u32(payload, off)?;
+    Some((name, iface, version))
+}
+
+fn parse_display_error(payload: &[u8]) -> String {
+    let obj = read_u32(payload, 0).unwrap_or(0);
+    let code = read_u32(payload, 4).unwrap_or(0);
+    let mut off = 8usize;
+    let msg = decode_wl_str(payload, &mut off).unwrap_or_else(|| "unknown".into());
+    format!("object={obj} code={code}: {msg}")
+}
+
+fn read_fd_with_deadline(fd: RawFd, start_mono_ms: u64, timeout_ms: u64) -> Option<String> {
+    let deadline = start_mono_ms.saturating_add(timeout_ms);
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    while out.len() < MAX_CLIPBOARD_BYTES {
+        let now = now_monotonic_ms();
+        if now >= deadline {
+            return None;
+        }
+        let rem = (deadline - now).min(i32::MAX as u64) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem) };
+        if prc == 0 {
+            return None;
+        }
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        let to_read = (MAX_CLIPBOARD_BYTES - out.len()).min(tmp.len());
+        let n = unsafe { libc::read(fd, tmp.as_mut_ptr().cast::<libc::c_void>(), to_read) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                continue;
+            }
+            return None;
+        }
+        out.extend_from_slice(&tmp[..n as usize]);
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn drain_wake_pipe(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn drain_sync_queue_as_none(sync_queue: &Arc<StdMutex<Vec<SyncReply>>>) {
+    let pending: Vec<SyncReply> = {
+        let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for tx in pending {
+        let _ = tx.send(None);
+    }
+}
+
 /// Read current UTF-8 text from Wayland clipboard with a strict deadline and child kill on timeout
-/// so a hung clipboard owner can never deadlock the daemon.
+/// so a hung clipboard owner can never deadlock the daemon. Used in Manual mode and `parse --clipboard`.
 pub async fn read_clipboard_text() -> Result<String> {
     if let Ok(text) = run_wl_paste_with_timeout(&["--no-newline", "--type", "text/plain"]).await {
         return Ok(text);
@@ -442,196 +1010,6 @@ async fn run_wl_paste_with_timeout(args: &[&str]) -> Result<String> {
         })?
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClipboardOfferProbe {
-    HasPlainText,
-    NoPlainText,
-    Unknown,
-}
-
-fn classify_list_types_probe(success: bool, stdout: &str, stderr: &str) -> ClipboardOfferProbe {
-    if success {
-        let has_text = stdout.lines().any(|line| {
-            let t = line.trim().to_ascii_lowercase();
-            t == "text/plain"
-                || t.starts_with("text/plain;")
-                || t == "utf8_string"
-                || t == "text"
-                || t == "string"
-        });
-        if has_text {
-            ClipboardOfferProbe::HasPlainText
-        } else {
-            ClipboardOfferProbe::NoPlainText
-        }
-    } else {
-        let err = stderr.to_ascii_lowercase();
-        if err.contains("nothing is copied") || err.contains("no selection") {
-            ClipboardOfferProbe::NoPlainText
-        } else {
-            ClipboardOfferProbe::Unknown
-        }
-    }
-}
-
-/// Non-destructive MIME offer probe via `wl-paste --list-types` (never consumes one-shot data).
-async fn probe_clipboard_plain_text_offer() -> ClipboardOfferProbe {
-    let mut child = match Command::new("wl-paste")
-        .arg("--list-types")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return ClipboardOfferProbe::Unknown,
-    };
-
-    let mut stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => return ClipboardOfferProbe::Unknown,
-    };
-    let mut stderr = match child.stderr.take() {
-        Some(s) => s,
-        None => return ClipboardOfferProbe::Unknown,
-    };
-
-    let work = async move {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut limited_out = (&mut stdout).take(8192);
-        let mut limited_err = (&mut stderr).take(4096);
-        let (o, e, status) = tokio::join!(
-            limited_out.read_to_end(&mut out),
-            limited_err.read_to_end(&mut err),
-            child.wait()
-        );
-        if o.is_err() || e.is_err() {
-            return ClipboardOfferProbe::Unknown;
-        }
-        match status {
-            Ok(st) => classify_list_types_probe(
-                st.success(),
-                &String::from_utf8_lossy(&out),
-                &String::from_utf8_lossy(&err),
-            ),
-            Err(_) => ClipboardOfferProbe::Unknown,
-        }
-    };
-
-    timeout(LIST_TYPES_TIMEOUT, work)
-        .await
-        .unwrap_or(ClipboardOfferProbe::Unknown)
-}
-
-struct WatchedProcess {
-    line_rx: mpsc::UnboundedReceiver<(u64, String)>,
-    child_pid: Arc<StdMutex<Option<libc::pid_t>>>,
-}
-
-impl WatchedProcess {
-    fn terminate(&self) {
-        // Hold the PID mutex across `kill` so the supervisor thread cannot reap the child
-        // (risking PID reuse) until the signal has been delivered.
-        let guard = self.child_pid.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pid) = *guard {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-    }
-}
-
-impl Drop for WatchedProcess {
-    fn drop(&mut self) {
-        self.terminate();
-    }
-}
-
-/// Spawn `wl-paste --type text/plain --watch` on a dedicated OS thread with Linux
-/// `PR_SET_PDEATHSIG(SIGTERM)`. Because the spawning OS thread stays alive for the child's
-/// full lifetime, `PR_SET_PDEATHSIG` will not fire early on thread-pool churn, and if the daemon
-/// crashes or receives `SIGKILL`, the kernel immediately terminates `wl-paste`.
-fn spawn_pdeathsig_wl_paste(exe: Option<PathBuf>) -> Result<WatchedProcess> {
-    let (line_tx, line_rx) = mpsc::unbounded_channel();
-    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-    let child_pid: Arc<StdMutex<Option<libc::pid_t>>> = Arc::new(StdMutex::new(None));
-    let child_pid_bg = child_pid.clone();
-
-    std::thread::Builder::new()
-        .name("poe-wl-paste-watch".into())
-        .spawn(move || {
-            let parent_pid = unsafe { libc::getpid() };
-            let mut cmd = std::process::Command::new("wl-paste");
-            cmd.args(["--type", "text/plain", "--watch"]);
-            if let Some(ref exe_path) = exe {
-                cmd.arg(exe_path).arg("clip-frame");
-            } else {
-                cmd.args(["printf", "1\\n"]);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Close fork/prctl race window if the parent already died before prctl ran.
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(0);
-                    }
-                    Ok(())
-                });
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = init_tx.send(Err(anyhow::Error::new(e)));
-                    return;
-                }
-            };
-
-            {
-                let mut guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(child.id() as libc::pid_t);
-            }
-            let _ = init_tx.send(Ok(()));
-
-            if let Some(stdout) = child.stdout.take() {
-                let reader = StdBufReader::new(stdout);
-                for line in reader.lines() {
-                    match line {
-                        Ok(l) => {
-                            let recv_mono_ms = now_monotonic_ms();
-                            if line_tx.send((recv_mono_ms, l)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-
-            // Clear PID before reaping so `terminate()` can never signal a recycled PID.
-            {
-                let mut guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        })
-        .context("failed to spawn wl-paste supervisor thread")?;
-
-    init_rx
-        .recv()
-        .context("wl-paste supervisor thread exited before spawn")??;
-
-    Ok(WatchedProcess { line_rx, child_pid })
-}
-
 pub type SharedClipboardWatcher = Arc<ClipboardWatcher>;
 
 #[cfg(test)]
@@ -640,6 +1018,8 @@ mod tests {
 
     impl ClipboardWatcher {
         fn set_ready_for_test(&self, epoch: u64, seq: u64, triggered_mono_ms: u64, text: &str) {
+            self.current_epoch.store(epoch, Ordering::SeqCst);
+            self.assigned_seq.store(seq, Ordering::SeqCst);
             self.tx.send_modify(|s| {
                 s.epoch = epoch;
                 s.ready = true;
@@ -647,7 +1027,6 @@ mod tests {
                     epoch,
                     seq,
                     triggered_mono_ms,
-                    received_mono_ms: triggered_mono_ms,
                     text: text.to_string(),
                 };
             });
@@ -662,8 +1041,7 @@ mod tests {
         let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
         let dispatch_start_ms = 2000;
 
-        // Simulate PoE 2 updating clipboard at t=2003ms BEFORE `hyprctl sendshortcut` returns
-        // and before `wait_for_fresh_event` is even awaited.
+        // Simulate PoE 2 updating clipboard at t=2003ms BEFORE `hyprctl sendshortcut` returns.
         watcher.set_ready_for_test(epoch, seq_before + 1, 2003, "new hovered item");
 
         let ev = watcher
@@ -682,33 +1060,13 @@ mod tests {
         let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
         let dispatch_start_ms = 2000;
 
-        // Pre-dispatch clipboard manager event triggered before dispatch_start_ms must be ignored.
-        watcher.set_ready_for_test(epoch, seq_before + 1, 1995, "stale clipboard manager item");
+        // Pre-dispatch event triggered before dispatch_start_ms must be rejected.
+        watcher.set_ready_for_test(epoch, seq_before + 1, 1995, "stale item");
 
         let ev = watcher
             .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
-    }
-
-    #[test]
-    fn list_types_probe_distinguishes_text_offer_empty_and_error() {
-        assert_eq!(
-            classify_list_types_probe(true, "text/plain;charset=utf-8\nUTF8_STRING\n", ""),
-            ClipboardOfferProbe::HasPlainText
-        );
-        assert_eq!(
-            classify_list_types_probe(true, "image/png\n", ""),
-            ClipboardOfferProbe::NoPlainText
-        );
-        assert_eq!(
-            classify_list_types_probe(false, "", "Nothing is copied\n"),
-            ClipboardOfferProbe::NoPlainText
-        );
-        assert_eq!(
-            classify_list_types_probe(false, "", "Failed to connect to a compositor\n"),
-            ClipboardOfferProbe::Unknown
-        );
     }
 
     #[test]
@@ -721,5 +1079,50 @@ mod tests {
         watcher.set_ready_for_test(2, 42, 2000, "item A");
         assert_ne!(watcher.ready_checkpoint(), Some((1, 42)));
         assert_eq!(watcher.ready_checkpoint(), Some((2, 42)));
+    }
+
+    #[test]
+    fn wayland_wire_encoding_roundtrips_strings_and_globals() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&38u32.to_ne_bytes());
+        encode_wl_str(&mut payload, "zwlr_data_control_manager_v1");
+        payload.extend_from_slice(&2u32.to_ne_bytes());
+
+        let mut wire = build_wl_msg(WL_REGISTRY_ID, 0, &payload);
+        let (obj_id, opcode, decoded_payload) = next_wl_msg(&mut wire).unwrap();
+        assert_eq!(obj_id, WL_REGISTRY_ID);
+        assert_eq!(opcode, 0);
+        let (name, iface, ver) = parse_registry_global(&decoded_payload).unwrap();
+        assert_eq!(name, 38);
+        assert_eq!(iface, "zwlr_data_control_manager_v1");
+        assert_eq!(ver, 2);
+
+        assert_eq!(
+            select_best_text_mime(&[
+                "image/png".into(),
+                "text/plain".into(),
+                "text/plain;charset=utf-8".into(),
+            ]),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(select_best_text_mime(&["image/png".into()]), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Wayland compositor with zwlr/ext_data_control_manager_v1"]
+    async fn live_wayland_data_control_handshake_and_sync_barrier() {
+        let watcher = ClipboardWatcher::new();
+        watcher.enable().await;
+        let cp = watcher
+            .ready_checkpoint()
+            .expect("native Wayland clipboard subscriber should reach ready state");
+        let synced = watcher
+            .sync_checkpoint()
+            .await
+            .expect("wl_display::sync barrier should succeed");
+        assert_eq!(synced.0, cp.0);
+        assert!(synced.1 >= cp.1);
+        watcher.disable().await;
+        assert!(watcher.ready_checkpoint().is_none());
     }
 }

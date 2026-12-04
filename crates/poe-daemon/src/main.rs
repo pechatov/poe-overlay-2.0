@@ -3,7 +3,7 @@ mod daemon;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use poe_core::clipboard::{now_monotonic_ms, read_clipboard_text, run_clip_frame_blocking};
+use poe_core::clipboard::read_clipboard_text;
 use poe_core::config::{Config, SearchMode};
 use poe_core::hypr;
 use poe_core::ipc::{ClientRequest, ClientResponse};
@@ -47,9 +47,6 @@ enum Commands {
     },
     /// Print Hyprland monitor, cursor, and placement diagnostics for the spike
     Spike,
-    /// Internal helper used by `wl-paste --watch` to emit one atomic JSON frame per clipboard event
-    #[command(hide = true)]
-    ClipFrame,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -98,21 +95,8 @@ enum ConfigAction {
     Path,
 }
 
-fn main() -> Result<()> {
-    // Capture `CLOCK_MONOTONIC` at process entry BEFORE initializing Tokio or clap so
-    // `wl-paste --watch` hooks record arrival without ~15ms runtime-startup skew.
-    let entry_mono_ms = now_monotonic_ms();
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("clip-frame")) {
-        if !run_clip_frame_blocking(entry_mono_ms)? {
-            std::process::exit(124);
-        }
-        return Ok(());
-    }
-
-    tokio::runtime::Runtime::new()?.block_on(async_main(entry_mono_ms))
-}
-
-async fn async_main(entry_mono_ms: u64) -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -169,12 +153,6 @@ async fn async_main(entry_mono_ms: u64) -> Result<()> {
             }
         },
         Commands::Spike => run_spike_diagnostics().await,
-        Commands::ClipFrame => {
-            if !run_clip_frame_blocking(entry_mono_ms)? {
-                std::process::exit(124);
-            }
-            Ok(())
-        }
     }
 }
 

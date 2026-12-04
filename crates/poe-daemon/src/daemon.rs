@@ -503,13 +503,15 @@ async fn handle_price_check(
                 };
             }
 
-            // Refresh checkpoint and lower-bound timestamp immediately before dispatching Ctrl+C
-            // so fast clipboard updates from PoE 2 that arrive before `hyprctl` exits are accepted,
-            // while clipboard activity during `hyprctl activewindow` or prior to dispatch is ignored.
-            let Some((watch_epoch, seq_before)) = state.clipboard.ready_checkpoint() else {
-                warn!("clipboard watcher became unready; skipping sendshortcut");
+            // Perform a Wayland `wl_display::sync` roundtrip on the clipboard subscriber right
+            // before dispatching Ctrl+C so every pre-dispatch `selection` event is flushed and
+            // stamped with `seq <= seq_before` before `sendshortcut` fires.
+            let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
+                warn!("clipboard subscriber sync failed; skipping sendshortcut");
                 return ClientResponse::Ok {
-                    message: Some("clipboard watcher restarting; try again".into()),
+                    message: Some(
+                        "clipboard subscriber unavailable; press Ctrl+C manually".into(),
+                    ),
                 };
             };
 

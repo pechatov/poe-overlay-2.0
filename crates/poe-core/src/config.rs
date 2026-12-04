@@ -293,23 +293,43 @@ impl Config {
         if path.exists() {
             return Ok(());
         }
-        if let Some(parent) = path.parent() {
-            ensure_private_dir(parent)?;
-        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("config path {} has no parent dir", path.display()))?;
+        ensure_private_dir(parent)?;
+
         let rendered = toml::to_string_pretty(self)?;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(mut file) => {
-                file.write_all(rendered.as_bytes())?;
-                file.flush()?;
-                Ok(())
-            }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_name = format!(".config.toml.tmp.{}.{nanos}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(rendered.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e)
+                .with_context(|| format!("failed to write temp config {}", tmp_path.display()));
+        }
+
+        // Publish atomically without clobbering any config created concurrently.
+        let link_res = fs::hard_link(&tmp_path, path);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("failed to create {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("failed to publish {}", path.display())),
         }
     }
 }
@@ -449,6 +469,20 @@ mod tests {
 
         let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        // Must leave no leftover temp files and must never clobber an existing config.
+        let cfg_dir = cfg_path.parent().unwrap();
+        let entries: Vec<_> = fs::read_dir(cfg_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        fs::write(&cfg_path, "league = \"Custom\"\n").unwrap();
+        cfg.save_default_if_missing_at(&cfg_path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "league = \"Custom\"\n"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

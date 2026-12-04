@@ -54,22 +54,37 @@ impl CommodityPricer {
             return Err(PricingError::Cancelled.into());
         }
         let categories = overview_types_for_kind(item.kind);
-        self.ensure_categories(league, categories, cancel).await?;
-        if cancel.is_cancelled() {
-            return Err(PricingError::Cancelled.into());
-        }
-
         let key = item.base_type.to_ascii_lowercase();
-        let guard = self.snapshots.read().await;
-        // Only serve fresh snapshots; if refresh failed, never return an expired quote as fresh.
-        let quote = categories.iter().find_map(|&cat| {
-            guard
-                .get(&(league.to_string(), cat.to_string()))
-                .filter(|snap| snap.fetched_at.elapsed() < SNAPSHOT_TTL)
-                .and_then(|snap| snap.quotes.get(&key))
-                .cloned()
-        });
-        drop(guard);
+        let mut quote: Option<CommodityQuote> = None;
+
+        // Check each category incrementally: return immediately once a fresh quote is found
+        // instead of waiting for unrelated fallback categories to finish fetching.
+        for &cat in categories {
+            if cancel.is_cancelled() {
+                return Err(PricingError::Cancelled.into());
+            }
+            if let Some(q) = self.fresh_quote_in_category(league, cat, &key).await {
+                quote = Some(q);
+                break;
+            }
+            if !self.is_category_fresh(league, cat).await {
+                let fetch_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+                    res = self.fetch_poe_ninja_exchange(league, cat) => res,
+                };
+                if cancel.is_cancelled() {
+                    return Err(PricingError::Cancelled.into());
+                }
+                if let Ok(items) = fetch_res {
+                    self.replace_category_snapshot(league, cat, items).await;
+                    if let Some(q) = self.fresh_quote_in_category(league, cat, &key).await {
+                        quote = Some(q);
+                        break;
+                    }
+                }
+            }
+        }
 
         let Some(quote) = quote else {
             return Ok(None);
@@ -119,45 +134,30 @@ impl CommodityPricer {
             unpriced: false,
             skip_cache: false,
             note,
+            league: Some(league.to_string()),
+            league_stale: false,
         }))
     }
 
-    async fn ensure_categories(
+    async fn is_category_fresh(&self, league: &str, category: &str) -> bool {
+        let guard = self.snapshots.read().await;
+        guard
+            .get(&(league.to_string(), category.to_string()))
+            .is_some_and(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL)
+    }
+
+    async fn fresh_quote_in_category(
         &self,
         league: &str,
-        categories: &[&str],
-        cancel: &RequestCancel,
-    ) -> Result<()> {
-        let missing_or_stale: Vec<&str> = {
-            let guard = self.snapshots.read().await;
-            categories
-                .iter()
-                .copied()
-                .filter(|&cat| {
-                    !guard
-                        .get(&(league.to_string(), cat.to_string()))
-                        .is_some_and(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL)
-                })
-                .collect()
-        };
-
-        for cat in missing_or_stale {
-            if cancel.is_cancelled() {
-                return Err(PricingError::Cancelled.into());
-            }
-            let fetch_res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
-                res = self.fetch_poe_ninja_exchange(league, cat) => res,
-            };
-            if cancel.is_cancelled() {
-                return Err(PricingError::Cancelled.into());
-            }
-            if let Ok(items) = fetch_res {
-                self.replace_category_snapshot(league, cat, items).await;
-            }
-        }
-        Ok(())
+        category: &str,
+        key: &str,
+    ) -> Option<CommodityQuote> {
+        let guard = self.snapshots.read().await;
+        guard
+            .get(&(league.to_string(), category.to_string()))
+            .filter(|snap| snap.fetched_at.elapsed() < SNAPSHOT_TTL)
+            .and_then(|snap| snap.quotes.get(key))
+            .cloned()
     }
 
     async fn replace_category_snapshot(
@@ -618,5 +618,38 @@ mod tests {
         let item = crate::item::parse_item(raw).unwrap();
         let err = pricer.lookup(&item, "Runes of Aldur", &cancel).await.unwrap_err();
         assert!(err.is::<PricingError>());
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_from_first_fresh_category_without_fetching_fallbacks() {
+        // Use a client with tiny timeout and no network dependency: Runes is cached while
+        // SoulCores/Currency are absent; lookup must return immediately from Runes!
+        let pricer = CommodityPricer::new(
+            Client::builder()
+                .timeout(Duration::from_millis(50))
+                .build()
+                .unwrap(),
+        );
+        pricer
+            .replace_category_snapshot(
+                "Runes of Aldur",
+                "Runes",
+                vec![("iron rune".into(), dummy_quote(3.0))],
+            )
+            .await;
+
+        let raw = "Item Class: Socketable\nRarity: Currency\nIron Rune\n--------\nStack Size: 1/10";
+        let item = crate::item::parse_item(raw).unwrap();
+        assert_eq!(item.kind, ItemKind::RuneOrSoulCore);
+
+        let res = pricer
+            .lookup(&item, "Runes of Aldur", &RequestCancel::never())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.median, 3.0);
+        // Fallback categories were never populated/queried.
+        assert!(!pricer.is_category_fresh("Runes of Aldur", "SoulCores").await);
+        assert!(!pricer.is_category_fresh("Runes of Aldur", "Currency").await);
     }
 }

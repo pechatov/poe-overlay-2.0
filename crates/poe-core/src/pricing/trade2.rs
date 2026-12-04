@@ -144,6 +144,8 @@ impl Trade2Pricer {
                 unpriced: true,
                 skip_cache: true,
                 note: Some(note.into()),
+                league: Some(league.to_string()),
+                league_stale: false,
             });
         }
 
@@ -240,6 +242,8 @@ impl Trade2Pricer {
                 unpriced: false,
                 skip_cache,
                 note: Some("No matching listings found".into()),
+                league: Some(league.to_string()),
+                league_stale: false,
             });
         }
 
@@ -272,6 +276,8 @@ impl Trade2Pricer {
                 unpriced: true,
                 skip_cache: true,
                 note: Some("Listings found, but none have usable buyout prices".into()),
+                league: Some(league.to_string()),
+                league_stale: false,
             });
         };
 
@@ -300,6 +306,8 @@ impl Trade2Pricer {
             unpriced: false,
             skip_cache,
             note,
+            league: Some(league.to_string()),
+            league_stale: false,
         })
     }
 

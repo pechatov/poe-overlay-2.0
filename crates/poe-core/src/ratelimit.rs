@@ -1,6 +1,9 @@
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -122,8 +125,10 @@ impl Default for Bucket {
 
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
+    bucket_name: String,
     state: Arc<Mutex<BucketState>>,
     released: Arc<tokio::sync::Notify>,
+    persister: Option<Arc<DeadlinePersister>>,
     dispatched: bool,
     settled: bool,
 }
@@ -138,10 +143,13 @@ impl RateLimitPermit {
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
-        {
+        let server_deadline_rem = {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
-            apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
+            apply_headers_to_state(&mut st, headers, status_code, self.dispatched)
+        };
+        if let (Some(persister), Some(rem)) = (self.persister.as_ref(), server_deadline_rem) {
+            persister.record_deadline(&self.bucket_name, rem);
         }
         self.settled = true;
         self.released.notify_waiters();
@@ -180,17 +188,118 @@ impl Drop for RateLimitPermit {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedDeadlinesFile {
+    #[serde(default)]
+    deadlines_unix_ms: HashMap<String, u64>,
+}
+
+#[derive(Debug)]
+struct DeadlinePersister {
+    path: PathBuf,
+    lock: Mutex<HashMap<String, u64>>,
+}
+
+impl DeadlinePersister {
+    fn load(path: PathBuf) -> (Self, HashMap<String, Duration>) {
+        let now_ms = now_unix_ms();
+        let mut active_ms = HashMap::new();
+        let mut restored = HashMap::new();
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<PersistedDeadlinesFile>(&raw)
+        {
+            for (bucket, deadline_ms) in parsed.deadlines_unix_ms {
+                if deadline_ms > now_ms {
+                    let rem_ms = deadline_ms - now_ms;
+                    active_ms.insert(bucket.clone(), deadline_ms);
+                    restored.insert(bucket, Duration::from_millis(rem_ms));
+                }
+            }
+        }
+        (
+            Self {
+                path,
+                lock: Mutex::new(active_ms),
+            },
+            restored,
+        )
+    }
+
+    fn record_deadline(&self, bucket: &str, remaining: Duration) {
+        if remaining.is_zero() {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        let deadline_ms = now_ms.saturating_add(remaining.as_millis() as u64);
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now_ms);
+        let entry = guard.entry(bucket.to_string()).or_insert(0);
+        if deadline_ms > *entry {
+            *entry = deadline_ms;
+        }
+        let snapshot = PersistedDeadlinesFile {
+            deadlines_unix_ms: guard.clone(),
+        };
+        if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
+            warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn write_deadlines_atomic(path: &Path, data: &PersistedDeadlinesFile) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp, bytes)?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Tracks GGG's `X-Rate-Limit-*` headers and `Retry-After` (delta-seconds and HTTP-date)
 /// with serialized permit issuance, per-scope monotonic hit merging, cold-bucket single-flight
-/// protection, and immediate cancellation support.
+/// protection, disk-persisted server deadlines across daemon restarts, and immediate cancellation.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: Mutex<HashMap<String, Arc<Bucket>>>,
+    persister: Option<Arc<DeadlinePersister>>,
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load a rate limiter that persists server-confirmed `Retry-After` / active penalty
+    /// deadlines under `cache_dir/ratelimit_deadlines.json` and restores them before first use.
+    pub fn load(cache_dir: PathBuf) -> Self {
+        let path = cache_dir.join("ratelimit_deadlines.json");
+        let (persister, restored) = DeadlinePersister::load(path);
+        let mut buckets = HashMap::new();
+        let now = Instant::now();
+        for (name, rem) in restored {
+            let bucket = Bucket::default();
+            {
+                let mut st = bucket.state.lock().unwrap();
+                st.blocked_until = Some(now + rem);
+                st.recovering_from_backoff = true;
+            }
+            buckets.insert(name, Arc::new(bucket));
+        }
+        Self {
+            buckets: Mutex::new(buckets),
+            persister: Some(Arc::new(persister)),
+        }
     }
 
     fn bucket(&self, name: &str) -> Arc<Bucket> {
@@ -256,8 +365,10 @@ impl RateLimiter {
                 }
                 None => {
                     return Some(RateLimitPermit {
+                        bucket_name: bucket_name.to_string(),
                         state: bucket.state.clone(),
                         released: bucket.released.clone(),
+                        persister: self.persister.clone(),
                         dispatched: false,
                         settled: false,
                     });
@@ -268,8 +379,13 @@ impl RateLimiter {
 
     pub fn update_from_headers(&self, bucket_name: &str, headers: &HeaderMap, status_code: u16) {
         let bucket = self.bucket(bucket_name);
-        let mut st = bucket.state.lock().unwrap();
-        apply_headers_to_state(&mut st, headers, status_code, false);
+        let server_deadline_rem = {
+            let mut st = bucket.state.lock().unwrap();
+            apply_headers_to_state(&mut st, headers, status_code, false)
+        };
+        if let (Some(persister), Some(rem)) = (self.persister.as_ref(), server_deadline_rem) {
+            persister.record_deadline(bucket_name, rem);
+        }
     }
 
     pub fn status(&self, bucket_name: &str) -> RateLimitStatus {
@@ -317,13 +433,16 @@ impl RateLimiter {
     }
 }
 
+/// Apply server rate-limit headers to bucket state and return any server-confirmed backoff
+/// duration (`Retry-After`, HTTP 429, or active GGG penalty) that must survive daemon restarts.
 fn apply_headers_to_state(
     state: &mut BucketState,
     headers: &HeaderMap,
     status_code: u16,
     was_dispatched: bool,
-) {
+) -> Option<Duration> {
     let now = Instant::now();
+    let mut server_backoff: Option<Duration> = None;
 
     if let Some(retry_dur) = headers
         .get("retry-after")
@@ -337,6 +456,10 @@ fn apply_headers_to_state(
                 _ => until,
             });
             state.recovering_from_backoff = true;
+            server_backoff = Some(match server_backoff {
+                Some(prev) => prev.max(retry_dur),
+                None => retry_dur,
+            });
             warn!(
                 retry_secs = retry_dur.as_secs(),
                 status_code,
@@ -344,12 +467,17 @@ fn apply_headers_to_state(
             );
         }
     } else if status_code == 429 {
-        let until = now + Duration::from_secs(10);
+        let dur = Duration::from_secs(10);
+        let until = now + dur;
         state.blocked_until = Some(match state.blocked_until {
             Some(prev) if prev > until => prev,
             _ => until,
         });
         state.recovering_from_backoff = true;
+        server_backoff = Some(match server_backoff {
+            Some(prev) => prev.max(dur),
+            None => dur,
+        });
         warn!("received 429 without valid Retry-After; backing off 10s");
     } else if status_code < 400 {
         state.recovering_from_backoff = false;
@@ -379,10 +507,16 @@ fn apply_headers_to_state(
     // Merge incoming rules monotonically within their exact (scope, max_hits, period_secs).
     for incoming in parsed_rules {
         if incoming.active_penalty_secs > 0 {
-            let until = now + Duration::from_secs(incoming.active_penalty_secs);
+            let dur = Duration::from_secs(incoming.active_penalty_secs);
+            let until = now + dur;
             state.blocked_until = Some(match state.blocked_until {
                 Some(prev) if prev > until => prev,
                 _ => until,
+            });
+            state.recovering_from_backoff = true;
+            server_backoff = Some(match server_backoff {
+                Some(prev) => prev.max(dur),
+                None => dur,
             });
         }
 
@@ -459,6 +593,7 @@ fn apply_headers_to_state(
         });
         state.recovering_from_backoff = true;
     }
+    server_backoff
 }
 
 /// Parse RFC 9110 `Retry-After`: either integer delay-seconds or HTTP-date (IMF-fixdate / RFC 850 / asctime).
@@ -1161,5 +1296,42 @@ mod tests {
             .expect("second acquire should succeed immediately after p1 releases")
             .unwrap();
         drop(p2);
+    }
+
+    #[tokio::test]
+    async fn persisted_retry_after_survives_new_rate_limiter_instance() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("retry-after"),
+                HeaderValue::from_static("1"),
+            );
+            rl1.update_from_headers("trade2_search", &h, 429);
+            assert!(rl1.status("trade2_search").throttled);
+        }
+
+        // Simulate daemon restart: brand-new RateLimiter loaded from the same cache dir.
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_search").throttled,
+            "new RateLimiter must restore active Retry-After deadline before first HTTP request"
+        );
+        let start = Instant::now();
+        let _permit = rl2.acquire("trade2_search").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "restarted RateLimiter bypassed persisted Retry-After: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

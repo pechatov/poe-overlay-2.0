@@ -12,6 +12,24 @@ window.poe-overlay-window {
     font-size: 13px;
 }
 
+.poe-card.poe-compact {
+    padding: 6px 8px;
+    font-size: 11px;
+}
+
+.poe-card.poe-compact .poe-title {
+    font-size: 13px;
+}
+
+.poe-card.poe-compact .poe-price-main {
+    font-size: 16px;
+}
+
+.poe-card.poe-compact .poe-sep {
+    margin-top: 3px;
+    margin-bottom: 3px;
+}
+
 .poe-card.rarity-unique {
     border-color: rgba(175, 96, 37, 0.85);
 }

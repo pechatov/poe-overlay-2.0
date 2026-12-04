@@ -622,4 +622,16 @@ mod tests {
             ClipboardOfferProbe::Unknown
         );
     }
+
+    #[test]
+    fn ready_checkpoint_rejects_same_seq_after_watcher_restart() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(1, 42, 2000, "item A");
+        assert_eq!(watcher.ready_checkpoint(), Some((1, 42)));
+
+        // Simulate watcher restart: epoch bumps to 2 while seq remains 42.
+        watcher.set_ready_for_test(2, 42, 2000, "item A");
+        assert_ne!(watcher.ready_checkpoint(), Some((1, 42)));
+        assert_eq!(watcher.ready_checkpoint(), Some((2, 42)));
+    }
 }

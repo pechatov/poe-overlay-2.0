@@ -83,7 +83,10 @@ fn main() {
 
     app.connect_activate(move |app| {
         if !gtk4_layer_shell::is_supported() {
-            warn!("gtk4-layer-shell reports layer-shell protocol is not supported on this display");
+            error!(
+                "wlr-layer-shell is not supported on this display (ensure Wayland backend and libgtk4-layer-shell is loaded first); refusing to open a regular window"
+            );
+            std::process::exit(2);
         }
         load_css();
 
@@ -342,6 +345,8 @@ Adds 24 to 48 Physical Damage
         unpriced: false,
         skip_cache: false,
         note: None,
+        league: Some("Runes of Aldur".into()),
+        league_stale: false,
     };
     let placement = OverlayPlacement {
         monitor_name: monitor.to_string(),

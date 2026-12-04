@@ -14,6 +14,40 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const EDGE_PAD: i32 = 12;
+const DEFAULT_CARD_WIDTH: i32 = 360;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardLayoutBudget {
+    card_width: i32,
+    max_width_chars: i32,
+    max_listings: usize,
+    max_mods: usize,
+    compact: bool,
+}
+
+fn compute_card_budget(mon_w: i32, mon_h: i32) -> CardLayoutBudget {
+    let avail_w = (mon_w - EDGE_PAD * 2).max(160);
+    let card_width = DEFAULT_CARD_WIDTH.min(avail_w);
+    let avail_h = (mon_h - EDGE_PAD * 2).max(140);
+    let max_width_chars = ((card_width - 28).max(120) / 7).clamp(18, 48);
+    let compact = card_width < 340 || avail_h < 420;
+    let (max_listings, max_mods) = if avail_h < 280 {
+        (1, 1)
+    } else if avail_h < 420 {
+        (2, 2)
+    } else if avail_h < 560 {
+        (3, 4)
+    } else {
+        (5, 6)
+    };
+    CardLayoutBudget {
+        card_width,
+        max_width_chars,
+        max_listings,
+        max_mods,
+        compact,
+    }
+}
 
 pub struct PricePanel {
     window: ApplicationWindow,
@@ -58,7 +92,7 @@ impl PricePanel {
 
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("poe-card");
-        card.set_width_request(360);
+        card.set_width_request(DEFAULT_CARD_WIDTH);
         window.set_child(Some(&card));
 
         Self {
@@ -84,19 +118,22 @@ impl PricePanel {
             debug!(request_id, "ignoring stale ShowLoading");
             return;
         }
-        self.clear_card(Some(item.rarity), false);
-        self.append_item_header(item);
+        let (target_mon, budget) = self.resolve_monitor_and_budget(placement);
+        self.clear_card(Some(item.rarity), false, budget);
+        self.append_item_header(item, budget.max_width_chars);
         self.append_sep();
 
         let loading = Label::new(Some(&format!("Checking price in {league}…")));
         loading.set_xalign(0.0);
+        loading.set_wrap(true);
+        loading.set_max_width_chars(budget.max_width_chars);
         loading.add_css_class("poe-loading");
         self.card.append(&loading);
 
-        self.append_mods(item, 6);
+        self.append_mods(item, budget.max_mods, budget.max_width_chars);
         // Do not start auto-hide countdown while still loading; start it once ShowPrice/ShowError arrives.
         let _ = auto_hide_secs;
-        self.present_at(request_id, placement, opacity, 0);
+        self.present_at(request_id, placement, target_mon, opacity, 0);
     }
 
     pub fn show_price(
@@ -113,8 +150,9 @@ impl PricePanel {
             debug!(request_id, "ignoring stale ShowPrice");
             return;
         }
-        self.clear_card(Some(item.rarity), false);
-        self.append_item_header(item);
+        let (target_mon, budget) = self.resolve_monitor_and_budget(placement);
+        self.clear_card(Some(item.rarity), false, budget);
+        self.append_item_header(item, budget.max_width_chars);
         self.append_sep();
 
         // Hero price row
@@ -187,14 +225,15 @@ impl PricePanel {
             let sub_lbl = Label::new(Some(&sub_parts.join("  •  ")));
             sub_lbl.set_xalign(0.0);
             sub_lbl.set_wrap(true);
+            sub_lbl.set_max_width_chars(budget.max_width_chars);
             sub_lbl.add_css_class("poe-price-sub");
             self.card.append(&sub_lbl);
         }
 
         // Top listings (compact)
-        if !price.listings.is_empty() {
+        if !price.listings.is_empty() && budget.max_listings > 0 {
             self.append_sep();
-            for l in price.listings.iter().take(5) {
+            for l in price.listings.iter().take(budget.max_listings) {
                 let text = format!(
                     "{:>6} {:<4}  {}",
                     format_num(l.amount),
@@ -208,24 +247,37 @@ impl PricePanel {
             }
         }
 
-        self.append_mods(item, 6);
+        self.append_mods(item, budget.max_mods, budget.max_width_chars);
 
-        // Footer
+        // Footer (always includes confirmed league and stale indicator when applicable)
         self.append_sep();
-        let footer_text = if rate_limit.throttled {
-            format!(
-                "{}  •  RL wait {}s ({})",
-                price.mode_used, rate_limit.wait_secs, rate_limit.summary
-            )
+        let mut footer_parts = Vec::new();
+        if let Some(ref lg) = price.league
+            && !lg.is_empty()
+        {
+            if price.league_stale {
+                footer_parts.push(format!("{lg} (league stale)"));
+            } else {
+                footer_parts.push(lg.clone());
+            }
+        }
+        footer_parts.push(price.mode_used.clone());
+        if rate_limit.throttled {
+            footer_parts.push(format!(
+                "RL wait {}s ({})",
+                rate_limit.wait_secs, rate_limit.summary
+            ));
         } else {
-            format!("{}  •  RL: {}", price.mode_used, rate_limit.summary)
-        };
-        let footer = Label::new(Some(&footer_text));
+            footer_parts.push(format!("RL: {}", rate_limit.summary));
+        }
+        let footer = Label::new(Some(&footer_parts.join("  •  ")));
         footer.set_xalign(0.0);
+        footer.set_wrap(true);
+        footer.set_max_width_chars(budget.max_width_chars);
         footer.add_css_class("poe-footer");
         self.card.append(&footer);
 
-        self.present_at(request_id, placement, opacity, auto_hide_secs);
+        self.present_at(request_id, placement, target_mon, opacity, auto_hide_secs);
     }
 
     pub fn show_error(
@@ -241,10 +293,13 @@ impl PricePanel {
             debug!(request_id, "ignoring stale ShowError");
             return;
         }
-        self.clear_card(None, true);
+        let (target_mon, budget) = self.resolve_monitor_and_budget(placement);
+        self.clear_card(None, true, budget);
 
         let title_lbl = Label::new(Some(title));
         title_lbl.set_xalign(0.0);
+        title_lbl.set_wrap(true);
+        title_lbl.set_max_width_chars(budget.max_width_chars);
         title_lbl.add_css_class("poe-title");
         self.card.append(&title_lbl);
 
@@ -253,11 +308,17 @@ impl PricePanel {
         let err_lbl = Label::new(Some(message));
         err_lbl.set_xalign(0.0);
         err_lbl.set_wrap(true);
-        err_lbl.set_max_width_chars(46);
+        err_lbl.set_max_width_chars(budget.max_width_chars);
         err_lbl.add_css_class("poe-error-text");
         self.card.append(&err_lbl);
 
-        self.present_at(request_id, placement, opacity, auto_hide_secs.min(8));
+        self.present_at(
+            request_id,
+            placement,
+            target_mon,
+            opacity,
+            auto_hide_secs.min(8),
+        );
     }
 
     /// Real unmap: removes the OVERLAY layer surface from Hyprland's active layers
@@ -283,9 +344,43 @@ impl PricePanel {
         }
     }
 
-    fn clear_card(&self, rarity: Option<ItemRarity>, is_error: bool) {
+    fn resolve_monitor_and_budget(
+        &self,
+        placement: &OverlayPlacement,
+    ) -> (Option<gdk::Monitor>, CardLayoutBudget) {
+        let mon = if !placement.monitor_name.is_empty() {
+            match find_gdk_monitor(&placement.monitor_name) {
+                Some(m) => Some(m),
+                None => {
+                    warn!(
+                        connector = %placement.monitor_name,
+                        "GdkMonitor not found for connector; falling back to first monitor"
+                    );
+                    first_gdk_monitor()
+                }
+            }
+        } else {
+            first_gdk_monitor()
+        };
+        let budget = match mon.as_ref() {
+            Some(m) => {
+                let g = m.geometry();
+                compute_card_budget(g.width(), g.height())
+            }
+            None => compute_card_budget(1920, 1080),
+        };
+        (mon, budget)
+    }
+
+    fn clear_card(&self, rarity: Option<ItemRarity>, is_error: bool, budget: CardLayoutBudget) {
         while let Some(child) = self.card.first_child() {
             self.card.remove(&child);
+        }
+        self.card.set_width_request(budget.card_width);
+        if budget.compact {
+            self.card.add_css_class("poe-compact");
+        } else {
+            self.card.remove_css_class("poe-compact");
         }
         for cls in [
             "rarity-unique",
@@ -305,11 +400,12 @@ impl PricePanel {
         }
     }
 
-    fn append_item_header(&self, item: &ParsedItem) {
+    fn append_item_header(&self, item: &ParsedItem, max_width_chars: i32) {
         let title_text = item.name.as_deref().unwrap_or(&item.base_type);
         let title = Label::new(Some(title_text));
         title.set_xalign(0.0);
         title.set_wrap(true);
+        title.set_max_width_chars(max_width_chars);
         title.add_css_class("poe-title");
         title.add_css_class(rarity_css_class(item.rarity));
         self.card.append(&title);
@@ -317,6 +413,8 @@ impl PricePanel {
         if item.name.is_some() {
             let sub = Label::new(Some(&item.base_type));
             sub.set_xalign(0.0);
+            sub.set_wrap(true);
+            sub.set_max_width_chars(max_width_chars);
             sub.add_css_class("poe-subtitle");
             self.card.append(&sub);
         }
@@ -370,8 +468,8 @@ impl PricePanel {
         }
     }
 
-    fn append_mods(&self, item: &ParsedItem, max_mods: usize) {
-        if item.mods.is_empty() {
+    fn append_mods(&self, item: &ParsedItem, max_mods: usize, max_width_chars: i32) {
+        if item.mods.is_empty() || max_mods == 0 {
             return;
         }
         self.append_sep();
@@ -387,7 +485,7 @@ impl PricePanel {
             let lbl = Label::new(Some(&format!("{prefix}{}", m.text)));
             lbl.set_xalign(0.0);
             lbl.set_wrap(true);
-            lbl.set_max_width_chars(48);
+            lbl.set_max_width_chars(max_width_chars);
             lbl.add_css_class("poe-mod-line");
             match m.kind {
                 ModKind::Implicit => lbl.add_css_class("poe-mod-implicit"),
@@ -415,6 +513,7 @@ impl PricePanel {
         &self,
         request_id: u64,
         placement: &OverlayPlacement,
+        resolved_mon: Option<gdk::Monitor>,
         opacity: f64,
         auto_hide_secs: u64,
     ) {
@@ -430,20 +529,6 @@ impl PricePanel {
                 self.window.set_visible(false);
             }
 
-            let resolved_mon = if !placement.monitor_name.is_empty() {
-                match find_gdk_monitor(&placement.monitor_name) {
-                    Some(mon) => Some(mon),
-                    None => {
-                        warn!(
-                            connector = %placement.monitor_name,
-                            "GdkMonitor not found for connector; falling back to first monitor"
-                        );
-                        first_gdk_monitor()
-                    }
-                }
-            } else {
-                first_gdk_monitor()
-            };
             // Always bind layer-shell and margin clamping to the exact same GdkMonitor so
             // falling back never leaves the surface on a previous output with mismatched geometry.
             if let Some(ref mon) = resolved_mon {
@@ -502,7 +587,7 @@ impl PricePanel {
 
     fn clamp_margins_to_actual_card(&self, req_left: i32, req_top: i32) -> (i32, i32) {
         let (_, nat_w, _, _) = self.card.measure(Orientation::Horizontal, -1);
-        let width = nat_w.max(360);
+        let width = nat_w.max(self.card.width_request().max(160));
         let (_, nat_h, _, _) = self.card.measure(Orientation::Vertical, width);
         let height = nat_h.max(80);
 
@@ -622,5 +707,21 @@ mod tests {
         assert_eq!(format_num(1.0), "1");
         assert_eq!(format_num(3.5), "3.50");
         assert_eq!(format_num(557.6), "557.6");
+    }
+
+    #[test]
+    fn card_budget_scales_down_and_compacts_on_small_monitors() {
+        let small = compute_card_budget(360, 300);
+        assert_eq!(small.card_width, 336);
+        assert!(small.card_width + EDGE_PAD * 2 <= 360);
+        assert!(small.compact);
+        assert!(small.max_listings <= 2);
+        assert!(small.max_mods <= 2);
+
+        let ultrawide = compute_card_budget(2752, 1152);
+        assert_eq!(ultrawide.card_width, 360);
+        assert!(!ultrawide.compact);
+        assert_eq!(ultrawide.max_listings, 5);
+        assert_eq!(ultrawide.max_mods, 6);
     }
 }

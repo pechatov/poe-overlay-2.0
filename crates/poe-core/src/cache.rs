@@ -167,6 +167,8 @@ mod tests {
             unpriced: false,
             skip_cache: false,
             note: None,
+            league: Some("Runes of Aldur".into()),
+            league_stale: false,
         }
     }
 

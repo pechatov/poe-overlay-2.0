@@ -83,6 +83,29 @@ pub struct PriceResult {
     pub skip_cache: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Confirmed league used to price this item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub league: Option<String>,
+    /// True when league auto-detection refresh failed and a previously confirmed league was reused.
+    #[serde(default)]
+    pub league_stale: bool,
+}
+
+impl PriceResult {
+    /// Returns true only when this result carries a usable numeric quote with a known currency.
+    pub fn has_numeric_quote(&self) -> bool {
+        !self.unpriced
+            && self.total_listings != Some(0)
+            && !self.currency.is_empty()
+            && self.median > 0.0
+            && self.median.is_finite()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLeague {
+    pub name: String,
+    pub stale: bool,
 }
 
 pub struct PricingEngine {
@@ -105,7 +128,7 @@ impl PricingEngine {
         let cache_dir = Config::cache_dir();
         Self::new_with_shared(
             config,
-            Arc::new(RateLimiter::new()),
+            Arc::new(RateLimiter::load(cache_dir.clone())),
             Arc::new(PriceCache::load(cache_dir.clone())),
             Arc::new(trade2::Trade2StatsStore::new(cache_dir)),
         )
@@ -174,23 +197,27 @@ impl PricingEngine {
         }
     }
 
-    pub async fn active_league(&self) -> String {
-        self.active_league_cancellable(&RequestCancel::never())
-            .await
-            .unwrap_or_else(|_| "Standard".to_string())
+    pub async fn active_league(&self) -> Result<ResolvedLeague> {
+        self.active_league_cancellable(&RequestCancel::never()).await
     }
 
-    pub async fn active_league_cancellable(&self, cancel: &RequestCancel) -> Result<String> {
+    pub async fn active_league_cancellable(&self, cancel: &RequestCancel) -> Result<ResolvedLeague> {
         if !self.config.league.eq_ignore_ascii_case("auto") && !self.config.league.is_empty() {
-            return Ok(self.config.league.clone());
+            return Ok(ResolvedLeague {
+                name: self.config.league.clone(),
+                stale: false,
+            });
         }
         if let Some((ref name, fetched_at)) = *self.resolved_league.read().await
             && fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL
         {
-            return Ok(name.clone());
+            return Ok(ResolvedLeague {
+                name: name.clone(),
+                stale: false,
+            });
         }
 
-        // Coalesce concurrent discovery attempts (e.g. parallel `ipc status`) into a single probe.
+        // Coalesce concurrent discovery attempts into a single probe.
         let _guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
@@ -200,7 +227,10 @@ impl PricingEngine {
             let guard = self.resolved_league.read().await;
             if let Some((ref name, fetched_at)) = *guard {
                 if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL {
-                    return Ok(name.clone());
+                    return Ok(ResolvedLeague {
+                        name: name.clone(),
+                        stale: false,
+                    });
                 }
                 Some(name.clone())
             } else {
@@ -214,7 +244,10 @@ impl PricingEngine {
         if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
             *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
-            return Ok(league);
+            return Ok(ResolvedLeague {
+                name: league,
+                stale: false,
+            });
         }
         if cancel.is_cancelled() {
             return Err(PricingError::Cancelled.into());
@@ -230,14 +263,13 @@ impl PricingEngine {
             Ok(league) => {
                 info!(league = %league, "auto-detected active PoE 2 league via trade2");
                 *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
-                Ok(league)
+                Ok(ResolvedLeague {
+                    name: league,
+                    stale: false,
+                })
             }
             Err(e) if e.is::<PricingError>() => Err(e),
-            Err(e) => {
-                let fallback = stale_fallback.unwrap_or_else(|| "Standard".to_string());
-                warn!(error = %e, fallback = %fallback, "failed to refresh active league");
-                Ok(fallback)
-            }
+            Err(e) => resolve_league_discovery_failure(stale_fallback, e),
         }
     }
 
@@ -252,16 +284,15 @@ impl PricingEngine {
         }
 
         let mode = requested_mode.unwrap_or(self.config.pricing.default_mode);
-        let league = self.active_league_cancellable(cancel).await?;
+        let resolved_league = self.active_league_cancellable(cancel).await?;
+        let league = resolved_league.name;
+        let league_stale = resolved_league.stale;
         let cache_key = pricing_cache_key(&self.config, &league, &item.hash, mode);
 
         if let Some(mut hit) = self.cache.get(&cache_key) {
-            if let Some(stack) = item.stack_size
-                && stack > 1
-                && !hit.unpriced
-            {
-                hit.stack_total = Some(round2(hit.median * (stack as f64)));
-            }
+            hit.league = Some(league);
+            hit.league_stale = league_stale;
+            apply_stack_total(&mut hit, item.stack_size);
             return Ok(hit);
         }
 
@@ -291,6 +322,10 @@ impl PricingEngine {
             return Err(PricingError::Cancelled.into());
         }
 
+        result.league = Some(league);
+        result.league_stale = league_stale;
+        apply_stack_total(&mut result, item.stack_size);
+
         // Never cache unpriced or incomplete outcomes so transient issues don't poison the cache.
         if !result.unpriced && !result.skip_cache {
             let ttl = if item.kind.is_commodity() {
@@ -301,15 +336,33 @@ impl PricingEngine {
             self.cache.insert(cache_key, result.clone(), ttl);
         }
 
-        if let Some(stack) = item.stack_size
-            && stack > 1
-            && !result.unpriced
-        {
-            result.stack_total = Some(round2(result.median * (stack as f64)));
-        }
-
         Ok(result)
     }
+}
+
+fn resolve_league_discovery_failure(
+    stale_fallback: Option<String>,
+    err: anyhow::Error,
+) -> Result<ResolvedLeague> {
+    if let Some(prev) = stale_fallback {
+        warn!(error = %err, league = %prev, "failed to refresh active league; reusing previously confirmed league (stale)");
+        Ok(ResolvedLeague {
+            name: prev,
+            stale: true,
+        })
+    } else {
+        anyhow::bail!(
+            "cannot auto-detect active PoE 2 league ({err}); set `league = \"<League Name>\"` explicitly in config.toml"
+        );
+    }
+}
+
+fn apply_stack_total(result: &mut PriceResult, stack_size: Option<u32>) {
+    result.stack_total = if result.has_numeric_quote() {
+        stack_size.map(|s| round2(result.median * (s as f64)))
+    } else {
+        None
+    };
 }
 
 /// Build a cache key incorporating all search-affecting config settings so `ReloadConfig`
@@ -433,5 +486,53 @@ mod tests {
         diff_max.pricing.max_listings = 5;
         let k4 = pricing_cache_key(&diff_max, "Runes of Aldur", "abc", SearchMode::Narrow);
         assert_ne!(k1, k4);
+    }
+
+    #[test]
+    fn league_discovery_failure_without_confirmed_league_errors_instead_of_standard() {
+        let err = resolve_league_discovery_failure(None, anyhow::anyhow!("offline")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("config.toml"));
+        assert!(!msg.contains("Standard"));
+
+        let stale = resolve_league_discovery_failure(
+            Some("Runes of Aldur".into()),
+            anyhow::anyhow!("offline"),
+        )
+        .unwrap();
+        assert_eq!(stale.name, "Runes of Aldur");
+        assert!(stale.stale);
+    }
+
+    #[test]
+    fn empty_listings_never_computes_zero_stack_total() {
+        let mut empty = PriceResult {
+            source: PriceSource::Trade2,
+            currency: String::new(),
+            min: 0.0,
+            median: 0.0,
+            mean: 0.0,
+            total_listings: Some(0),
+            exchange_volume: None,
+            exchange_volume_currency: None,
+            listings: vec![],
+            stack_total: None,
+            trade_url: None,
+            mode_used: "narrow".into(),
+            cached: false,
+            unpriced: false,
+            skip_cache: false,
+            note: Some("No matching listings found".into()),
+            league: Some("Runes of Aldur".into()),
+            league_stale: false,
+        };
+        apply_stack_total(&mut empty, Some(10));
+        assert_eq!(empty.stack_total, None);
+
+        empty.currency = "exalted".into();
+        empty.total_listings = Some(5);
+        empty.median = 2.5;
+        apply_stack_total(&mut empty, Some(10));
+        assert_eq!(empty.stack_total, Some(25.0));
     }
 }

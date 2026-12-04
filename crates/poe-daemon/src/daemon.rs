@@ -144,7 +144,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     );
 
     let cache_dir = Config::cache_dir();
-    let rate_limiter = Arc::new(RateLimiter::new());
+    let rate_limiter = Arc::new(RateLimiter::load(cache_dir.clone()));
     let cache = Arc::new(PriceCache::load(cache_dir.clone()));
     let stats_store = Arc::new(Trade2StatsStore::new(cache_dir));
     let pricing = Arc::new(PricingEngine::new_with_shared(
@@ -553,11 +553,12 @@ async fn handle_price_check(
                             }
                         }
                     }
-                    if state.clipboard.current_seq() != ev.seq {
+                    if state.clipboard.ready_checkpoint() != Some((ev.epoch, ev.seq)) {
                         debug!(
+                            captured_epoch = ev.epoch,
                             captured_seq = ev.seq,
-                            latest_seq = state.clipboard.current_seq(),
-                            "discarding clipboard capture: selection changed mid-flight"
+                            latest_checkpoint = ?state.clipboard.ready_checkpoint(),
+                            "discarding clipboard capture: watcher restarted or selection changed mid-flight"
                         );
                         return ClientResponse::Ok {
                             message: Some("cancelled (clipboard changed)".into()),

@@ -1,0 +1,316 @@
+mod panel;
+
+use clap::Parser;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{Application, CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};
+use panel::PricePanel;
+use poe_core::config::Config;
+use poe_core::hypr::OverlayPlacement;
+use poe_core::ipc::UiCommand;
+use poe_core::item::parse_item;
+use poe_core::pricing::{Listing, PriceResult, PriceSource};
+use poe_core::ratelimit::RateLimitStatus;
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "poe-overlay-ui",
+    version,
+    about = "GTK4 + gtk4-layer-shell overlay UI for poe-overlay"
+)]
+struct Cli {
+    /// Path to daemon UI Unix socket
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Show a local demo price card for N seconds and exit (for Hyprland spike verification)
+    #[arg(long)]
+    demo_secs: Option<u64>,
+    /// Monitor connector override for --demo-secs (e.g. DP-1 or HDMI-A-1)
+    #[arg(long)]
+    monitor: Option<String>,
+    /// Left margin (logical px) for --demo-secs
+    #[arg(long, default_value_t = 40)]
+    left: i32,
+    /// Top margin (logical px) for --demo-secs
+    #[arg(long, default_value_t = 40)]
+    top: i32,
+}
+
+fn main() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let socket_path = cli.socket.unwrap_or_else(Config::ui_socket_path);
+    let demo_secs = cli.demo_secs;
+    let demo_monitor = cli.monitor.unwrap_or_default();
+    let demo_left = cli.left;
+    let demo_top = cli.top;
+
+    let app = Application::builder()
+        .application_id("dev.pechatov.PoeOverlayUi")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>> =
+        Rc::new(RefCell::new(None));
+
+    app.connect_activate(move |app| {
+        if !gtk4_layer_shell::is_supported() {
+            warn!("gtk4-layer-shell reports layer-shell protocol is not supported on this display");
+        }
+        load_css();
+
+        // Keep process warm even while the overlay surface is unmapped (hidden).
+        *hold_guard.borrow_mut() = Some(app.hold());
+
+        let panel = Rc::new(PricePanel::new(app));
+
+        if let Some(secs) = demo_secs {
+            run_demo(&panel, app, &hold_guard, secs, &demo_monitor, demo_left, demo_top);
+            return;
+        }
+
+        spawn_socket_reader(socket_path.clone(), panel.clone(), app.clone(), hold_guard.clone());
+    });
+
+    // Pass empty args to GTK so our clap flags are not rejected by GApplication.
+    let empty_args: [&str; 0] = [];
+    app.run_with_args(&empty_args);
+}
+
+fn load_css() {
+    let provider = CssProvider::new();
+    provider.load_from_string(include_str!("style.css"));
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn spawn_socket_reader(
+    socket_path: PathBuf,
+    panel: Rc<PricePanel>,
+    app: Application,
+    hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel::<UiCommand>();
+
+    // Poll channel cleanly on the GTK main loop without pulling in extra async crates.
+    let panel_ref = panel.clone();
+    let app_ref = app.clone();
+    let hold_ref = hold_guard.clone();
+    glib::timeout_add_local(Duration::from_millis(12), move || {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                UiCommand::ShowLoading {
+                    request_id,
+                    item,
+                    placement,
+                    league,
+                    opacity,
+                    auto_hide_secs,
+                } => {
+                    panel_ref.show_loading(
+                        request_id,
+                        &item,
+                        &placement,
+                        &league,
+                        opacity,
+                        auto_hide_secs,
+                    );
+                }
+                UiCommand::ShowPrice {
+                    request_id,
+                    item,
+                    price,
+                    placement,
+                    rate_limit,
+                    opacity,
+                    auto_hide_secs,
+                } => {
+                    panel_ref.show_price(
+                        request_id,
+                        &item,
+                        &price,
+                        &placement,
+                        &rate_limit,
+                        opacity,
+                        auto_hide_secs,
+                    );
+                }
+                UiCommand::ShowError {
+                    request_id,
+                    title,
+                    message,
+                    placement,
+                    opacity,
+                    auto_hide_secs,
+                } => {
+                    panel_ref.show_error(
+                        request_id,
+                        &title,
+                        &message,
+                        &placement,
+                        opacity,
+                        auto_hide_secs,
+                    );
+                }
+                UiCommand::Hide => panel_ref.hide(),
+                UiCommand::Ping => {}
+                UiCommand::Quit => {
+                    info!("received Quit from daemon; exiting poe-overlay-ui");
+                    panel_ref.hide();
+                    hold_ref.borrow_mut().take();
+                    app_ref.quit();
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+
+    thread::spawn(move || {
+        loop {
+            match UnixStream::connect(&socket_path) {
+                Ok(stream) => {
+                    info!(socket = %socket_path.display(), "connected to poe-overlay daemon");
+                    let reader = BufReader::new(stream);
+                    for line in reader.lines() {
+                        match line {
+                            Ok(raw) if !raw.trim().is_empty() => {
+                                match serde_json::from_str::<UiCommand>(&raw) {
+                                    Ok(cmd) => {
+                                        let is_quit = matches!(cmd, UiCommand::Quit);
+                                        if tx.send(cmd).is_err() || is_quit {
+                                            return;
+                                        }
+                                    }
+                                    Err(e) => warn!(error = %e, "invalid UiCommand JSON"),
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(error = %e, "socket read error");
+                                break;
+                            }
+                        }
+                    }
+                    warn!("daemon UI socket closed; exiting");
+                    let _ = tx.send(UiCommand::Quit);
+                    return;
+                }
+                Err(e) => {
+                    error!(socket = %socket_path.display(), error = %e, "waiting for daemon socket");
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    });
+}
+
+fn run_demo(
+    panel: &Rc<PricePanel>,
+    app: &Application,
+    hold_guard: &Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
+    secs: u64,
+    monitor: &str,
+    left: i32,
+    top: i32,
+) {
+    let sample_raw = r#"Item Class: Quarterstaves
+Rarity: Rare
+Blight Spire
+Expert Gothic Quarterstaff
+--------
+Quality: +20% (augmented)
+Physical Damage: 185-315 (augmented)
+Elemental Damage: 42-88 (augmented)
+Critical Hit Chance: 11.50%
+Attacks per Second: 1.68 (augmented)
+--------
+Item Level: 82
+--------
++40% to Physical Damage (rune)
+--------
+142% increased Physical Damage
+Adds 24 to 48 Physical Damage
+20% increased Attack Speed
++28 to Dexterity"#;
+
+    let item = parse_item(sample_raw).expect("sample item parses");
+    let price = PriceResult {
+        source: PriceSource::Trade2,
+        currency: "divine".into(),
+        min: 3.5,
+        median: 4.0,
+        mean: 4.2,
+        total_listings: 18,
+        listings: vec![
+            Listing {
+                amount: 3.5,
+                currency: "divine".into(),
+                account: "exile1".into(),
+                indexed: "2026-12-04T19:20:00Z".into(),
+            },
+            Listing {
+                amount: 4.0,
+                currency: "divine".into(),
+                account: "exile2".into(),
+                indexed: "2026-12-04T19:15:00Z".into(),
+            },
+            Listing {
+                amount: 4.0,
+                currency: "divine".into(),
+                account: "exile3".into(),
+                indexed: "2026-12-04T18:55:00Z".into(),
+            },
+        ],
+        stack_total: None,
+        trade_url: None,
+        mode_used: "narrow (3 mods)".into(),
+        cached: false,
+        note: None,
+    };
+    let placement = OverlayPlacement {
+        monitor_name: monitor.to_string(),
+        margin_left: left,
+        margin_top: top,
+        is_fallback: monitor.is_empty(),
+    };
+    let rl = RateLimitStatus {
+        wait_secs: 0,
+        summary: "2/5 (10s)".into(),
+        throttled: false,
+    };
+
+    panel.show_price(1, &item, &price, &placement, &rl, 0.94, 0);
+
+    let panel_hide = panel.clone();
+    let app_quit = app.clone();
+    let hold_drop = hold_guard.clone();
+    glib::timeout_add_local_once(Duration::from_secs(secs), move || {
+        panel_hide.hide();
+        // Give Wayland one frame to commit unmap before exiting so callers can observe unmapped state.
+        glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            hold_drop.borrow_mut().take();
+            app_quit.quit();
+        });
+    });
+}

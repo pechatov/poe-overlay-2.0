@@ -1,0 +1,483 @@
+use gtk4::cairo;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{Application, ApplicationWindow, Box as GtkBox, Label, Orientation, Separator};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use poe_core::hypr::OverlayPlacement;
+use poe_core::item::{ItemRarity, ModKind, ParsedItem};
+use poe_core::pricing::PriceResult;
+use poe_core::ratelimit::RateLimitStatus;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+pub struct PricePanel {
+    window: ApplicationWindow,
+    card: GtkBox,
+    last_request_id: Cell<u64>,
+    timer_gen: Rc<Cell<u64>>,
+}
+
+impl PricePanel {
+    pub fn new(app: &Application) -> Self {
+        let window = ApplicationWindow::builder()
+            .application(app)
+            .decorated(false)
+            .resizable(false)
+            .focusable(false)
+            .can_focus(false)
+            .build();
+        window.add_css_class("poe-overlay-window");
+
+        // Configure wlr-layer-shell BEFORE the surface is realized.
+        // Hyprland 0.56.2: OVERLAY renders reliably above true fullscreen;
+        // KeyboardMode::None + empty input_region avoids stealing focus or releasing held mouse buttons.
+        window.init_layer_shell();
+        window.set_namespace(Some("poe-overlay"));
+        window.set_layer(Layer::Overlay);
+        window.set_keyboard_mode(KeyboardMode::None);
+        window.set_exclusive_zone(-1);
+        window.set_anchor(Edge::Top, true);
+        window.set_anchor(Edge::Left, true);
+
+        // Enforce empty input region (full click-through) on every realize and map.
+        window.connect_realize(|w| {
+            apply_empty_input_region(w);
+        });
+        window.connect_map(|w| {
+            apply_empty_input_region(w);
+        });
+
+        let card = GtkBox::new(Orientation::Vertical, 4);
+        card.add_css_class("poe-card");
+        card.set_width_request(360);
+        window.set_child(Some(&card));
+
+        Self {
+            window,
+            card,
+            last_request_id: Cell::new(0),
+            timer_gen: Rc::new(Cell::new(0)),
+        }
+    }
+
+    pub fn show_loading(
+        &self,
+        request_id: u64,
+        item: &ParsedItem,
+        placement: &OverlayPlacement,
+        league: &str,
+        opacity: f64,
+        auto_hide_secs: u64,
+    ) {
+        self.clear_card(Some(item.rarity), false);
+        self.append_item_header(item);
+        self.append_sep();
+
+        let loading = Label::new(Some(&format!("Checking price in {league}…")));
+        loading.set_xalign(0.0);
+        loading.add_css_class("poe-loading");
+        self.card.append(&loading);
+
+        self.append_mods(item, 6);
+        self.present_at(request_id, placement, opacity, auto_hide_secs);
+    }
+
+    pub fn show_price(
+        &self,
+        request_id: u64,
+        item: &ParsedItem,
+        price: &PriceResult,
+        placement: &OverlayPlacement,
+        rate_limit: &RateLimitStatus,
+        opacity: f64,
+        auto_hide_secs: u64,
+    ) {
+        self.clear_card(Some(item.rarity), false);
+        self.append_item_header(item);
+        self.append_sep();
+
+        // Hero price row
+        let price_row = GtkBox::new(Orientation::Horizontal, 8);
+        let main_text = if price.total_listings == 0 && price.median == 0.0 {
+            "No listings".to_string()
+        } else {
+            format!("{} {}", format_num(price.median), short_currency(&price.currency))
+        };
+        let main_lbl = Label::new(Some(&main_text));
+        main_lbl.set_xalign(0.0);
+        main_lbl.set_hexpand(true);
+        main_lbl.add_css_class("poe-price-main");
+        price_row.append(&main_lbl);
+
+        let src_badge = Label::new(Some(price.source.label()));
+        src_badge.add_css_class("poe-badge");
+        price_row.append(&src_badge);
+
+        if price.cached {
+            let cached_badge = Label::new(Some("cached"));
+            cached_badge.add_css_class("poe-badge");
+            cached_badge.add_css_class("poe-badge-cached");
+            price_row.append(&cached_badge);
+        }
+        self.card.append(&price_row);
+
+        // Sub-line: min / mean / count / stack total
+        let mut sub_parts = Vec::new();
+        if price.total_listings > 0 {
+            if (price.min - price.median).abs() > 0.01 {
+                sub_parts.push(format!(
+                    "min {} {}",
+                    format_num(price.min),
+                    short_currency(&price.currency)
+                ));
+            }
+            sub_parts.push(format!("{} listings", price.total_listings));
+        }
+        if let Some(stack_total) = price.stack_total
+            && let Some(stack) = item.stack_size
+            && stack > 1
+        {
+            sub_parts.push(format!(
+                "stack ×{stack}: {} {}",
+                format_num(stack_total),
+                short_currency(&price.currency)
+            ));
+        }
+        if let Some(note) = &price.note {
+            sub_parts.push(note.clone());
+        }
+        if !sub_parts.is_empty() {
+            let sub_lbl = Label::new(Some(&sub_parts.join("  •  ")));
+            sub_lbl.set_xalign(0.0);
+            sub_lbl.set_wrap(true);
+            sub_lbl.add_css_class("poe-price-sub");
+            self.card.append(&sub_lbl);
+        }
+
+        // Top listings (compact)
+        if !price.listings.is_empty() {
+            self.append_sep();
+            for l in price.listings.iter().take(5) {
+                let text = format!(
+                    "{:>6} {:<4}  {}",
+                    format_num(l.amount),
+                    short_currency(&l.currency),
+                    compact_indexed(&l.indexed)
+                );
+                let lbl = Label::new(Some(&text));
+                lbl.set_xalign(0.0);
+                lbl.add_css_class("poe-listing-row");
+                self.card.append(&lbl);
+            }
+        }
+
+        self.append_mods(item, 6);
+
+        // Footer
+        self.append_sep();
+        let footer_text = if rate_limit.throttled {
+            format!(
+                "{}  •  RL wait {}s ({})",
+                price.mode_used, rate_limit.wait_secs, rate_limit.summary
+            )
+        } else {
+            format!("{}  •  RL: {}", price.mode_used, rate_limit.summary)
+        };
+        let footer = Label::new(Some(&footer_text));
+        footer.set_xalign(0.0);
+        footer.add_css_class("poe-footer");
+        self.card.append(&footer);
+
+        self.present_at(request_id, placement, opacity, auto_hide_secs);
+    }
+
+    pub fn show_error(
+        &self,
+        request_id: u64,
+        title: &str,
+        message: &str,
+        placement: &OverlayPlacement,
+        opacity: f64,
+        auto_hide_secs: u64,
+    ) {
+        self.clear_card(None, true);
+
+        let title_lbl = Label::new(Some(title));
+        title_lbl.set_xalign(0.0);
+        title_lbl.add_css_class("poe-title");
+        self.card.append(&title_lbl);
+
+        self.append_sep();
+
+        let err_lbl = Label::new(Some(message));
+        err_lbl.set_xalign(0.0);
+        err_lbl.set_wrap(true);
+        err_lbl.set_max_width_chars(46);
+        err_lbl.add_css_class("poe-error-text");
+        self.card.append(&err_lbl);
+
+        self.present_at(request_id, placement, opacity, auto_hide_secs.min(8));
+    }
+
+    /// Real unmap: removes the OVERLAY layer surface from Hyprland's active layers
+    /// so solitary/direct-scanout/tearing paths are not blocked while hidden.
+    pub fn hide(&self) {
+        self.timer_gen.set(self.timer_gen.get().wrapping_add(1));
+        if self.window.is_visible() {
+            debug!("unmapping poe-overlay layer surface");
+            self.window.set_visible(false);
+        }
+    }
+
+    fn clear_card(&self, rarity: Option<ItemRarity>, is_error: bool) {
+        while let Some(child) = self.card.first_child() {
+            self.card.remove(&child);
+        }
+        for cls in [
+            "rarity-unique",
+            "rarity-rare",
+            "rarity-magic",
+            "rarity-currency",
+            "rarity-gem",
+            "rarity-normal",
+            "state-error",
+        ] {
+            self.card.remove_css_class(cls);
+        }
+        if is_error {
+            self.card.add_css_class("state-error");
+        } else if let Some(r) = rarity {
+            self.card.add_css_class(rarity_css_class(r));
+        }
+    }
+
+    fn append_item_header(&self, item: &ParsedItem) {
+        let title_text = item.name.as_deref().unwrap_or(&item.base_type);
+        let title = Label::new(Some(title_text));
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        title.add_css_class("poe-title");
+        title.add_css_class(rarity_css_class(item.rarity));
+        self.card.append(&title);
+
+        if item.name.is_some() {
+            let sub = Label::new(Some(&item.base_type));
+            sub.set_xalign(0.0);
+            sub.add_css_class("poe-subtitle");
+            self.card.append(&sub);
+        }
+
+        let mut meta = Vec::new();
+        if let Some(ilvl) = item.item_level {
+            meta.push(format!("iLvl {ilvl}"));
+        }
+        if let Some(q) = item.quality
+            && q > 0
+        {
+            meta.push(format!("Q+{q}%"));
+        }
+        if let Some(tier) = item.waystone_tier {
+            meta.push(format!("Tier {tier}"));
+        }
+        if let Some(glvl) = item.gem_level {
+            meta.push(format!("Lvl {glvl}"));
+        }
+        if let Some(dps) = item.stats.dps {
+            meta.push(format!("DPS {dps:.1}"));
+        }
+        if let Some(pdps) = item.stats.pdps {
+            meta.push(format!("pDPS {pdps:.1}"));
+        }
+        if let Some(edps) = item.stats.edps {
+            meta.push(format!("eDPS {edps:.1}"));
+        }
+        if let Some(es) = item.stats.energy_shield {
+            meta.push(format!("ES {es}"));
+        }
+        if let Some(ev) = item.stats.evasion {
+            meta.push(format!("EV {ev}"));
+        }
+        if let Some(ar) = item.stats.armour {
+            meta.push(format!("AR {ar}"));
+        }
+        if item.corrupted {
+            meta.push("Corrupted".into());
+        }
+
+        if !meta.is_empty() {
+            let meta_lbl = Label::new(Some(&meta.join("  •  ")));
+            meta_lbl.set_xalign(0.0);
+            meta_lbl.set_wrap(true);
+            meta_lbl.add_css_class("poe-meta");
+            if item.corrupted {
+                meta_lbl.add_css_class("poe-corrupted");
+            }
+            self.card.append(&meta_lbl);
+        }
+    }
+
+    fn append_mods(&self, item: &ParsedItem, max_mods: usize) {
+        if item.mods.is_empty() {
+            return;
+        }
+        self.append_sep();
+        for m in item.mods.iter().take(max_mods) {
+            let prefix = match (&m.tier, m.kind) {
+                (Some(t), _) => format!("[{t}] "),
+                (None, ModKind::Implicit) => "(imp) ".to_string(),
+                (None, ModKind::Fractured) => "(frac) ".to_string(),
+                (None, ModKind::Rune) => "(rune) ".to_string(),
+                (None, ModKind::Enchant) => "(ench) ".to_string(),
+                _ => String::new(),
+            };
+            let lbl = Label::new(Some(&format!("{prefix}{}", m.text)));
+            lbl.set_xalign(0.0);
+            lbl.set_wrap(true);
+            lbl.set_max_width_chars(48);
+            lbl.add_css_class("poe-mod-line");
+            match m.kind {
+                ModKind::Implicit => lbl.add_css_class("poe-mod-implicit"),
+                ModKind::Rune => lbl.add_css_class("poe-mod-rune"),
+                ModKind::Fractured => lbl.add_css_class("poe-mod-fractured"),
+                _ => {}
+            }
+            self.card.append(&lbl);
+        }
+        if item.mods.len() > max_mods {
+            let more = Label::new(Some(&format!("+{} more mods", item.mods.len() - max_mods)));
+            more.set_xalign(0.0);
+            more.add_css_class("poe-meta");
+            self.card.append(&more);
+        }
+    }
+
+    fn append_sep(&self) {
+        let sep = Separator::new(Orientation::Horizontal);
+        sep.add_css_class("poe-sep");
+        self.card.append(&sep);
+    }
+
+    fn present_at(
+        &self,
+        request_id: u64,
+        placement: &OverlayPlacement,
+        opacity: f64,
+        auto_hide_secs: u64,
+    ) {
+        self.window.set_opacity(opacity.clamp(0.2, 1.0));
+
+        let same_visible_request =
+            self.window.is_visible() && self.last_request_id.get() == request_id;
+
+        if !same_visible_request {
+            // If moving to a new monitor or showing fresh, unmap first so set_monitor()
+            // takes effect cleanly before the first mapped frame without a visible jump.
+            if self.window.is_visible() {
+                self.window.set_visible(false);
+            }
+
+            if !placement.monitor_name.is_empty() {
+                if let Some(mon) = find_gdk_monitor(&placement.monitor_name) {
+                    self.window.set_monitor(Some(&mon));
+                } else {
+                    warn!(connector = %placement.monitor_name, "GdkMonitor not found for connector");
+                }
+            }
+
+            self.window.set_margin(Edge::Left, placement.margin_left);
+            self.window.set_margin(Edge::Top, placement.margin_top);
+            self.window.present();
+            apply_empty_input_region(&self.window);
+            info!(
+                monitor = %placement.monitor_name,
+                left = placement.margin_left,
+                top = placement.margin_top,
+                "mapped poe-overlay layer surface"
+            );
+        }
+
+        self.last_request_id.set(request_id);
+
+        // Schedule auto-hide timer (cancelling any previous timer via generation counter).
+        let next_gen = self.timer_gen.get().wrapping_add(1);
+        self.timer_gen.set(next_gen);
+        if auto_hide_secs > 0 {
+            let gen_ref = self.timer_gen.clone();
+            let win = self.window.clone();
+            glib::timeout_add_local_once(Duration::from_secs(auto_hide_secs), move || {
+                if gen_ref.get() == next_gen && win.is_visible() {
+                    debug!("auto-hiding poe-overlay layer surface");
+                    win.set_visible(false);
+                }
+            });
+        }
+    }
+}
+
+fn apply_empty_input_region(window: &ApplicationWindow) {
+    if let Some(surface) = window.surface() {
+        let empty = cairo::Region::create();
+        surface.set_input_region(Some(&empty));
+    }
+}
+
+fn find_gdk_monitor(connector: &str) -> Option<gdk::Monitor> {
+    let display = gdk::Display::default()?;
+    let monitors = display.monitors();
+    for idx in 0..monitors.n_items() {
+        if let Some(obj) = monitors.item(idx)
+            && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+            && mon
+                .connector()
+                .is_some_and(|c| c.as_str().eq_ignore_ascii_case(connector))
+        {
+            return Some(mon);
+        }
+    }
+    None
+}
+
+fn rarity_css_class(r: ItemRarity) -> &'static str {
+    match r {
+        ItemRarity::Unique => "rarity-unique",
+        ItemRarity::Rare => "rarity-rare",
+        ItemRarity::Magic => "rarity-magic",
+        ItemRarity::Currency => "rarity-currency",
+        ItemRarity::Gem => "rarity-gem",
+        ItemRarity::Normal | ItemRarity::Unknown => "rarity-normal",
+    }
+}
+
+fn short_currency(cur: &str) -> &str {
+    match cur.to_ascii_lowercase().as_str() {
+        "exalted" | "exalted orb" => "ex",
+        "divine" | "divine orb" => "div",
+        "chaos" | "chaos orb" => "chaos",
+        "alchemy" | "orb of alchemy" => "alch",
+        "regal" | "regal orb" => "regal",
+        "vaal" | "vaal orb" => "vaal",
+        _ => cur,
+    }
+}
+
+fn format_num(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else if v < 10.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn compact_indexed(raw: &str) -> &str {
+    // ISO timestamp like "2026-12-04T19:30:00Z" -> show date/time compactly.
+    if raw.len() >= 16 {
+        &raw[5..16]
+    } else {
+        raw
+    }
+}

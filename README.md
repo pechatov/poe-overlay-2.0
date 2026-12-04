@@ -1,0 +1,59 @@
+# poe-overlay (v0.1 — Phase 0 MVP)
+
+Hyprland-native, lightweight open-source Path of Exile 2 overlay and multitool.
+
+## Architecture (v0.1)
+
+- **`crates/poe-core`** — pure Rust library without UI/GTK dependencies:
+  - PoE 2 clipboard item parser (currency, gear, uniques, waystones, gems, DPS, `Ctrl+Alt+C` tiers)
+  - Pricing engine (`poe2scout` / `poe.ninja` for commodities, official `trade2` search + fetch with Narrow/Wide modes & outlier trimming)
+  - GGG `X-Rate-Limit-*` / `Retry-After` rate limiter and disk-backed TTL cache (`~/.cache/poe-overlay`)
+  - Hyprland IPC helpers (`activewindow` focus guard, `sendshortcut CTRL, C`, logical-pixel multi-monitor placement)
+  - `wl-paste --watch` clipboard event watcher (detects duplicate copies of the same item)
+- **`crates/poe-daemon` (`poe-overlay`)** — headless daemon (no GTK linked) + thin CLI `poe-overlay ipc <cmd>`.
+- **`crates/poe-overlay-ui` (`poe-overlay-ui`)** — lightweight **GTK4 + `gtk4-layer-shell`** overlay (`Layer::Overlay`, `KeyboardMode::None`, empty `input_region` click-through, real unmap on hide, `GSK_RENDERER=cairo` by default).
+
+## Requirements
+
+- Linux + Hyprland (`hyprctl`)
+- `wl-clipboard` (`wl-paste`)
+- `gtk4` and `gtk4-layer-shell`
+- Rust toolchain (`cargo`, `rustc`)
+
+## Build
+
+```bash
+cargo build --release
+```
+
+Binaries are placed in `target/release/poe-overlay` and `target/release/poe-overlay-ui`.
+
+## Quick Start
+
+1. Initialize config (`~/.config/poe-overlay/config.toml`):
+   ```bash
+   ./target/release/poe-overlay config init
+   ```
+2. Start the headless daemon:
+   ```bash
+   ./target/release/poe-overlay daemon
+   ```
+3. Add hotkeys & layerrules from [contrib/hyprland.conf](contrib/hyprland.conf) to `~/.config/hypr/hyprland.conf`:
+   ```hyprlang
+   layerrule = no_anim on, match:namespace poe-overlay
+   bind = CTRL ALT, D, exec, poe-overlay ipc price-check
+   bind = CTRL ALT SHIFT, D, exec, poe-overlay ipc price-check --mode wide
+   bind = CTRL ALT, X, exec, poe-overlay ipc hide
+   ```
+4. Useful CLI commands:
+   ```bash
+   poe-overlay ipc status
+   poe-overlay ipc price-check --from-clipboard
+   poe-overlay ipc hide
+   poe-overlay spike
+   ```
+
+## Docs
+
+- [docs/PLAN.md](docs/PLAN.md) — roadmap (v0.1–v1.0) and Hyprland architecture
+- [docs/RESEARCH.md](docs/RESEARCH.md) — ecosystem research

@@ -22,6 +22,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
+/// A healthy `wl_display::sync` roundtrip takes well under a millisecond; a slower barrier means
+/// the focus check before it is too stale to inject Ctrl+C.
+const MAX_PRE_DISPATCH_BARRIER: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
     hide_gen: u64,
@@ -108,6 +112,7 @@ struct RuntimeConfigSnapshot {
 
 struct DaemonState {
     runtime: RwLock<RuntimeConfigSnapshot>,
+    reload_lock: Mutex<()>,
     /// Shared across ReloadConfig so active Retry-After / GGG windows are never reset.
     rate_limiter: Arc<RateLimiter>,
     /// Shared across ReloadConfig so concurrent disk cache writes remain serialized.
@@ -185,6 +190,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let state = Arc::new(DaemonState {
         runtime: RwLock::new(RuntimeConfigSnapshot { config, pricing }),
+        reload_lock: Mutex::new(()),
         rate_limiter,
         cache,
         stats_store,
@@ -307,45 +313,12 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
                 rate_limit: pricing.rate_limit_status(),
             })
         }
-        ClientRequest::ReloadConfig => match Config::load() {
-            Ok(new_cfg) => match PricingEngine::new_with_shared(
-                new_cfg.clone(),
-                state.rate_limiter.clone(),
-                state.cache.clone(),
-                state.stats_store.clone(),
-            ) {
-                Ok(new_engine) => {
-                    // Synchronize atomic runtime snapshot + clipboard watcher transition with capture_lock
-                    // so queued price checks never execute with mixed config/engine generations.
-                    let new_renderer = {
-                        let _cap = state.capture_lock.lock().await;
-                        let copy_mode = new_cfg.clipboard.copy_mode;
-                        let renderer = new_cfg.overlay.renderer.clone();
-                        *state.runtime.write().await = RuntimeConfigSnapshot {
-                            config: new_cfg,
-                            pricing: Arc::new(new_engine),
-                        };
-                        if copy_mode == CopyMode::SendShortcut {
-                            state.clipboard.enable().await;
-                        } else {
-                            state.clipboard.disable().await;
-                        }
-                        renderer
-                    };
-                    state.ui.update_renderer(new_renderer).await;
-
-                    ClientResponse::Ok {
-                        message: Some("config reloaded".into()),
-                    }
-                }
-                Err(e) => ClientResponse::Error {
-                    message: format!("failed to reinit pricing engine: {e}"),
-                },
-            },
-            Err(e) => ClientResponse::Error {
-                message: format!("failed to load config: {e}"),
-            },
-        },
+        ClientRequest::ReloadConfig => {
+            // Serializes the whole reload (file read → publish → renderer restart) so a slower
+            // concurrent reload can never re-apply an older config or `GSK_RENDERER` last.
+            let _reload = state.reload_lock.lock().await;
+            reload_config(&state).await
+        }
         ClientRequest::Quit => {
             trigger_shutdown = true;
             ClientResponse::Ok {
@@ -360,6 +333,53 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
         let _ = state.shutdown_tx.send(());
     }
     Ok(())
+}
+
+async fn reload_config(state: &DaemonState) -> ClientResponse {
+    let new_cfg = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return ClientResponse::Error {
+                message: format!("failed to load config: {e}"),
+            };
+        }
+    };
+    let new_engine = match PricingEngine::new_with_shared(
+        new_cfg.clone(),
+        state.rate_limiter.clone(),
+        state.cache.clone(),
+        state.stats_store.clone(),
+    ) {
+        Ok(engine) => engine,
+        Err(e) => {
+            return ClientResponse::Error {
+                message: format!("failed to reinit pricing engine: {e}"),
+            };
+        }
+    };
+
+    // Synchronize atomic runtime snapshot + clipboard watcher transition with capture_lock
+    // so queued price checks never execute with mixed config/engine generations.
+    let new_renderer = {
+        let _cap = state.capture_lock.lock().await;
+        let copy_mode = new_cfg.clipboard.copy_mode;
+        let renderer = new_cfg.overlay.renderer.clone();
+        *state.runtime.write().await = RuntimeConfigSnapshot {
+            config: new_cfg,
+            pricing: Arc::new(new_engine),
+        };
+        if copy_mode == CopyMode::SendShortcut {
+            state.clipboard.enable().await;
+        } else {
+            state.clipboard.disable().await;
+        }
+        renderer
+    };
+    state.ui.update_renderer(new_renderer).await;
+
+    ClientResponse::Ok {
+        message: Some("config reloaded".into()),
+    }
 }
 
 async fn write_response(
@@ -512,25 +532,8 @@ async fn handle_price_check(
                 };
             }
 
-            // Perform a Wayland `wl_display::sync` roundtrip on the clipboard subscriber right
-            // before dispatching Ctrl+C so every pre-dispatch `selection` event is flushed and
-            // stamped with `seq <= seq_before` before `sendshortcut` fires.
-            let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
-                warn!("clipboard subscriber sync failed; skipping sendshortcut");
-                return ClientResponse::Ok {
-                    message: Some(
-                        "clipboard subscriber unavailable; press Ctrl+C manually".into(),
-                    ),
-                };
-            };
-
-            // Re-verify both token validity AND focus AFTER `sync_checkpoint()` (which can block
-            // up to 500ms) so Ctrl+C is never injected after Hide, a newer hotkey, or focus switch.
-            if !state.gen_coord.is_check_still_valid(check_token) {
-                return ClientResponse::Ok {
-                    message: Some("cancelled".into()),
-                };
-            }
+            // `send_shortcut` is best-effort: event ordering narrows, but cannot prove, that the
+            // captured selection came from the game. `copy_mode = "manual"` is the strict mode.
             if !cfg.ignore_focus_guard {
                 match verify_focus_unchanged(&target_address).await {
                     Ok(true) => {}
@@ -545,6 +548,27 @@ async fn handle_price_check(
                         };
                     }
                 }
+            }
+            // The `wl_display::sync` barrier runs AFTER the focus check so no `hyprctl` roundtrip
+            // separates it from dispatch: every selection flushed before it has `seq <= seq_before`,
+            // and later ones must also be triggered after `dispatch_start_mono_ms`.
+            let barrier_started = Instant::now();
+            let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
+                warn!("clipboard subscriber sync failed; skipping sendshortcut");
+                return ClientResponse::Ok {
+                    message: Some(
+                        "clipboard subscriber unavailable; press Ctrl+C manually".into(),
+                    ),
+                };
+            };
+            if barrier_started.elapsed() > MAX_PRE_DISPATCH_BARRIER {
+                warn!(
+                    elapsed_ms = barrier_started.elapsed().as_millis(),
+                    "clipboard sync barrier too slow; skipping sendshortcut"
+                );
+                return ClientResponse::Ok {
+                    message: Some("clipboard subscriber busy; try again".into()),
+                };
             }
             if !state.gen_coord.is_check_still_valid(check_token) {
                 return ClientResponse::Ok {

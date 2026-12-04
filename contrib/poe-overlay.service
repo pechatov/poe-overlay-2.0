@@ -9,7 +9,6 @@
 [Unit]
 Description=poe-overlay headless daemon for Path of Exile 2 on Hyprland
 PartOf=graphical-session.target
-After=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
 ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
 

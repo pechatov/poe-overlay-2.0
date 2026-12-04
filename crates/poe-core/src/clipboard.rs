@@ -288,7 +288,9 @@ impl ClipboardWatcher {
         timeout(SYNC_BARRIER_TIMEOUT, rx).await.ok()?.ok()?
     }
 
-    /// Wait for a genuine post-barrier `selection` event in the SAME `expected_epoch`.
+    /// Wait for a genuine post-barrier `selection` event with text in the SAME `expected_epoch`.
+    /// Events without text (cleared selection, non-text offers) are skipped so a following text
+    /// offer within `max_wait` is still captured.
     /// Immediately returns `None` if the subscriber disconnects/restarts or becomes unready.
     pub async fn wait_for_fresh_event(
         &self,
@@ -300,14 +302,10 @@ impl ClipboardWatcher {
         let mut rx = self.rx.clone();
         {
             let cur = rx.borrow_and_update().clone();
-            if !cur.ready || cur.epoch != expected_epoch {
-                return None;
-            }
-            if cur.event.seq > since_seq
-                && cur.event.epoch == expected_epoch
-                && cur.event.triggered_mono_ms >= min_triggered_mono_ms
-            {
-                return Some(cur.event);
+            match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms) {
+                WaitStep::Abort => return None,
+                WaitStep::Accept => return Some(cur.event),
+                WaitStep::Skip => {}
             }
         }
         let fut = async {
@@ -316,18 +314,41 @@ impl ClipboardWatcher {
                     return None;
                 }
                 let cur = rx.borrow().clone();
-                if !cur.ready || cur.epoch != expected_epoch {
-                    return None;
-                }
-                if cur.event.seq > since_seq
-                    && cur.event.epoch == expected_epoch
-                    && cur.event.triggered_mono_ms >= min_triggered_mono_ms
-                {
-                    return Some(cur.event);
+                match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms) {
+                    WaitStep::Abort => return None,
+                    WaitStep::Accept => return Some(cur.event),
+                    WaitStep::Skip => {}
                 }
             }
         };
         timeout(max_wait, fut).await.ok().flatten()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitStep {
+    Abort,
+    Accept,
+    Skip,
+}
+
+fn classify_wait_state(
+    cur: &WatcherState,
+    expected_epoch: u64,
+    since_seq: u64,
+    min_triggered_mono_ms: u64,
+) -> WaitStep {
+    if !cur.ready || cur.epoch != expected_epoch {
+        return WaitStep::Abort;
+    }
+    if cur.event.seq > since_seq
+        && cur.event.epoch == expected_epoch
+        && cur.event.triggered_mono_ms >= min_triggered_mono_ms
+        && !cur.event.text.trim().is_empty()
+    {
+        WaitStep::Accept
+    } else {
+        WaitStep::Skip
     }
 }
 
@@ -1122,6 +1143,42 @@ mod tests {
             .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_for_fresh_event_skips_cleared_selection_and_captures_following_text() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(1, 10, 1000, "old item");
+
+        let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
+        let dispatch_start_ms = 2000;
+
+        // `selection(NULL)` right after Ctrl+C publishes an empty event first.
+        watcher.set_ready_for_test(epoch, seq_before + 1, 2001, "");
+
+        let waiter = {
+            let watcher = watcher.clone();
+            tokio::spawn(async move {
+                watcher
+                    .wait_for_fresh_event(
+                        epoch,
+                        seq_before,
+                        dispatch_start_ms,
+                        Duration::from_millis(500),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        watcher.set_ready_for_test(epoch, seq_before + 2, 2004, "hovered item");
+
+        let ev = waiter
+            .await
+            .unwrap()
+            .expect("text offer following a cleared selection must be captured");
+        assert_eq!(ev.seq, seq_before + 2);
+        assert_eq!(ev.text, "hovered item");
+        assert_eq!(watcher.ready_checkpoint(), Some((ev.epoch, ev.seq)));
     }
 
     #[test]

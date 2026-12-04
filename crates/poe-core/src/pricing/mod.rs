@@ -244,20 +244,22 @@ impl PricingEngine {
             return Err(PricingError::Cancelled.into());
         }
 
-        // Make public poe.ninja league discovery immediately cancellable so a cancelled check
-        // never holds `league_fetch_lock` until HTTP timeout and blocks subsequent price-checks.
-        let ninja_res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
-            res = ninja::discover_active_league_ninja(&self.public_http) => res,
-        };
-        if let Ok(league) = ninja_res {
-            info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
-            *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
-            return Ok(ResolvedLeague {
-                name: league,
-                stale: false,
-            });
+        if ninja_supports_realm(&self.config.realm) {
+            // Make public poe.ninja league discovery immediately cancellable so a cancelled check
+            // never holds `league_fetch_lock` until HTTP timeout and blocks subsequent price-checks.
+            let ninja_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+                res = ninja::discover_active_league_ninja(&self.public_http) => res,
+            };
+            if let Ok(league) = ninja_res {
+                info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
+                *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
+                return Ok(ResolvedLeague {
+                    name: league,
+                    stale: false,
+                });
+            }
         }
         if cancel.is_cancelled() {
             return Err(PricingError::Cancelled.into());
@@ -306,7 +308,7 @@ impl PricingEngine {
             return Ok(hit);
         }
 
-        let mut result = if item.kind.is_commodity() {
+        let mut result = if item.kind.is_commodity() && ninja_supports_realm(&self.config.realm) {
             match self.ninja.lookup(item, &league, cancel).await {
                 Ok(Some(res)) => res,
                 Ok(None) => {
@@ -367,9 +369,15 @@ fn resolve_league_discovery_failure(
     }
 }
 
+/// poe.ninja only tracks the PC trade realm; console realms must use the official trade2 API.
+fn ninja_supports_realm(realm: &str) -> bool {
+    realm == "poe2"
+}
+
+/// Keeps full precision: positive totals below 0.005 must not round to 0 before display.
 fn apply_stack_total(result: &mut PriceResult, stack_size: Option<u32>) {
     result.stack_total = if result.has_numeric_quote() {
-        stack_size.map(|s| round2(result.median * (s as f64)))
+        stack_size.map(|s| result.median * (s as f64))
     } else {
         None
     };
@@ -501,6 +509,13 @@ mod tests {
     }
 
     #[test]
+    fn poe_ninja_is_used_only_for_pc_realm() {
+        assert!(ninja_supports_realm(&Config::default().realm));
+        assert!(!ninja_supports_realm("xbox"));
+        assert!(!ninja_supports_realm("sony"));
+    }
+
+    #[test]
     fn league_discovery_failure_without_confirmed_league_errors_instead_of_standard() {
         let err = resolve_league_discovery_failure(None, anyhow::anyhow!("offline")).unwrap_err();
         let msg = err.to_string();
@@ -576,6 +591,34 @@ mod tests {
         };
         assert!(res.has_numeric_quote());
         apply_stack_total(&mut res, Some(300));
-        assert_eq!(res.stack_total, Some(1.0));
+        assert!((res.stack_total.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tiny_positive_stack_total_is_not_rounded_to_zero() {
+        let mut res = PriceResult {
+            source: PriceSource::Trade2,
+            currency: "exalted".into(),
+            min: 0.001,
+            median: 0.001,
+            mean: 0.001,
+            total_listings: Some(3),
+            exchange_volume: None,
+            exchange_volume_currency: None,
+            listings: vec![],
+            stack_total: None,
+            trade_url: None,
+            mode_used: "narrow".into(),
+            cached: true,
+            unpriced: false,
+            skip_cache: false,
+            note: None,
+            league: Some("Runes of Aldur".into()),
+            league_stale: false,
+        };
+        apply_stack_total(&mut res, Some(2));
+        let total = res.stack_total.expect("numeric quote yields a stack total");
+        assert!(total > 0.0 && total < 0.005);
+        assert!((total - 0.002).abs() < 1e-12);
     }
 }

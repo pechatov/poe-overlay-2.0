@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -129,16 +130,58 @@ pub struct RateLimitPermit {
     state: Arc<Mutex<BucketState>>,
     released: Arc<tokio::sync::Notify>,
     persister: Option<Arc<DeadlinePersister>>,
+    id: u64,
     dispatched: bool,
     settled: bool,
+    /// Persisted keys of conservative pre-dispatch deadlines written by `mark_dispatched`.
+    /// They survive a crash before the response, and are removed once the permit settles.
+    provisional_keys: Vec<String>,
 }
+
+static NEXT_PERMIT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl RateLimitPermit {
     /// Mark that the HTTP request has been handed to the network layer. If the permit is
     /// later dropped without response headers (e.g. network timeout), the quota is accounted
     /// conservatively because GGG may already have counted the request.
+    ///
+    /// If this request fills any tracked window, a conservative deadline is persisted BEFORE
+    /// dispatch so a daemon crash before the response cannot reopen the exhausted window.
     pub fn mark_dispatched(&mut self) {
         self.dispatched = true;
+        let Some(persister) = self.persister.clone() else {
+            return;
+        };
+        let provisional: Vec<(String, Duration)> = {
+            let st = self.state.lock().unwrap();
+            let now = Instant::now();
+            st.rules
+                .iter()
+                .filter_map(|tracked| {
+                    let mut projected = tracked.clone();
+                    let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                    projected
+                        .unconfirmed_expiries
+                        .extend(std::iter::repeat_n(exp, st.in_flight as usize));
+                    exhausted_rule_deadline(&projected, now)
+                })
+                .collect()
+        };
+        for (scope_key, rem) in provisional {
+            let key = format!("{scope_key}_inflight_{}", self.id);
+            persister.record_deadline(&self.bucket_name, &key, rem);
+            self.provisional_keys.push(key);
+        }
+    }
+
+    fn clear_provisional_deadlines(&mut self) {
+        if self.provisional_keys.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.provisional_keys);
+        if let Some(persister) = self.persister.as_ref() {
+            persister.clear_deadlines(&self.bucket_name, &keys);
+        }
     }
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
@@ -153,6 +196,7 @@ impl RateLimitPermit {
                 persister.record_deadline(&self.bucket_name, &scope_key, rem);
             }
         }
+        self.clear_provisional_deadlines();
         self.settled = true;
         self.released.notify_waiters();
     }
@@ -199,6 +243,7 @@ impl Drop for RateLimitPermit {
                     persister.record_deadline(&self.bucket_name, &scope_key, rem);
                 }
             }
+            self.clear_provisional_deadlines();
             self.released.notify_waiters();
         }
     }
@@ -299,6 +344,25 @@ impl DeadlinePersister {
         let entry = guard.entry(key).or_insert(0);
         if deadline_ms > *entry {
             *entry = deadline_ms;
+        }
+        let snapshot = PersistedDeadlinesFile {
+            deadlines_unix_ms: guard.clone(),
+        };
+        if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
+            warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
+        }
+    }
+
+    fn clear_deadlines(&self, bucket: &str, scope_keys: &[String]) {
+        let now_ms = now_unix_ms();
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        for scope_key in scope_keys {
+            guard.remove(&format!("{bucket}::{scope_key}"));
+        }
+        guard.retain(|_, &mut exp| exp > now_ms);
+        if guard.len() == before {
+            return;
         }
         let snapshot = PersistedDeadlinesFile {
             deadlines_unix_ms: guard.clone(),
@@ -441,8 +505,10 @@ impl RateLimiter {
                         state: bucket.state.clone(),
                         released: bucket.released.clone(),
                         persister: self.persister.clone(),
+                        id: NEXT_PERMIT_ID.fetch_add(1, Ordering::Relaxed),
                         dispatched: false,
                         settled: false,
+                        provisional_keys: Vec::new(),
                     });
                 }
             }
@@ -1496,6 +1562,80 @@ mod tests {
             start.elapsed() >= Duration::from_millis(800),
             "restarted RateLimiter bypassed timeout-exhausted window: {:?}",
             start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ip_limit_headers(state: &'static str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:1:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static(state),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn crash_after_dispatching_window_filling_request_keeps_window_exhausted_on_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-crash-inflight-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            rl1.update_from_headers("trade2_crash", &ip_limit_headers("4:1:0"), 200);
+            let mut p = rl1.acquire("trade2_crash").await;
+            p.mark_dispatched();
+            // Simulated crash: neither headers nor Drop ever run for the 5th request.
+            std::mem::forget(p);
+        }
+
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_crash").throttled,
+            "crash with the window-filling request in flight must keep 5/5 exhausted after restart"
+        );
+        let start = Instant::now();
+        let _permit = rl2.acquire("trade2_crash").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "restarted limiter bypassed in-flight 5/5 window: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settled_permit_clears_provisional_pre_dispatch_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-provisional-clear-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            rl1.update_from_headers("trade2_settle", &ip_limit_headers("4:1:0"), 200);
+            let mut p = rl1.acquire("trade2_settle").await;
+            p.mark_dispatched();
+            // Server reports the window is not exhausted after all.
+            p.finish_with_headers(&ip_limit_headers("3:1:0"), 200);
+        }
+
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            !rl2.status("trade2_settle").throttled,
+            "settled permit must remove its provisional deadline"
         );
 
         let _ = fs::remove_dir_all(&dir);

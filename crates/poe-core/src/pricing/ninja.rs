@@ -127,7 +127,7 @@ impl CommodityPricer {
             exchange_volume: quote.volume,
             exchange_volume_currency,
             listings: vec![],
-            stack_total: item.stack_size.map(|s| round2(unit_price * (s as f64))),
+            stack_total: item.stack_size.map(|s| unit_price * (s as f64)),
             trade_url: None,
             mode_used: "commodity".into(),
             cached: false,
@@ -533,7 +533,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((res.median - 0.004).abs() < 1e-9);
-        assert_eq!(res.stack_total, Some(0.08));
+        assert!((res.stack_total.unwrap() - 0.08).abs() < 1e-9);
         assert_eq!(res.currency, "exalted");
         assert_eq!(res.exchange_volume_currency.as_deref(), Some("divine"));
     }

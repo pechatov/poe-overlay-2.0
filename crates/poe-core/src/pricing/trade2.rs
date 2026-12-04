@@ -756,7 +756,7 @@ fn build_search_query(
         );
     }
 
-    // Build `misc_filters` combining `gem_level`, `gem_sockets`, `ilvl` (for Normal crafting bases), and `corrupted`.
+    // Build `misc_filters` combining `gem_level`, `gem_sockets`, `quality`, `ilvl` (for Normal crafting bases), and `corrupted`.
     let mut misc_inner = serde_json::Map::new();
     if item.kind == ItemKind::Gem {
         if let Some(glvl) = item.gem_level {
@@ -764,6 +764,11 @@ fn build_search_query(
         }
         if item.sockets > 0 {
             misc_inner.insert("gem_sockets".into(), json!({ "min": item.sockets }));
+        }
+        if let Some(q) = item.quality
+            && q > 0
+        {
+            misc_inner.insert("quality".into(), json!({ "min": q }));
         }
     }
     if item.rarity == ItemRarity::Normal
@@ -1152,10 +1157,53 @@ Corrupted"#;
             5
         );
         assert_eq!(
+            built_5s.payload["query"]["filters"]["misc_filters"]["filters"]["quality"]["min"],
+            20
+        );
+        assert_eq!(
             built_5s.payload["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
             "true"
         );
         assert_ne!(built_2s.payload, built_5s.payload);
+
+        // Same base, level, sockets, corruption, but 0% vs 20% quality must produce distinct queries.
+        let raw_q0 = r#"Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 20
+--------
+Sockets: S S S"#;
+        let raw_q20 = r#"Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 20
+Quality: +20%
+--------
+Sockets: S S S"#;
+        let built_q0 = build_search_query(
+            &parse_item(raw_q0).unwrap(),
+            &HashMap::new(),
+            &cfg,
+            SearchMode::Narrow,
+        );
+        let built_q20 = build_search_query(
+            &parse_item(raw_q20).unwrap(),
+            &HashMap::new(),
+            &cfg,
+            SearchMode::Narrow,
+        );
+        assert!(
+            built_q0.payload["query"]["filters"]["misc_filters"]["filters"]
+                .get("quality")
+                .is_none()
+        );
+        assert_eq!(
+            built_q20.payload["query"]["filters"]["misc_filters"]["filters"]["quality"]["min"],
+            20
+        );
+        assert_ne!(built_q0.payload, built_q20.payload);
     }
 
     #[test]

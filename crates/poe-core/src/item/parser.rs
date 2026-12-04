@@ -96,7 +96,6 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
 
     // Parse remaining sections.
     let mut seen_item_level = false;
-    let mut pending_tier: Option<String> = None;
 
     for section in &sections[1..] {
         if is_note_or_flavour_section(section, rarity) {
@@ -133,6 +132,8 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
         // Check if this section is primarily properties/metadata.
         let mut section_has_only_meta = true;
         let mut section_mods: Vec<ModLine> = Vec::new();
+        // Advanced mod tiers do not cross `--------` section boundaries.
+        let mut pending_tier: Option<String> = None;
 
         for &line in section {
             if line.starts_with('{') && line.ends_with('}') {
@@ -245,7 +246,7 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
                 || rarity == ItemRarity::Unique
             {
                 section_has_only_meta = false;
-                let mod_line = parse_mod_line(line, pending_tier.take());
+                let mod_line = parse_mod_line(line, pending_tier.clone());
                 section_mods.push(mod_line);
             }
         }
@@ -939,6 +940,31 @@ Item Level: 82
         assert_eq!(item.mods[1].tier.as_deref(), Some("T2"));
         assert_eq!(item.mods[1].text, "+38% to Fire Resistance");
         assert_eq!(item.mods[1].values, vec![38.0]);
+    }
+
+    #[test]
+    fn golden_multiline_hybrid_mod_preserves_tier_across_lines() {
+        let raw = r#"Item Class: Quarterstaves
+Rarity: Rare
+Hybrid Staff
+Expert Gothic Quarterstaff
+--------
+Item Level: 82
+--------
+{ Prefix Modifier "Emperor's" (Tier: 1) — Damage, Physical, Attack }
+78(75-79)% increased Physical Damage
++174(150-200) to Accuracy Rating
+{ Suffix Modifier "of the Lynx" (Tier: 3) — Attribute }
++28(25-30) to Dexterity"#;
+
+        let item = parse_item(raw).unwrap();
+        assert_eq!(item.mods.len(), 3);
+        assert_eq!(item.mods[0].tier.as_deref(), Some("T1"));
+        assert_eq!(item.mods[0].text, "78% increased Physical Damage");
+        assert_eq!(item.mods[1].tier.as_deref(), Some("T1"));
+        assert_eq!(item.mods[1].text, "+174 to Accuracy Rating");
+        assert_eq!(item.mods[2].tier.as_deref(), Some("T3"));
+        assert_eq!(item.mods[2].text, "+28 to Dexterity");
     }
 
     #[test]

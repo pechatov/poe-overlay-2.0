@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -21,6 +21,82 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckToken {
+    hide_gen: u64,
+    ticket: u64,
+}
+
+struct GenInner {
+    active_gen: u64,
+    hide_gen: u64,
+    latest_ticket: u64,
+}
+
+/// Separates hotkey ordering (`latest_ticket`) and explicit cancellation (`hide_gen`) from the
+/// active overlay/request generation (`gen_tx`). A finishing earlier check cannot cancel a newer
+/// queued hotkey, while `Hide` atomically invalidates every in-flight capture and active card.
+struct GenerationCoordinator {
+    inner: std::sync::Mutex<GenInner>,
+    gen_tx: Arc<watch::Sender<u64>>,
+}
+
+impl GenerationCoordinator {
+    fn new(gen_tx: Arc<watch::Sender<u64>>) -> Self {
+        let initial = *gen_tx.borrow();
+        Self {
+            inner: std::sync::Mutex::new(GenInner {
+                active_gen: initial,
+                hide_gen: 0,
+                latest_ticket: 0,
+            }),
+            gen_tx,
+        }
+    }
+
+    fn begin_check(&self) -> CheckToken {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.latest_ticket = g.latest_ticket.saturating_add(1);
+        CheckToken {
+            hide_gen: g.hide_gen,
+            ticket: g.latest_ticket,
+        }
+    }
+
+    fn is_check_still_valid(&self, token: CheckToken) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.hide_gen == token.hide_gen && g.latest_ticket == token.ticket
+    }
+
+    fn commit_check(&self, token: CheckToken) -> Option<u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.hide_gen != token.hide_gen || g.latest_ticket != token.ticket {
+            return None;
+        }
+        g.active_gen = g.active_gen.saturating_add(1);
+        let new_gen = g.active_gen;
+        let _ = self.gen_tx.send(new_gen);
+        Some(new_gen)
+    }
+
+    fn trigger_hide(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.hide_gen = g.hide_gen.saturating_add(1);
+        g.active_gen = g.active_gen.saturating_add(1);
+        let hide_id = g.active_gen;
+        let _ = self.gen_tx.send(hide_id);
+        hide_id
+    }
+
+    fn is_current_active_gen(&self, req_gen: u64) -> bool {
+        *self.gen_tx.borrow() == req_gen
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.gen_tx.subscribe()
+    }
+}
 
 struct DaemonState {
     config: RwLock<Config>,
@@ -33,49 +109,12 @@ struct DaemonState {
     pricing: RwLock<Arc<PricingEngine>>,
     clipboard: ClipboardWatcher,
     ui: UiSupervisor,
-    /// Single source of truth for request/hide generation; updated atomically via watch locks.
-    gen_tx: Arc<watch::Sender<u64>>,
+    /// Coordinates check ordering, Hide cancellation, and active request generation.
+    gen_coord: GenerationCoordinator,
     /// Serializes clipboard capture operations AND ReloadConfig copy-mode transitions.
     capture_lock: Mutex<()>,
     last_trigger: Mutex<Option<Instant>>,
     shutdown_tx: mpsc::UnboundedSender<()>,
-}
-
-impl DaemonState {
-    fn bump_generation(&self) -> u64 {
-        let mut next = 0u64;
-        self.gen_tx.send_modify(|g| {
-            *g = g.saturating_add(1);
-            next = *g;
-        });
-        next
-    }
-
-    fn try_advance_generation(&self, expected: u64) -> Option<u64> {
-        try_advance_watch_gen(&self.gen_tx, expected)
-    }
-
-    fn current_gen(&self) -> u64 {
-        *self.gen_tx.borrow()
-    }
-
-    fn is_current_gen(&self, req_gen: u64) -> bool {
-        self.current_gen() == req_gen
-    }
-}
-
-fn try_advance_watch_gen(tx: &watch::Sender<u64>, expected: u64) -> Option<u64> {
-    let mut advanced = None;
-    tx.send_if_modified(|g| {
-        if *g == expected {
-            *g = g.saturating_add(1);
-            advanced = Some(*g);
-            true
-        } else {
-            false
-        }
-    });
-    advanced
 }
 
 pub async fn run(no_preload_ui: bool) -> Result<()> {
@@ -145,7 +184,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         pricing: RwLock::new(pricing),
         clipboard,
         ui,
-        gen_tx,
+        gen_coord: GenerationCoordinator::new(gen_tx),
         capture_lock: Mutex::new(()),
         last_trigger: Mutex::new(None),
         shutdown_tx,
@@ -244,7 +283,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             from_clipboard,
         } => handle_price_check(state.clone(), mode, raw_text, from_clipboard).await,
         ClientRequest::Hide => {
-            let hide_gen = state.bump_generation();
+            let hide_gen = state.gen_coord.trigger_hide();
             state.ui.hide(hide_gen).await;
             ClientResponse::Ok {
                 message: Some("hidden".into()),
@@ -350,7 +389,7 @@ async fn handle_price_check(
         *last = Some(Instant::now());
     }
 
-    let gen_at_start = state.current_gen();
+    let check_token = state.gen_coord.begin_check();
 
     let (item_text, verified_active, cfg) = if let Some(text) = raw_text {
         let cfg = state.config.read().await.clone();
@@ -359,7 +398,7 @@ async fn handle_price_check(
         // Acquire capture_lock FIRST, then read the latest Config so ReloadConfig transitions
         // between `send_shortcut` and `manual` are always observed atomically.
         let _cap = state.capture_lock.lock().await;
-        if !state.is_current_gen(gen_at_start) {
+        if !state.gen_coord.is_check_still_valid(check_token) {
             return ClientResponse::Ok {
                 message: Some("cancelled".into()),
             };
@@ -458,14 +497,15 @@ async fn handle_price_check(
                 };
             }
 
-            if !state.is_current_gen(gen_at_start) {
+            if !state.gen_coord.is_check_still_valid(check_token) {
                 return ClientResponse::Ok {
                     message: Some("cancelled".into()),
                 };
             }
 
-            // Refresh checkpoint right before dispatching Ctrl+C so clipboard events during
-            // `hyprctl activewindow` are excluded from the dispatch window.
+            // Refresh checkpoint and lower-bound timestamp immediately before dispatching Ctrl+C
+            // so fast clipboard updates from PoE 2 that arrive before `hyprctl` exits are accepted,
+            // while clipboard activity during `hyprctl activewindow` or prior to dispatch is ignored.
             let Some((watch_epoch, seq_before)) = state.clipboard.ready_checkpoint() else {
                 warn!("clipboard watcher became unready; skipping sendshortcut");
                 return ClientResponse::Ok {
@@ -473,26 +513,10 @@ async fn handle_price_check(
                 };
             };
 
+            let dispatch_start_ms = now_unix_ms();
             if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                 return ClientResponse::Error {
                     message: format!("sendshortcut failed: {e}"),
-                };
-            }
-
-            // Capture dispatch confirmation timestamp AFTER Hyprland confirms sendshortcut.
-            // Any clipboard event already observed before dispatch confirmation is ambiguous
-            // (could be a clipboard manager republishing an older item) and is rejected.
-            let dispatch_confirmed_ms = now_unix_ms();
-            if state.clipboard.current_seq() != seq_before {
-                debug!(
-                    seq_before,
-                    latest_seq = state.clipboard.current_seq(),
-                    "rejecting ambiguous clipboard change observed before sendshortcut confirmation"
-                );
-                return ClientResponse::Ok {
-                    message: Some(
-                        "ambiguous clipboard change during Ctrl+C; press Ctrl+C manually".into(),
-                    ),
                 };
             }
 
@@ -501,12 +525,12 @@ async fn handle_price_check(
                 .wait_for_fresh_event(
                     watch_epoch,
                     seq_before,
-                    dispatch_confirmed_ms,
+                    dispatch_start_ms,
                     Duration::from_millis(cfg.clipboard.copy_timeout_ms),
                 )
                 .await;
 
-            if !state.is_current_gen(gen_at_start) {
+            if !state.gen_coord.is_check_still_valid(check_token) {
                 return ClientResponse::Ok {
                     message: Some("cancelled".into()),
                 };
@@ -596,10 +620,10 @@ async fn handle_price_check(
         }
     };
 
-    let Some(req_gen) = state.try_advance_generation(gen_at_start) else {
+    let Some(req_gen) = state.gen_coord.commit_check(check_token) else {
         debug!(
-            gen_at_start,
-            "cancelling price-check: generation changed during capture"
+            ?check_token,
+            "cancelling price-check: Hide or newer hotkey intervened during capture"
         );
         return ClientResponse::Ok {
             message: Some("cancelled".into()),
@@ -607,22 +631,16 @@ async fn handle_price_check(
     };
 
     let placement = resolve_placement(&cfg, verified_active.as_ref()).await;
-    let cancel = RequestCancel::new(req_gen, state.gen_tx.subscribe());
     let pricing = state.pricing.read().await.clone();
-    let league = match pricing.active_league_cancellable(&cancel).await {
-        Ok(l) => l,
-        Err(_) => {
-            return ClientResponse::Ok {
-                message: Some("cancelled".into()),
-            };
-        }
-    };
+    // Show loading card and reply to IPC immediately using the local league label;
+    // any network league discovery happens once inside the background `price_item` task.
+    let initial_league = pricing.status_league_label().await;
 
     let loading_cmd = UiCommand::ShowLoading {
         request_id: req_gen,
         item: item.clone(),
         placement: placement.clone(),
-        league,
+        league: initial_league,
         opacity: cfg.overlay.opacity,
         auto_hide_secs: cfg.overlay.auto_hide_secs,
     };
@@ -632,10 +650,10 @@ async fn handle_price_check(
 
     let st = state.clone();
     tokio::spawn(async move {
-        let cancel = RequestCancel::new(req_gen, st.gen_tx.subscribe());
+        let cancel = RequestCancel::new(req_gen, st.gen_coord.subscribe());
         match pricing.price_item(&item, mode, &cancel).await {
             Ok(price) => {
-                if !st.is_current_gen(req_gen) {
+                if !st.gen_coord.is_current_active_gen(req_gen) {
                     debug!(req_gen, "dropping stale ShowPrice response");
                     return;
                 }
@@ -658,7 +676,7 @@ async fn handle_price_check(
             }
             Err(e) => {
                 warn!(error = %e, item = %item.base_type, "price lookup failed");
-                if !st.is_current_gen(req_gen) {
+                if !st.gen_coord.is_current_active_gen(req_gen) {
                     debug!(req_gen, "dropping stale ShowError response");
                     return;
                 }
@@ -756,12 +774,13 @@ struct UiState {
 
 struct SupervisedChild {
     id: u64,
-    stop_tx: Option<oneshot::Sender<()>>,
+    /// `true` = force immediate SIGKILL (hung before connect); `false` = wait briefly for Quit.
+    stop_tx: Option<oneshot::Sender<bool>>,
     done_rx: watch::Receiver<bool>,
 }
 
 /// Manages the separate `poe-overlay-ui` process, supervising child exit even if the UI crashes
-/// BEFORE connecting to `ui.sock`, handling renderer reloads, clean shutdown, and atomic replay.
+/// or hangs BEFORE connecting to `ui.sock`, handling renderer reloads, clean shutdown, and atomic replay.
 #[derive(Clone)]
 struct UiSupervisor {
     ui_sock_path: PathBuf,
@@ -769,6 +788,8 @@ struct UiSupervisor {
     gen_tx: Arc<watch::Sender<u64>>,
     conn_seq: Arc<AtomicU64>,
     child_seq: Arc<AtomicU64>,
+    connect_failures: Arc<AtomicU32>,
+    retry_scheduled: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     state: Arc<Mutex<UiState>>,
     child: Arc<Mutex<Option<SupervisedChild>>>,
@@ -782,6 +803,8 @@ impl UiSupervisor {
             gen_tx,
             conn_seq: Arc::new(AtomicU64::new(1)),
             child_seq: Arc::new(AtomicU64::new(1)),
+            connect_failures: Arc::new(AtomicU32::new(0)),
+            retry_scheduled: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(UiState::default())),
             child: Arc::new(Mutex::new(None)),
@@ -804,6 +827,35 @@ impl UiSupervisor {
         }
     }
 
+    async fn stop_child_handle(mut sup_child: SupervisedChild, force_kill: bool) {
+        if let Some(stop_tx) = sup_child.stop_tx.take() {
+            let _ = stop_tx.send(force_kill);
+        }
+        let mut done = sup_child.done_rx;
+        let _ = tokio::time::timeout(Duration::from_millis(800), async move {
+            while !*done.borrow() {
+                if done.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn stop_child_by_id(&self, target_child_id: u64, force_kill: bool) {
+        let existing = {
+            let mut cg = self.child.lock().await;
+            if cg.as_ref().is_some_and(|c| c.id == target_child_id) {
+                cg.take()
+            } else {
+                None
+            }
+        };
+        if let Some(sup_child) = existing {
+            Self::stop_child_handle(sup_child, force_kill).await;
+        }
+    }
+
     async fn stop_current_child(&self) {
         {
             let mut st = self.state.lock().await;
@@ -817,19 +869,8 @@ impl UiSupervisor {
         }
 
         let existing = { self.child.lock().await.take() };
-        if let Some(mut sup_child) = existing {
-            if let Some(stop_tx) = sup_child.stop_tx.take() {
-                let _ = stop_tx.send(());
-            }
-            let mut done = sup_child.done_rx;
-            let _ = tokio::time::timeout(Duration::from_millis(800), async move {
-                while !*done.borrow() {
-                    if done.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
+        if let Some(sup_child) = existing {
+            Self::stop_child_handle(sup_child, false).await;
         }
     }
 
@@ -866,6 +907,7 @@ impl UiSupervisor {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let conn_id = supervisor.conn_seq.fetch_add(1, Ordering::SeqCst);
+                        supervisor.connect_failures.store(0, Ordering::SeqCst);
                         info!(conn_id, "poe-overlay-ui connected");
                         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
 
@@ -959,9 +1001,34 @@ impl UiSupervisor {
         let mut child_guard = self.child.lock().await;
         if let Some(existing) = child_guard.as_ref() {
             if !*existing.done_rx.borrow() {
+                let existing_id = existing.id;
+                let existing_done = existing.done_rx.clone();
                 drop(child_guard);
-                self.wait_until_connected(Duration::from_millis(1200)).await;
-                return;
+                if self
+                    .wait_until_connected(Duration::from_millis(1200), Some(existing_done))
+                    .await
+                {
+                    return;
+                }
+                if self.shutting_down.load(Ordering::SeqCst) || self.is_connected().await {
+                    return;
+                }
+                // Existing child never connected before deadline — terminate specifically that
+                // hung instance and proceed to spawn a fresh one.
+                warn!(
+                    child_id = existing_id,
+                    "existing poe-overlay-ui hung before connecting; terminating"
+                );
+                self.stop_child_by_id(existing_id, true).await;
+                child_guard = self.child.lock().await;
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.is_connected().await
+                    || child_guard
+                        .as_ref()
+                        .is_some_and(|c| !*c.done_rx.borrow())
+                {
+                    return;
+                }
             }
             *child_guard = None;
         }
@@ -990,8 +1057,9 @@ impl UiSupervisor {
         };
 
         let child_id = self.child_seq.fetch_add(1, Ordering::SeqCst);
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<bool>();
         let (done_tx, done_rx) = watch::channel(false);
+        let done_rx_wait = done_rx.clone();
         info!(child_id, bin = %bin.display(), renderer = %renderer, "spawned poe-overlay-ui");
 
         *child_guard = Some(SupervisedChild {
@@ -1006,8 +1074,11 @@ impl UiSupervisor {
         let sup = self.clone();
         tokio::spawn(async move {
             let intentional_stop = tokio::select! {
-                _ = &mut stop_rx => {
-                    if tokio::time::timeout(Duration::from_millis(500), child.wait()).await.is_err() {
+                res = &mut stop_rx => {
+                    let force_kill = res.unwrap_or(true);
+                    if force_kill
+                        || tokio::time::timeout(Duration::from_millis(500), child.wait()).await.is_err()
+                    {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                     }
@@ -1031,28 +1102,79 @@ impl UiSupervisor {
                 && !sup.shutting_down.load(Ordering::SeqCst)
                 && sup.has_live_card().await
             {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                if !sup.shutting_down.load(Ordering::SeqCst) && sup.has_live_card().await {
-                    sup.ensure_running().await;
-                }
+                sup.schedule_backoff_retry();
             }
         });
 
-        self.wait_until_connected(Duration::from_millis(1500)).await;
+        if !self
+            .wait_until_connected(Duration::from_millis(1500), Some(done_rx_wait))
+            .await
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && !self.is_connected().await
+        {
+            warn!(
+                child_id,
+                "poe-overlay-ui failed to connect before deadline; killing hung child"
+            );
+            self.stop_child_by_id(child_id, true).await;
+            if self.has_live_card().await {
+                self.schedule_backoff_retry();
+            }
+        }
     }
 
-    async fn wait_until_connected(&self, max_wait: Duration) {
+    fn schedule_backoff_retry(&self) {
+        if self
+            .retry_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let failures = self.connect_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        if failures > 5 {
+            self.retry_scheduled.store(false, Ordering::SeqCst);
+            warn!(failures, "suppressing automatic UI retries until next price check");
+            return;
+        }
+        let backoff = Duration::from_millis((400u64 << (failures.min(4) - 1)).min(3200));
+        let sup = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(backoff).await;
+            sup.retry_scheduled.store(false, Ordering::SeqCst);
+            if !sup.shutting_down.load(Ordering::SeqCst)
+                && !sup.is_connected().await
+                && sup.has_live_card().await
+            {
+                sup.ensure_running().await;
+            }
+        });
+    }
+
+    async fn wait_until_connected(
+        &self,
+        max_wait: Duration,
+        child_done: Option<watch::Receiver<bool>>,
+    ) -> bool {
         let start = Instant::now();
         while start.elapsed() < max_wait {
-            if self.is_connected().await || self.shutting_down.load(Ordering::SeqCst) {
-                return;
+            if self.is_connected().await {
+                return true;
+            }
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return false;
+            }
+            if child_done.as_ref().is_some_and(|d| *d.borrow()) {
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         warn!("timed out waiting for poe-overlay-ui to connect");
+        false
     }
 
     async fn deliver_for_gen(&self, req_gen: u64, cmd: UiCommand, expires_at: Option<Instant>) {
+        self.connect_failures.store(0, Ordering::SeqCst);
         let need_spawn = {
             let mut st = self.state.lock().await;
             if *self.gen_tx.borrow() != req_gen {
@@ -1142,17 +1264,41 @@ mod tests {
     }
 
     #[test]
-    fn cas_generation_rejects_check_when_hide_intervened() {
+    fn coordinator_cancels_on_hide_and_preserves_newer_queued_hotkey() {
         let (tx, _rx) = watch::channel(5u64);
-        let gen_at_start = *tx.borrow();
+        let coord = GenerationCoordinator::new(Arc::new(tx));
 
-        tx.send_modify(|g| *g += 1);
+        // Scenario 1: Hide intervenes while check 1 is capturing -> check 1 is rejected,
+        // and a subsequent check 2 after Hide succeeds.
+        let tok1 = coord.begin_check();
+        let hide_id = coord.trigger_hide();
+        assert_eq!(hide_id, 6);
+        assert!(!coord.is_check_still_valid(tok1));
+        assert_eq!(coord.commit_check(tok1), None);
 
-        assert_eq!(try_advance_watch_gen(&tx, gen_at_start), None);
-        assert_eq!(*tx.borrow(), 6);
+        let tok2 = coord.begin_check();
+        assert!(coord.is_check_still_valid(tok2));
+        assert_eq!(coord.commit_check(tok2), Some(7));
 
-        assert_eq!(try_advance_watch_gen(&tx, 6), Some(7));
-        assert_eq!(*tx.borrow(), 7);
+        // Scenario 2: Check 3 starts and commits while Check 4 is accepted after it ->
+        // Check 3 completing NEVER cancels Check 4, and Check 4 supersedes Check 3!
+        let tok3 = coord.begin_check();
+        assert_eq!(coord.commit_check(tok3), Some(8));
+
+        let tok4 = coord.begin_check();
+        assert!(coord.is_check_still_valid(tok4));
+        assert_eq!(coord.commit_check(tok4), Some(9));
+        assert!(!coord.is_current_active_gen(8));
+        assert!(coord.is_current_active_gen(9));
+
+        // Scenario 3: Check 5 is capturing when Check 6 arrives -> Check 5 yields to Check 6,
+        // while Check 6 remains valid and commits cleanly!
+        let tok5 = coord.begin_check();
+        let tok6 = coord.begin_check();
+        assert!(!coord.is_check_still_valid(tok5));
+        assert_eq!(coord.commit_check(tok5), None);
+        assert!(coord.is_check_still_valid(tok6));
+        assert_eq!(coord.commit_check(tok6), Some(10));
     }
 
     #[test]

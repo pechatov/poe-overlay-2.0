@@ -361,3 +361,60 @@ async fn run_wl_paste_with_timeout(args: &[&str]) -> Result<String> {
 }
 
 pub type SharedClipboardWatcher = Arc<ClipboardWatcher>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl ClipboardWatcher {
+        fn set_ready_for_test(&self, epoch: u64, seq: u64, triggered_unix_ms: u64, text: &str) {
+            self.tx.send_modify(|s| {
+                s.epoch = epoch;
+                s.ready = true;
+                s.event = ClipboardEvent {
+                    epoch,
+                    seq,
+                    triggered_unix_ms,
+                    text: text.to_string(),
+                };
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_fresh_event_accepts_fast_event_delivered_before_dispatch_returns() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(1, 10, 1000, "old item");
+
+        let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
+        let dispatch_start_ms = 2000;
+
+        // Simulate PoE 2 updating clipboard at t=2003ms BEFORE `hyprctl sendshortcut` returns
+        // and before `wait_for_fresh_event` is even awaited.
+        watcher.set_ready_for_test(epoch, seq_before + 1, 2003, "new hovered item");
+
+        let ev = watcher
+            .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(100))
+            .await
+            .expect("fast Ctrl+C event delivered before hyprctl returns must be accepted");
+        assert_eq!(ev.seq, seq_before + 1);
+        assert_eq!(ev.text, "new hovered item");
+    }
+
+    #[tokio::test]
+    async fn wait_for_fresh_event_rejects_event_triggered_before_dispatch_start() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(1, 10, 1000, "old item");
+
+        let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
+        let dispatch_start_ms = 2000;
+
+        // Pre-dispatch clipboard manager event triggered before dispatch_start_ms must be ignored.
+        watcher.set_ready_for_test(epoch, seq_before + 1, 1995, "stale clipboard manager item");
+
+        let ev = watcher
+            .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
+            .await;
+        assert!(ev.is_none());
+    }
+}

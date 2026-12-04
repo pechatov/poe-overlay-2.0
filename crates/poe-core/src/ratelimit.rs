@@ -381,17 +381,6 @@ fn apply_headers_to_state(
         });
 
         let period = Duration::from_secs(incoming.period_secs);
-        let prev_high_hits = prev_match
-            .map(|p| {
-                p.observations
-                    .iter()
-                    .filter(|o| now.duration_since(o.observed_at) < period)
-                    .map(|o| o.hits)
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-
         let mut observations: Vec<ServerObservation> = prev_match
             .map(|p| {
                 p.observations
@@ -409,7 +398,10 @@ fn apply_headers_to_state(
             observed_at: now,
         });
 
-        let mut active_unconfirmed: Vec<Instant> = prev_match
+        // Without server-side request correlation, we cannot tell whether a subsequent response's
+        // higher hit count already includes an earlier timed-out/headerless request or only the
+        // responding request itself. Retain each unconfirmed slot until its own window expires.
+        let active_unconfirmed: Vec<Instant> = prev_match
             .map(|p| {
                 p.unconfirmed_expiries
                     .iter()
@@ -418,16 +410,6 @@ fn apply_headers_to_state(
                     .collect()
             })
             .unwrap_or_default();
-        // Only retire unconfirmed hits to the extent the fresh server count actually rose above
-        // the prior server high-water mark; an equal or lower out-of-order response cannot erase
-        // an unconfirmed timeout/headerless request.
-        let newly_confirmed = incoming.current_hits.saturating_sub(prev_high_hits) as usize;
-        if newly_confirmed >= active_unconfirmed.len() {
-            active_unconfirmed.clear();
-        } else if newly_confirmed > 0 {
-            active_unconfirmed.sort_unstable();
-            active_unconfirmed.drain(0..newly_confirmed);
-        }
 
         let high_hits = observations.iter().map(|o| o.hits).max().unwrap_or(incoming.current_hits);
         next_rules.push(TrackedRule {
@@ -1082,5 +1064,46 @@ mod tests {
         // At t = 1150ms, old 4/5 observation has expired, but fresh 1/5 at 750ms is STILL active!
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(rl.status("trade2_slide").summary, "1/5 (1s)");
+    }
+
+    #[tokio::test]
+    async fn subsequent_response_growth_does_not_release_timed_out_quota() {
+        let rl = RateLimiter::new();
+        let make_hdrs = |hits: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("3:10:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(hits),
+            );
+            h
+        };
+
+        // Initial state: 1/3 used.
+        rl.update_from_headers("trade2_corr", &make_hdrs("1:10:0"), 200);
+        assert_eq!(rl.status("trade2_corr").summary, "1/3 (10s)");
+
+        // Request A is dispatched and times out without returning headers -> reserves 1 unconfirmed slot (2/3).
+        {
+            let mut permit_a = rl.acquire("trade2_corr").await;
+            permit_a.mark_dispatched();
+        }
+        assert_eq!(rl.status("trade2_corr").summary, "2/3 (10s)");
+
+        // Request B completes and server reports 2/3 (which may only reflect the initial hit + B itself,
+        // NOT timed-out A). Unconfirmed slot for A must NOT be released: effective count is 3/3 (throttled).
+        let mut permit_b = rl.acquire("trade2_corr").await;
+        permit_b.mark_dispatched();
+        permit_b.finish_with_headers(&make_hdrs("2:10:0"), 200);
+
+        let st = rl.status("trade2_corr");
+        assert!(
+            st.throttled,
+            "growth explained by request B itself must not release timed-out request A's quota"
+        );
+        assert_eq!(st.summary, "3/3 (10s)");
     }
 }

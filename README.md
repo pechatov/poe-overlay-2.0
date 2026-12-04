@@ -5,13 +5,13 @@ Hyprland-native, lightweight open-source Path of Exile 2 overlay and multitool.
 ## Architecture (v0.1)
 
 - **`crates/poe-core`** — pure Rust library without UI/GTK dependencies:
-  - PoE 2 clipboard item parser (currency, gear, uniques, waystones, gems, DPS, `Ctrl+Alt+C` tiers)
-  - Pricing engine (`poe2scout` / `poe.ninja` for commodities, official `trade2` search + fetch with Narrow/Wide modes & outlier trimming)
-  - GGG `X-Rate-Limit-*` / `Retry-After` rate limiter and disk-backed TTL cache (`~/.cache/poe-overlay`)
-  - Hyprland IPC helpers (`activewindow` focus guard, `sendshortcut CTRL, C`, logical-pixel multi-monitor placement)
-  - `wl-paste --watch` clipboard event watcher (detects duplicate copies of the same item)
-- **`crates/poe-daemon` (`poe-overlay`)** — headless daemon (no GTK linked) + thin CLI `poe-overlay ipc <cmd>`.
-- **`crates/poe-overlay-ui` (`poe-overlay-ui`)** — lightweight **GTK4 + `gtk4-layer-shell`** overlay (`Layer::Overlay`, `KeyboardMode::None`, empty `input_region` click-through, real unmap on hide, `GSK_RENDERER=cairo` by default).
+  - PoE 2 clipboard item parser (currency, gear, uniques, magic affix base resolution, waystones, gems, DPS, `Ctrl+Alt+C` tiers, corrupted state)
+  - Pricing engine (`poe.ninja` PoE 2 exchange + active league auto-discovery; official `trade2` search + fetch with Narrow/Wide modes, slot category & corrupted filters, unique roll filtering, outlier trimming)
+  - GGG `X-Rate-Limit-*` (IP & Account scopes) / `Retry-After` (delta-seconds & HTTP-date) rate limiter with cancellation support and disk-backed TTL cache (`~/.cache/poe-overlay`)
+  - Hyprland IPC helpers (`activewindow` focus guard bound to window address, `sendshortcut CTRL, C`, logical-pixel multi-monitor placement)
+  - Atomic `wl-paste --watch` clipboard capture (`clip-frame`) with timeout protection
+- **`crates/poe-daemon` (`poe-overlay`)** — headless daemon (no GTK linked, exclusive `daemon.lock`, private `0700` runtime dir, `0600` config) + thin CLI `poe-overlay ipc <cmd>`.
+- **`crates/poe-overlay-ui` (`poe-overlay-ui`)** — lightweight **GTK4 + `gtk4-layer-shell`** overlay (`Layer::Overlay`, `KeyboardMode::None`, empty `input_region` click-through, real unmap on hide, actual-size monitor edge clamping, `GSK_RENDERER=cairo` by default).
 
 ## Requirements
 

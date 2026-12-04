@@ -51,30 +51,32 @@ hyprland.conf
   bind = CTRL ALT, D, exec, poe-overlay ipc price-check
   bind = CTRL ALT, X, exec, poe-overlay ipc hide
   bind = CTRL ALT, F, exec, poe-overlay ipc dashboard      # special workspace
-  layerrule = blur on, match:namespace poe-overlay
+  layerrule = no_anim on, match:namespace poe-overlay
         │
         ▼ (Unix socket, JSON-lines)
 ┌─────────────────────────────────────────────────────────────────┐
-│  daemon (Rust)                                                   │
+│  poe-overlay daemon (headless Rust, без GTK)                    │
 │                                                                  │
-│  hypr ────── IPC socket2 events, activewindow guard, sendshortcut │
-│  clipboard ─ wl-paste --watch / wayland-clipboard                │
+│  hypr ────── IPC / activewindow guard / monitors / sendshortcut │
+│  clipboard ─ wl-paste watcher + freshness/hash                  │
 │  logtail ─── notify(Client.txt) → zone/level/whisper events      │
 │  parser ───── item text → Item{kind, base, mods, tiers, ilvl}    │
 │  pricing ──── strategy by kind → trade2 | poe.ninja | poe2scout  │
 │  ratelimit ── X-Rate-Limit headers, queue, backoff               │
-│  cache ────── item-hash → result, TTL                            │
+│  cache ────── item-hash → result, TTL (~/.cache)                 │
 │  data ─────── RePoE/poedb dumps, campaign route, PoB import      │
 │  config ───── TOML + league/profile                              │
 └───────────────┬─────────────────────┬──────────────────┬─────────┘
-                │                     │                  │
-     layer-shell panels      dashboard window        rofi / mako
-     (top/overlay layer)     (special:poe)           (опционально)
+                │ (UI IPC socket)     │ (spawn on demand)│
+   poe-overlay-ui (GTK4 +             dashboard (GTK4,    rofi / mako
+   gtk4-layer-shell, layer OVERLAY)   special:poe, exit   (опционально)
+                                      on close)
 ```
 
-Два процесса не нужны: daemon и UI — один процесс Tauri (или daemon + webview
-как отдельный дочерний процесс, если уходим от Tauri). CLI `poe-overlay ipc <cmd>`
-— тонкий клиент к сокету.
+**Разделение процессов (в одном Cargo workspace / пакете):**
+- `poe-overlay` — headless-демон (без GTK/Wayland-линковки: ~5–10 МБ RAM, краш UI не роняет rate limiter, кэш и `Client.txt` tailer) + тонкий CLI-клиент `poe-overlay ipc <cmd>`.
+- `poe-overlay-ui` — лёгкий процесс оверлеев на **GTK4 + `gtk4-layer-shell`**, держится прогретым на время игровой сессии и автоматически перезапускается демоном при падении.
+- Дашборд (`special:poe`, Phase 1+) — отдельный GTK4-процесс, запускаемый по хоткею и **полностью завершающийся при закрытии** (гарантированный возврат RAM/GPU-ресурсов ОС).
 
 ### 2.2. Hyprland-интеграция
 
@@ -84,10 +86,10 @@ hyprland.conf
 | Проверка «игра в фокусе» | `hyprctl activewindow -j` → `class == steam_app_2694490` | Иначе игнорируем (или toast). Class настраивается (PoE1: `steam_app_238960`) |
 | Копировать предмет | `hyprctl dispatch sendshortcut CTRL, C, class:^(steam_app_2694490)$` | Без ydotool/xdotool. Fallback: юзер жмёт Ctrl+C сам (модель PoE2-PriceCheck) |
 | Вставить в игру | `hyprctl dispatch sendshortcut CTRL, V, …` | Для regex в поиск и chat-команд; юзер должен открыть поле ввода |
-| Оверлей поверх игры | wlr-layer-shell, layer `top`, namespace `poe-overlay` | `layerrule = blur on / xray on / no_anim` |
-| Click-through | пустой input region, `keyboard_interactivity = none` | Для текстовых фильтров — `on_demand` (ADR-0007 andre-lund) |
-| Дашборд | окно на `special:poe`, `hyprctl togglespecialworkspace poe` | Вызов/скрытие одной клавишей |
-| Мониторы | `hyprctl monitors -j`, `cursorpos` | Панель на мониторе курсора |
+| Оверлей поверх игры | `wlr-layer-shell`, слой **`overlay`**, namespace `poe-overlay` | Слой `overlay` стабильно работает поверх настоящего fullscreen; при скрытии поверхность **реально unmap'ится**, чтобы не блокировать *solitary* (direct scanout / tearing). Для MVP без `blur` и анимаций (`no_anim on`) |
+| Click-through и фокус | пустой `GdkSurface::set_input_region` до показа, `keyboard_interactivity = NONE` | `NONE` гарантированно не крадёт фокус и не отпускает зажатую кнопку мыши при маппинге (риск `ON_DEMAND` в Hyprland 0.56). Кнопки без ввода текста — `NONE` + `input_region` только на кнопках; `ON_DEMAND` — только явным действием |
+| Дашборд | отдельный GTK4-процесс на `special:poe`, `hyprctl togglespecialworkspace poe` | Вызов по клавише, завершение процесса при закрытии |
+| Мониторы и позиция | `hyprctl monitors -j` + `cursorpos` → логические пиксели → `GdkMonitor::connector()` + `set_monitor()` до показа | Якоря `TOP \| LEFT`, `exclusive_zone = -1`, clamping по логическим границам выхода (учёт дробного scale, например 125% и отрицательных `y`), без переезда за мышью после показа |
 | События | socket2 (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`) | Фокус, workspace, monitor; крейт `hyprland` |
 | Скрытие от OBS | `layerrule = no_screen_share on` | Для стримеров |
 | Уведомления | mako / dunstify | Асинхронные события: whisper, готовность прайса |
@@ -117,26 +119,29 @@ core/
 
 | Поверхность | Где | Что | Фокус |
 |-------------|-----|-----|-------|
-| **Price panel** | layer-shell `top`, у курсора или в углу | Заголовок предмета, моды с тирами, цена/медиана, число листингов, источник, узкие/широкие фильтры | click-through; `on_demand` для min/max |
-| **Map HUD** | layer-shell, полоса сверху | Waystone-моды, rarity, pack size, механики, предупреждения под профиль | click-through |
-| **Campaign step** | layer-shell, угол | Текущая зона, шаг маршрута, гемы к покупке, таймер акта | click-through |
-| **Whisper toast** | layer-shell / mako / rofi | Кто, что, цена, stash; действия invite/tradewith/kick | клавиатура |
-| **Dashboard** | окно на `special:poe` | Economy-браузер, настройки, планировщики, справочник, PoB | полноценный |
+| **Price panel** | layer-shell `overlay`, у курсора (логич. px) | Заголовок предмета, моды с тирами, цена/медиана, число листингов, источник, узкие/широкие фильтры | `NONE` + пустой `input_region` (или только на кнопках); `ON_DEMAND` по явному хоткею |
+| **Map HUD** | layer-shell `overlay`, полоса сверху | Waystone-моды, rarity, pack size, механики, предупреждения под профиль | `NONE`, click-through |
+| **Campaign step** | layer-shell `overlay`, угол | Текущая зона, шаг маршрута, гемы к покупке, таймер акта | `NONE`, click-through |
+| **Whisper toast** | layer-shell `overlay` / mako / rofi | Кто, что, цена, stash; действия invite/tradewith/kick | `NONE` (клики по кнопкам) или rofi |
+| **Dashboard** | отдельный GTK4-процесс на `special:poe` | Economy-браузер (`GtkColumnView`), настройки, планировщики, справочник, PoB | полноценный; выход при закрытии |
 | **rofi** | внешний | Regex-пикер, поиск по справочнику, trade-действия | тема юзера |
 
 ### 2.5. Стек: варианты и рекомендация
 
 | Вариант | Плюсы | Минусы | Вердикт |
-|---------|-------|--------|---------|
-| **A. Rust + Tauri 2 + gtk-layer-shell** | Богатый UI (таблицы, sparklines, деревья) на web-стеке; три PoE2-проекта доказали механизм на Wayland (andre-lund, ExileWatch, Meliodas8); единый бинарник | Webview ~100 МБ RAM; layer-shell на Linux — через gtk3-layer-shell и ручную привязку GtkWindow | **Рекомендуется** для мультитула |
-| B. Rust + QuickShell (QML) | Очень Hyprland-идиоматично; лёгкий; layer-shell из коробки; юзер уже может иметь quickshell | QML-ниша; логика на JS/Python или sidecar; дистрибуция зависит от пакета | Хорош, если scope — только оверлеи |
-| C. Rust + iced/egui + smithay-client-toolkit | Чистый Rust, лёгкий, без webview | Дашборд с таблицами/графами/деревьями — много ручной работы | Для MVP-оверлея, не для мультитула |
-| D. Python + GTK4 (как Waystone) | Быстро стартовать | AGPL-наследие, Python-рантайм, два языка | Не рекомендуем |
+|---|---|---|---|
+| **A. Rust (headless daemon) + GTK4 + `gtk4-layer-shell`** | Нативный Wayland/Hyprland без веб-движка; самый зрелый `wlr-layer-shell` (click-through, `NONE`, мультимонитор); предсказуем на NVIDIA; `GSK_RENDERER=cairo` (`wl_shm`) или `gl`/`vulkan`; `GtkColumnView` + CSS для Economy; отдельный процесс дашборда возвращает память при закрытии; `gtk4` + `gtk4-layer-shell` часто уже стоят в системе | Требует правильного порядка линковки (`libgtk4-layer-shell` до `libwayland-client`); сложный зум/пан дерева пассивок в Phase 3/5 потребует `DrawingArea` (или `Relm4` для состояния) | **Выбранный стек** |
+| B. Гибрид: Rust + GTK4 HUD + on-demand Web Dashboard | В игре та же легковесность GTK4, а дерево пассивок и крафт-симулятор проще верстать на web | Второй стек; поведение `xdg-open` / браузера на `special:poe` и возврат RAM зависят от браузера | Запасной вариант для Phase 3/5, если `DrawingArea` окажется тяжёлым |
+| C. Rust + `sctk` + `tiny-skia` + `cosmic-text` | Минимальный оверхед и прямой контроль Wayland-буферов | Придётся писать собственный UI-тулкит | Только для постоянного HUD, если замеры покажут выход GTK4 за бюджет |
+| D. Rust + `iced` + `iced_layershell` | Один бинарник, чистый Rust | `iced_layershell` менее зрелый на свежем Hyprland (фокус/мультимонитор), `wgpu` держит Vulkan-контекст | Отклонено для старта |
+| E. Rust + Quickshell (Qt6/QML) | Хороший layer-shell на Hyprland | Внешний рантайм Qt6/Quickshell, два стека | Отклонено |
+| F. Rust + Tauri 2 + `gtk-layer-shell` (GTK3) | Быстрая web-вёрстка | Multi-process WebKitGTK (150–400 МБ RAM), риски DMA-BUF на NVIDIA + Wayland, проблемы фокуса/click-through, медленный старт окон | Отклонено |
 
-**Рекомендация: A.** `core` — чистая Rust-библиотека (можно тестировать без UI),
-`app` — Tauri 2 с web-фронтом (Svelte/React/Vue — на вкус). Layer-shell-панели и
-dashboard — разные окна одного приложения. Если later понадобится lite-режим,
-`core` переиспользуется с iced-оверлеем.
+**Выбранный стек: A (`Rust + GTK4 + gtk4-layer-shell`).**
+- `crates/poe-core` — чистая Rust-библиотека без GTK/UI (тестируется без дисплея, переносима).
+- `crates/poe-daemon` (бинарник `poe-overlay`) — headless-демон + тонкий CLI `poe-overlay ipc ...`.
+- `crates/poe-overlay-ui` (бинарник `poe-overlay-ui`) — GTK4 + `gtk4-layer-shell` оверлей (начинаем с `GSK_RENDERER=cairo` для компактных панелей, с замерами против `gl`/`vulkan` на 125% масштабе).
+- В Phase 1+ дашборд запускается отдельным GTK4-процессом (при росте сложности можно подключить `Relm4` поверх того же GTK4).
 
 ### 2.6. Дистрибуция
 
@@ -291,28 +296,18 @@ dashboard — разные окна одного приложения. Если 
 
 ---
 
-## 5. Открытые вопросы — проверить первым спайком
+## 5. Проверки спайка на Hyprland
 
-До написания основного кода — 1–2 дня экспериментов на реальной машине:
+Проверяем на реальной машине (Hyprland 0.56.2, NVIDIA RTX 3080, 2× 3440×1440 @ 125%):
 
-1. **`sendshortcut` в Proton.** Работает ли
-   `hyprctl dispatch sendshortcut CTRL, C, class:^(steam_app_2694490)$` для игры
-   под XWayland? Под `PROTON_ENABLE_WAYLAND=1`? Появляется ли текст в буфере?
-2. **Layer-shell над fullscreen.** Рендерится ли слой `top` над игрой в реальном
-   fullscreen и в borderless? Нужен ли слой `overlay`?
-3. **Фокус.** Крадёт ли layer-панель с `keyboard_interactivity = on_demand` фокус
-   у игры при показе? (Проблема APT #1137.)
-4. **Тайминг буфера.** Через сколько мс после инъекции появляется контент?
-  Нужен ли sleep или достаточно watcher'а.
-5. **Мультимонитор.** На каком output показывать панель — монитор курсора
-  (`cursorpos` + `monitors -j`) или игры.
-6. **`Client.txt` под Proton.** Тот же формат и путь? Inotify-события приходят?
-7. **Клавиатура в чат.** Для trade-действий: достаточно ли `sendshortcut` для
-   `/invite …` или нужно `wtype`/`ydotool` для не-ASCII.
-8. **Rate limits на практике.** Реальные лимиты trade2 для анонима и с POESESSID,
-   чтобы настроить очередь.
+1. **Хоткей → `sendshortcut` → свежий clipboard → первый кадр.** Прогнать XWayland и Wayland-режим Proton (`xwayland` из IPC), два копирования одного предмета подряд, старый буфер, тайм-аут и смену активного окна.
+2. **Фокус и click-through.** Пустой `input_region` + `keyboard_interactivity = NONE`: клики, скролл и удержание кнопки под панелью, повторный показ/скрытие, Alt-Tab; отдельно проверить `ON_DEMAND` и возврат фокуса в игру.
+3. **Fullscreen и путь вывода.** Проверить `OVERLAY` над borderless и фактическим fullscreen; снять из `hyprctl monitors -j` поля `solitaryBlockedBy`, `activelyTearing`, `directScanoutTo`, `directScanoutBlockedBy`, `vrr` (без панели / с панелью / после unmap) и убедиться, что скрытая панель полностью исчезает из `hyprctl layers -j`.
+4. **Геометрия двух выходов (125% scale, `y = -1152`).** Четыре угла каждого монитора, граница `y = 0`, игра и курсор на разных выходах, fallback при захваченном курсоре, DPMS. Панель с первого кадра целиком на выбранном выходе без скачка.
+5. **Рендереры, линковка и изоляция процессов.** Проверить порядок линковки `libgtk4-layer-shell` до `libwayland-client` на релизном бинарнике; сравнить `GSK_RENDERER=cairo`, `gl`, `vulkan` (PSS, CPU, GPU-память, чёткость шрифтов на 125%); убить `poe-overlay-ui` и убедиться, что `poe-overlay daemon` сохраняет rate limiter и принимает следующий хоткей.
+6. **Протокольные вопросы Phase 2–4.** Путь и inotify для `Client.txt` под Proton; ввод не-ASCII в чат (`sendshortcut` vs `wtype`); реальные лимиты `trade2` для анонима и с `POESESSID`.
 
-Результаты спайка — в `docs/SPIKE.md`, оттуда корректируется Phase 0.
+Результаты спайка — в `docs/SPIKE.md`.
 
 ---
 

@@ -111,14 +111,29 @@ impl Drop for WatcherControl {
     }
 }
 
+/// RAII guard that arms clipboard payload transfer (`zwlr_data_control_offer_v1::receive`)
+/// strictly for the duration of an active `send_shortcut` capture window so one-shot clipboards
+/// (`wl-copy --paste-once`) copied outside price-checks are never consumed.
+pub struct CaptureArmGuard {
+    armed: Arc<AtomicBool>,
+}
+
+impl Drop for CaptureArmGuard {
+    fn drop(&mut self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Native Wayland `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1` clipboard
 /// subscriber.
 ///
 /// Compared to spawning `wl-paste --watch`:
 /// - Zero child processes (no `fork+exec` latency, no orphan processes on `SIGKILL`).
+/// - Never calls `offer.receive` outside an armed `send_shortcut` capture window, preserving
+///   one-shot clipboards (`wl-copy --paste-once`) copied by the user between price-checks.
 /// - Exact FIFO ordering via `wl_display::sync` barriers:
 ///   - On startup, initial pre-existing selection offers are destroyed WITHOUT calling `receive`
-///     (never consuming `wl-copy --paste-once`) and `ready` is confirmed strictly by `wl_callback::done`.
+///     and `ready` is confirmed strictly by `wl_callback::done`.
 ///   - Before `sendshortcut`, `sync_checkpoint()` runs a `wl_display::sync` roundtrip so every
 ///     pre-dispatch `selection` event is guaranteed to have `seq <= seq_before`.
 #[derive(Clone)]
@@ -127,6 +142,7 @@ pub struct ClipboardWatcher {
     rx: watch::Receiver<WatcherState>,
     assigned_seq: Arc<AtomicU64>,
     current_epoch: Arc<AtomicU64>,
+    capture_armed: Arc<AtomicBool>,
     control: Arc<Mutex<Option<WatcherControl>>>,
 }
 
@@ -144,7 +160,17 @@ impl ClipboardWatcher {
             rx,
             assigned_seq: Arc::new(AtomicU64::new(0)),
             current_epoch: Arc::new(AtomicU64::new(0)),
+            capture_armed: Arc::new(AtomicBool::new(false)),
             control: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Arm payload reading (`offer.receive`) for the active `send_shortcut` capture window.
+    /// Automatically disarms when the returned guard is dropped.
+    pub fn arm_capture(&self) -> CaptureArmGuard {
+        self.capture_armed.store(true, Ordering::SeqCst);
+        CaptureArmGuard {
+            armed: self.capture_armed.clone(),
         }
     }
 
@@ -174,6 +200,7 @@ impl ClipboardWatcher {
         let state_tx = self.tx.clone();
         let assigned_seq = self.assigned_seq.clone();
         let current_epoch = self.current_epoch.clone();
+        let capture_armed = self.capture_armed.clone();
         let stop_bg = stop.clone();
         let sync_queue_bg = sync_queue.clone();
 
@@ -187,6 +214,7 @@ impl ClipboardWatcher {
                     state_tx,
                     assigned_seq,
                     current_epoch,
+                    capture_armed,
                 );
                 unsafe {
                     libc::close(wake_read_fd);
@@ -310,6 +338,7 @@ fn run_wayland_watcher_loop(
     state_tx: Arc<watch::Sender<WatcherState>>,
     assigned_seq: Arc<AtomicU64>,
     current_epoch: Arc<AtomicU64>,
+    capture_armed: Arc<AtomicBool>,
 ) {
     info!("starting native Wayland data-control clipboard subscriber (send_shortcut mode)");
 
@@ -328,6 +357,7 @@ fn run_wayland_watcher_loop(
             &state_tx,
             &assigned_seq,
             &current_epoch,
+            &capture_armed,
         ) {
             Ok(()) => break,
             Err(e) => {
@@ -354,6 +384,7 @@ fn run_wayland_watcher_loop(
     info!("stopped native Wayland clipboard subscriber");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wayland_session(
     epoch: u64,
     wake_read_fd: RawFd,
@@ -362,6 +393,7 @@ fn run_wayland_session(
     state_tx: &Arc<watch::Sender<WatcherState>>,
     assigned_seq: &Arc<AtomicU64>,
     current_epoch: &Arc<AtomicU64>,
+    capture_armed: &Arc<AtomicBool>,
 ) -> Result<()> {
     let sock_path = resolve_wayland_socket_path()?;
     let mut stream = UnixStream::connect(&sock_path)
@@ -546,6 +578,29 @@ fn run_wayland_session(
                                     text: String::new(),
                                 };
                             });
+                            continue;
+                        }
+
+                        // Outside an active price-check capture window, track the sequence change
+                        // but destroy the offer WITHOUT calling `receive` so one-shot clipboards
+                        // (`wl-copy --paste-once`) copied by the user are never consumed.
+                        if !capture_armed.load(Ordering::SeqCst) {
+                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                            state_tx.send_modify(|s| {
+                                s.epoch = epoch;
+                                s.ready = true;
+                                s.event = ClipboardEvent {
+                                    epoch,
+                                    seq: this_seq,
+                                    triggered_mono_ms: selection_mono_ms,
+                                    text: String::new(),
+                                };
+                            });
+                            debug!(
+                                epoch,
+                                seq = this_seq,
+                                "observed selection change while unarmed; skipped receive"
+                            );
                             continue;
                         }
 
@@ -1106,6 +1161,17 @@ mod tests {
             Some("text/plain;charset=utf-8")
         );
         assert_eq!(select_best_text_mime(&["image/png".into()]), None);
+    }
+
+    #[test]
+    fn capture_arm_guard_arms_and_disarms_on_drop() {
+        let watcher = ClipboardWatcher::new();
+        assert!(!watcher.capture_armed.load(Ordering::SeqCst));
+        {
+            let _guard = watcher.arm_capture();
+            assert!(watcher.capture_armed.load(Ordering::SeqCst));
+        }
+        assert!(!watcher.capture_armed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

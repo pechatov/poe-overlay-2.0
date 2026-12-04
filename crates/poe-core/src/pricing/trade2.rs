@@ -563,7 +563,11 @@ pub async fn discover_active_league(
 
     let url = format!("{TRADE2_BASE}/data/leagues");
     permit.mark_dispatched();
-    let resp = http.get(&url).send().await?;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+        res = http.get(&url).send() => res?,
+    };
     let status = resp.status();
     permit.finish_with_headers(resp.headers(), status.as_u16());
 
@@ -738,6 +742,7 @@ fn build_search_query(
             }
             if let Some(stat_id) = match_mod_to_stat_id(m, stats_map) {
                 let mut filter = json!({ "id": stat_id });
+                let mut has_numeric_bound = false;
                 if let Some(&first_val) = m.values.first()
                     && first_val > 0.0
                 {
@@ -746,10 +751,22 @@ fn build_search_query(
                     } else {
                         first_val
                     };
-                    let min_val = (avg * factor).floor();
-                    if min_val >= 1.0 {
+                    let scaled = avg * factor;
+                    let min_val = if scaled >= 1.0 {
+                        scaled.floor()
+                    } else {
+                        // Preserve fractional numeric bounds (e.g. 0.5 * 0.85 -> 0.42) instead
+                        // of zeroing them out via `.floor() < 1.0`.
+                        (scaled * 100.0).floor() / 100.0
+                    };
+                    if min_val > 0.0 {
                         filter["value"] = json!({ "min": min_val });
+                        has_numeric_bound = true;
                     }
+                }
+                // For Uniques, only count/include a roll filter when an actual numeric bound exists.
+                if item.rarity == ItemRarity::Unique && !has_numeric_bound {
+                    continue;
                 }
                 stat_filters.push(filter);
             }
@@ -1394,6 +1411,42 @@ Item Level: 81
         assert!(wide.has_comparability);
         assert_eq!(wide.matched_mods, 0);
         assert!(wide.payload["query"].get("stats").is_none());
+    }
+
+    #[test]
+    fn unique_narrow_preserves_fractional_roll_bounds_and_skips_unbound_rolls() {
+        let raw = r#"Item Class: Rings
+Rarity: Unique
+Tiny Roll Ring
+Gold Ring
+--------
+Item Level: 80
+--------
++0.5 to Critical Hit Chance
+-10% to Fire Resistance"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "+# to critical hit chance"),
+            "explicit.stat_crit_flat".into(),
+        );
+        stats.insert(
+            stat_lookup_key("explicit", "-#% to fire resistance"),
+            "explicit.stat_neg_fire".into(),
+        );
+
+        let narrow = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        // Fractional positive roll (0.5 * 0.85 = 0.425 -> 0.42) is preserved with a numeric min,
+        // while the negative/unbound roll is excluded rather than counted as filtered without min.
+        assert_eq!(narrow.matched_mods, 1);
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["id"],
+            "explicit.stat_crit_flat"
+        );
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            0.42
+        );
     }
 
     #[test]

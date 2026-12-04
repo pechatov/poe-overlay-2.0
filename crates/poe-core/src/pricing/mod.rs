@@ -244,7 +244,14 @@ impl PricingEngine {
             return Err(PricingError::Cancelled.into());
         }
 
-        if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
+        // Make public poe.ninja league discovery immediately cancellable so a cancelled check
+        // never holds `league_fetch_lock` until HTTP timeout and blocks subsequent price-checks.
+        let ninja_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PricingError::Cancelled.into()),
+            res = ninja::discover_active_league_ninja(&self.public_http) => res,
+        };
+        if let Ok(league) = ninja_res {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
             *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
             return Ok(ResolvedLeague {

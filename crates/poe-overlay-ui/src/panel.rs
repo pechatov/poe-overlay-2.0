@@ -1,8 +1,12 @@
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::glib;
+use gtk4::pango;
 use gtk4::prelude::*;
-use gtk4::{Application, ApplicationWindow, Box as GtkBox, Label, Orientation, Separator};
+use gtk4::{
+    Application, ApplicationWindow, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow,
+    Separator,
+};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use poe_core::hypr::OverlayPlacement;
 use poe_core::item::{ItemRarity, ModKind, ParsedItem};
@@ -19,6 +23,7 @@ const DEFAULT_CARD_WIDTH: i32 = 360;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CardLayoutBudget {
     card_width: i32,
+    max_height: i32,
     max_width_chars: i32,
     max_listings: usize,
     max_mods: usize,
@@ -42,6 +47,7 @@ fn compute_card_budget(mon_w: i32, mon_h: i32) -> CardLayoutBudget {
     };
     CardLayoutBudget {
         card_width,
+        max_height: avail_h,
         max_width_chars,
         max_listings,
         max_mods,
@@ -51,12 +57,14 @@ fn compute_card_budget(mon_w: i32, mon_h: i32) -> CardLayoutBudget {
 
 pub struct PricePanel {
     window: ApplicationWindow,
+    scroller: ScrolledWindow,
     card: GtkBox,
     last_request_id: Cell<u64>,
     /// Any Show* command with `request_id <= dismissed_up_to` is ignored (prevents late
     /// in-flight responses from reopening an already-hidden overlay).
     dismissed_up_to: Rc<Cell<u64>>,
     current_monitor: RefCell<Option<gdk::Monitor>>,
+    current_budget: Cell<CardLayoutBudget>,
     timer_gen: Rc<Cell<u64>>,
 }
 
@@ -92,15 +100,28 @@ impl PricePanel {
 
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("poe-card");
-        card.set_width_request(DEFAULT_CARD_WIDTH);
-        window.set_child(Some(&card));
+
+        // Wrap card in a non-interactive ScrolledWindow with hard max_content_width/height so
+        // GTK4 strictly bounds the surface within the target monitor even on long unbroken URLs.
+        let scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::External)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .max_content_width(DEFAULT_CARD_WIDTH)
+            .max_content_height(900)
+            .child(&card)
+            .build();
+        window.set_child(Some(&scroller));
 
         Self {
             window,
+            scroller,
             card,
             last_request_id: Cell::new(0),
             dismissed_up_to: Rc::new(Cell::new(0)),
             current_monitor: RefCell::new(None),
+            current_budget: Cell::new(compute_card_budget(1920, 1080)),
             timer_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -124,9 +145,7 @@ impl PricePanel {
         self.append_sep();
 
         let loading = Label::new(Some(&format!("Checking price in {league}…")));
-        loading.set_xalign(0.0);
-        loading.set_wrap(true);
-        loading.set_max_width_chars(budget.max_width_chars);
+        configure_wrapping_label(&loading, budget.max_width_chars);
         loading.add_css_class("poe-loading");
         self.card.append(&loading);
 
@@ -223,9 +242,7 @@ impl PricePanel {
         }
         if !sub_parts.is_empty() {
             let sub_lbl = Label::new(Some(&sub_parts.join("  •  ")));
-            sub_lbl.set_xalign(0.0);
-            sub_lbl.set_wrap(true);
-            sub_lbl.set_max_width_chars(budget.max_width_chars);
+            configure_wrapping_label(&sub_lbl, budget.max_width_chars);
             sub_lbl.add_css_class("poe-price-sub");
             self.card.append(&sub_lbl);
         }
@@ -271,9 +288,7 @@ impl PricePanel {
             footer_parts.push(format!("RL: {}", rate_limit.summary));
         }
         let footer = Label::new(Some(&footer_parts.join("  •  ")));
-        footer.set_xalign(0.0);
-        footer.set_wrap(true);
-        footer.set_max_width_chars(budget.max_width_chars);
+        configure_wrapping_label(&footer, budget.max_width_chars);
         footer.add_css_class("poe-footer");
         self.card.append(&footer);
 
@@ -297,18 +312,14 @@ impl PricePanel {
         self.clear_card(None, true, budget);
 
         let title_lbl = Label::new(Some(title));
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_wrap(true);
-        title_lbl.set_max_width_chars(budget.max_width_chars);
+        configure_wrapping_label(&title_lbl, budget.max_width_chars);
         title_lbl.add_css_class("poe-title");
         self.card.append(&title_lbl);
 
         self.append_sep();
 
         let err_lbl = Label::new(Some(message));
-        err_lbl.set_xalign(0.0);
-        err_lbl.set_wrap(true);
-        err_lbl.set_max_width_chars(budget.max_width_chars);
+        configure_wrapping_label(&err_lbl, budget.max_width_chars);
         err_lbl.add_css_class("poe-error-text");
         self.card.append(&err_lbl);
 
@@ -376,7 +387,12 @@ impl PricePanel {
         while let Some(child) = self.card.first_child() {
             self.card.remove(&child);
         }
-        self.card.set_width_request(budget.card_width);
+        self.current_budget.set(budget);
+        // Hard upper bounds enforced by ScrolledWindow; card uses preferred width <= max_content_width.
+        self.scroller.set_min_content_width(budget.card_width);
+        self.scroller.set_max_content_width(budget.card_width);
+        self.scroller.set_max_content_height(budget.max_height);
+        self.window.set_default_size(budget.card_width, -1);
         if budget.compact {
             self.card.add_css_class("poe-compact");
         } else {
@@ -403,18 +419,14 @@ impl PricePanel {
     fn append_item_header(&self, item: &ParsedItem, max_width_chars: i32) {
         let title_text = item.name.as_deref().unwrap_or(&item.base_type);
         let title = Label::new(Some(title_text));
-        title.set_xalign(0.0);
-        title.set_wrap(true);
-        title.set_max_width_chars(max_width_chars);
+        configure_wrapping_label(&title, max_width_chars);
         title.add_css_class("poe-title");
         title.add_css_class(rarity_css_class(item.rarity));
         self.card.append(&title);
 
         if item.name.is_some() {
             let sub = Label::new(Some(&item.base_type));
-            sub.set_xalign(0.0);
-            sub.set_wrap(true);
-            sub.set_max_width_chars(max_width_chars);
+            configure_wrapping_label(&sub, max_width_chars);
             sub.add_css_class("poe-subtitle");
             self.card.append(&sub);
         }
@@ -458,8 +470,7 @@ impl PricePanel {
 
         if !meta.is_empty() {
             let meta_lbl = Label::new(Some(&meta.join("  •  ")));
-            meta_lbl.set_xalign(0.0);
-            meta_lbl.set_wrap(true);
+            configure_wrapping_label(&meta_lbl, max_width_chars);
             meta_lbl.add_css_class("poe-meta");
             if item.corrupted {
                 meta_lbl.add_css_class("poe-corrupted");
@@ -483,9 +494,7 @@ impl PricePanel {
                 _ => String::new(),
             };
             let lbl = Label::new(Some(&format!("{prefix}{}", m.text)));
-            lbl.set_xalign(0.0);
-            lbl.set_wrap(true);
-            lbl.set_max_width_chars(max_width_chars);
+            configure_wrapping_label(&lbl, max_width_chars);
             lbl.add_css_class("poe-mod-line");
             match m.kind {
                 ModKind::Implicit => lbl.add_css_class("poe-mod-implicit"),
@@ -586,10 +595,11 @@ impl PricePanel {
     }
 
     fn clamp_margins_to_actual_card(&self, req_left: i32, req_top: i32) -> (i32, i32) {
-        let (_, nat_w, _, _) = self.card.measure(Orientation::Horizontal, -1);
-        let width = nat_w.max(self.card.width_request().max(160));
-        let (_, nat_h, _, _) = self.card.measure(Orientation::Vertical, width);
-        let height = nat_h.max(80);
+        let budget = self.current_budget.get();
+        let (_, nat_w, _, _) = self.scroller.measure(Orientation::Horizontal, -1);
+        let width = nat_w.clamp(budget.card_width.min(160), budget.card_width);
+        let (_, nat_h, _, _) = self.scroller.measure(Orientation::Vertical, width);
+        let height = nat_h.clamp(80, budget.max_height);
 
         let mon_opt = self.current_monitor.borrow().clone().or_else(|| {
             gdk::Display::default().and_then(|d| {
@@ -610,6 +620,16 @@ impl PricePanel {
             req_top.clamp(EDGE_PAD, max_top),
         )
     }
+}
+
+/// Configure a wrapping label so even long unbroken tokens (e.g. URLs in ShowError) break at
+/// character boundaries instead of expanding the overlay card beyond `card_width`.
+fn configure_wrapping_label(lbl: &Label, max_width_chars: i32) {
+    lbl.set_xalign(0.0);
+    lbl.set_wrap(true);
+    lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    lbl.set_width_chars(1);
+    lbl.set_max_width_chars(max_width_chars);
 }
 
 fn apply_empty_input_region(window: &ApplicationWindow) {
@@ -713,13 +733,16 @@ mod tests {
     fn card_budget_scales_down_and_compacts_on_small_monitors() {
         let small = compute_card_budget(360, 300);
         assert_eq!(small.card_width, 336);
+        assert_eq!(small.max_height, 276);
         assert!(small.card_width + EDGE_PAD * 2 <= 360);
+        assert!(small.max_height + EDGE_PAD * 2 <= 300);
         assert!(small.compact);
         assert!(small.max_listings <= 2);
         assert!(small.max_mods <= 2);
 
         let ultrawide = compute_card_budget(2752, 1152);
         assert_eq!(ultrawide.card_width, 360);
+        assert_eq!(ultrawide.max_height, 1128);
         assert!(!ultrawide.compact);
         assert_eq!(ultrawide.max_listings, 5);
         assert_eq!(ultrawide.max_mods, 6);

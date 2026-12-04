@@ -98,15 +98,22 @@ impl GenerationCoordinator {
     }
 }
 
+/// Atomically replaced pair so a single price-check never mixes `Config` and `PricingEngine`
+/// from different `ReloadConfig` generations.
+#[derive(Clone)]
+struct RuntimeConfigSnapshot {
+    config: Config,
+    pricing: Arc<PricingEngine>,
+}
+
 struct DaemonState {
-    config: RwLock<Config>,
+    runtime: RwLock<RuntimeConfigSnapshot>,
     /// Shared across ReloadConfig so active Retry-After / GGG windows are never reset.
     rate_limiter: Arc<RateLimiter>,
     /// Shared across ReloadConfig so concurrent disk cache writes remain serialized.
     cache: Arc<PriceCache>,
     /// Shared across ReloadConfig so concurrent trade2 stats refreshes remain serialized.
     stats_store: Arc<Trade2StatsStore>,
-    pricing: RwLock<Arc<PricingEngine>>,
     clipboard: ClipboardWatcher,
     ui: UiSupervisor,
     /// Coordinates check ordering, Hide cancellation, and active request generation.
@@ -154,8 +161,8 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         stats_store.clone(),
     )?);
 
-    // Only start background `wl-paste --watch` in SendShortcut mode so Manual mode
-    // never consumes one-shot clipboards (`wl-copy --paste-once`) from other apps.
+    // Start native Wayland data-control subscriber only in SendShortcut mode; even when enabled,
+    // `offer.receive` is only invoked while an active capture guard is armed.
     let clipboard = ClipboardWatcher::new();
     if config.clipboard.copy_mode == CopyMode::SendShortcut {
         clipboard.enable().await;
@@ -177,11 +184,10 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     let state = Arc::new(DaemonState {
-        config: RwLock::new(config),
+        runtime: RwLock::new(RuntimeConfigSnapshot { config, pricing }),
         rate_limiter,
         cache,
         stats_store,
-        pricing: RwLock::new(pricing),
         clipboard,
         ui,
         gen_coord: GenerationCoordinator::new(gen_tx),
@@ -290,7 +296,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             }
         }
         ClientRequest::Status => {
-            let pricing = state.pricing.read().await.clone();
+            let pricing = state.runtime.read().await.pricing.clone();
             let league = pricing.status_league_label().await;
             ClientResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -309,14 +315,16 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
                 state.stats_store.clone(),
             ) {
                 Ok(new_engine) => {
-                    // Synchronize config publication + clipboard watcher transition with capture_lock
-                    // so queued price checks never execute with a stale copy_mode against a stopped watcher.
+                    // Synchronize atomic runtime snapshot + clipboard watcher transition with capture_lock
+                    // so queued price checks never execute with mixed config/engine generations.
                     let new_renderer = {
                         let _cap = state.capture_lock.lock().await;
                         let copy_mode = new_cfg.clipboard.copy_mode;
                         let renderer = new_cfg.overlay.renderer.clone();
-                        *state.config.write().await = new_cfg;
-                        *state.pricing.write().await = Arc::new(new_engine);
+                        *state.runtime.write().await = RuntimeConfigSnapshot {
+                            config: new_cfg,
+                            pricing: Arc::new(new_engine),
+                        };
                         if copy_mode == CopyMode::SendShortcut {
                             state.clipboard.enable().await;
                         } else {
@@ -377,7 +385,7 @@ async fn handle_price_check(
     from_clipboard: bool,
 ) -> ClientResponse {
     if raw_text.is_none() {
-        let debounce_ms = state.config.read().await.clipboard.debounce_ms;
+        let debounce_ms = state.runtime.read().await.config.clipboard.debounce_ms;
         let mut last = state.last_trigger.lock().await;
         if let Some(prev) = *last
             && prev.elapsed() < Duration::from_millis(debounce_ms)
@@ -391,19 +399,20 @@ async fn handle_price_check(
 
     let check_token = state.gen_coord.begin_check();
 
-    let (item_text, verified_active, cfg) = if let Some(text) = raw_text {
-        let cfg = state.config.read().await.clone();
-        (text, None, cfg)
+    let (item_text, verified_active, snapshot) = if let Some(text) = raw_text {
+        let snapshot = state.runtime.read().await.clone();
+        (text, None, snapshot)
     } else {
-        // Acquire capture_lock FIRST, then read the latest Config so ReloadConfig transitions
-        // between `send_shortcut` and `manual` are always observed atomically.
+        // Acquire capture_lock FIRST, then snapshot `(Config, PricingEngine)` atomically so
+        // ReloadConfig transitions never mix settings from two generations in one price-check.
         let _cap = state.capture_lock.lock().await;
         if !state.gen_coord.is_check_still_valid(check_token) {
             return ClientResponse::Ok {
                 message: Some("cancelled".into()),
             };
         }
-        let cfg = state.config.read().await.clone();
+        let snapshot = state.runtime.read().await.clone();
+        let cfg = &snapshot.config;
 
         if from_clipboard || cfg.clipboard.copy_mode == CopyMode::Manual {
             let enforce_focus = !from_clipboard && !cfg.ignore_focus_guard;
@@ -459,7 +468,7 @@ async fn handle_price_check(
                 }
             }
 
-            (text, active_opt, cfg)
+            (text, active_opt, snapshot)
         } else {
             // Opt-in best-effort `send_shortcut` mode: fail fast if watcher is not yet ready.
             if state.clipboard.ready_checkpoint().is_none() {
@@ -515,22 +524,55 @@ async fn handle_price_check(
                 };
             };
 
-            let dispatch_start_mono_ms = now_monotonic_ms();
-            if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
-                return ClientResponse::Error {
-                    message: format!("sendshortcut failed: {e}"),
+            // Re-verify both token validity AND focus AFTER `sync_checkpoint()` (which can block
+            // up to 500ms) so Ctrl+C is never injected after Hide, a newer hotkey, or focus switch.
+            if !state.gen_coord.is_check_still_valid(check_token) {
+                return ClientResponse::Ok {
+                    message: Some("cancelled".into()),
+                };
+            }
+            if !cfg.ignore_focus_guard {
+                match verify_focus_unchanged(&target_address).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return ClientResponse::Ok {
+                            message: Some("cancelled (focus changed)".into()),
+                        };
+                    }
+                    Err(e) => {
+                        return ClientResponse::Error {
+                            message: format!("pre-dispatch focus verification failed: {e}"),
+                        };
+                    }
+                }
+            }
+            if !state.gen_coord.is_check_still_valid(check_token) {
+                return ClientResponse::Ok {
+                    message: Some("cancelled".into()),
                 };
             }
 
-            let maybe_event = state
-                .clipboard
-                .wait_for_fresh_event(
-                    watch_epoch,
-                    seq_before,
-                    dispatch_start_mono_ms,
-                    Duration::from_millis(cfg.clipboard.copy_timeout_ms),
-                )
-                .await;
+            // Arm Wayland `offer.receive` strictly for this sendshortcut + wait window so
+            // one-shot clipboards copied outside price-checks are never consumed.
+            let maybe_event = {
+                let _capture_arm = state.clipboard.arm_capture();
+                let dispatch_start_mono_ms = now_monotonic_ms();
+                if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
+                    return ClientResponse::Error {
+                        message: format!("sendshortcut failed: {e}"),
+                    };
+                }
+
+                state
+                    .clipboard
+                    .wait_for_fresh_event(
+                        watch_epoch,
+                        seq_before,
+                        dispatch_start_mono_ms,
+                        Duration::from_millis(cfg.clipboard.copy_timeout_ms),
+                    )
+                    .await
+            };
 
             if !state.gen_coord.is_check_still_valid(check_token) {
                 return ClientResponse::Ok {
@@ -566,7 +608,7 @@ async fn handle_price_check(
                             message: Some("cancelled (clipboard changed)".into()),
                         };
                     }
-                    (ev.text, Some(active_win), cfg)
+                    (ev.text, Some(active_win), snapshot)
                 }
                 None if cfg.clipboard.fallback_to_existing_item => {
                     let text = match read_clipboard_text().await {
@@ -594,7 +636,7 @@ async fn handle_price_check(
                             }
                         }
                     }
-                    (text, Some(active_win), cfg)
+                    (text, Some(active_win), snapshot)
                 }
                 None => {
                     debug!(
@@ -607,6 +649,9 @@ async fn handle_price_check(
             }
         }
     };
+
+    let cfg = snapshot.config;
+    let pricing = snapshot.pricing;
 
     if !is_poe_item_text(&item_text) {
         return ClientResponse::Ok {
@@ -634,7 +679,6 @@ async fn handle_price_check(
     };
 
     let placement = resolve_placement(&cfg, verified_active.as_ref()).await;
-    let pricing = state.pricing.read().await.clone();
     // Show loading card and reply to IPC immediately using the local league label;
     // any network league discovery happens once inside the background `price_item` task.
     let initial_league = pricing.status_league_label().await;

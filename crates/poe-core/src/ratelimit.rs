@@ -204,33 +204,39 @@ impl Drop for RateLimitPermit {
     }
 }
 
+/// Compute the conservative remaining duration until this exhausted rule can FIRST drop below
+/// `max_hits`. Rather than returning the earliest single expiry (which may still leave
+/// `effective_hits >= max_hits` when a fresher observation alone saturates the limit), evaluate
+/// every candidate expiry in ascending order until `effective_hits < max_hits`.
 fn exhausted_rule_deadline(tracked: &TrackedRule, now: Instant) -> Option<(String, Duration)> {
     if tracked.rule.max_hits == 0 {
         return None;
     }
-    let effective = effective_hits_for_rule(tracked, 0, now);
-    if effective < tracked.rule.max_hits {
+    let effective_now = effective_hits_for_rule(tracked, 0, now);
+    if effective_now < tracked.rule.max_hits {
         return None;
     }
     let period = Duration::from_secs(tracked.rule.period_secs);
-    let earliest_obs_rem = tracked
+    let mut candidates: Vec<Instant> = tracked
         .observations
         .iter()
-        .filter_map(|o| period.checked_sub(now.duration_since(o.observed_at)))
-        .filter(|d| !d.is_zero())
-        .min();
-    let earliest_unconf_rem = tracked
-        .unconfirmed_expiries
+        .map(|o| o.observed_at + period)
+        .chain(tracked.unconfirmed_expiries.iter().copied())
+        .filter(|&exp| exp > now)
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    let free_at = candidates
         .iter()
-        .filter(|&&exp| exp > now)
-        .min()
-        .map(|exp| exp.duration_since(now));
-    let rem = match (earliest_obs_rem, earliest_unconf_rem) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => period,
-    };
+        .copied()
+        .find(|&t| effective_hits_for_rule(tracked, 0, t) < tracked.rule.max_hits)
+        .or_else(|| candidates.last().copied());
+
+    let rem = free_at
+        .map(|t| t.saturating_duration_since(now))
+        .filter(|d| !d.is_zero())
+        .unwrap_or(period);
     let scope_label = match tracked.rule.scope {
         RateLimitScope::Ip => "ip",
         RateLimitScope::Account => "account",
@@ -1489,6 +1495,63 @@ mod tests {
         assert!(
             start.elapsed() >= Duration::from_millis(800),
             "restarted RateLimiter bypassed timeout-exhausted window: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_exhausted_deadline_waits_past_earlier_unconfirmed_when_fresh_hits_still_exhaust_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-two-expiries-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_hdrs = |hits: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:1:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(hits),
+            );
+            h
+        };
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            // t = 0: 1/2 used, then dispatched request times out -> unconfirmed expires at t = 1.0s.
+            rl1.update_from_headers("trade2_two", &make_hdrs("1:1:0"), 200);
+            {
+                let mut p = rl1.acquire("trade2_two").await;
+                p.mark_dispatched();
+            }
+
+            // t = 650ms: fresh server response arrives with 2/2 (expires at t = 1.65s).
+            // Even after the earlier unconfirmed expires at 1.0s, the fresh 2/2 keeps the quota
+            // exhausted until 1.65s!
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            rl1.update_from_headers("trade2_two", &make_hdrs("2:1:0"), 200);
+        }
+
+        // Wait until t = 1.15s: past the first unconfirmed expiry (1.0s), BEFORE fresh 2/2 expiry (1.65s).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_two").throttled,
+            "restart between earlier unconfirmed expiry and fresher 2/2 expiry must remain throttled"
+        );
+        let start = Instant::now();
+        let _permit = rl2.acquire("trade2_two").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(300),
+            "restarted limiter released quota too early: {:?}",
             start.elapsed()
         );
 

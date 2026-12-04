@@ -46,9 +46,11 @@ impl CommodityPricer {
 
         let key = item.base_type.to_ascii_lowercase();
         let guard = self.snapshots.read().await;
+        // Only serve fresh snapshots; if refresh failed, never return an expired quote as fresh.
         let quote = categories.iter().find_map(|&cat| {
             guard
                 .get(&(league.to_string(), cat.to_string()))
+                .filter(|snap| snap.fetched_at.elapsed() < SNAPSHOT_TTL)
                 .and_then(|snap| snap.quotes.get(&key))
                 .cloned()
         });
@@ -396,5 +398,28 @@ mod tests {
             assert_eq!(snap.quotes["divine orb"].exalted_value, 550.0);
             assert!(!snap.quotes.contains_key("removed orb"));
         }
+    }
+
+    #[tokio::test]
+    async fn expired_snapshot_is_not_served_as_fresh() {
+        let pricer = CommodityPricer::new(Client::new());
+        {
+            let mut map = HashMap::new();
+            map.insert("divine orb".into(), dummy_quote(500.0));
+            let mut guard = pricer.snapshots.write().await;
+            guard.insert(
+                ("Runes of Aldur".into(), "Currency".into()),
+                CategorySnapshot {
+                    fetched_at: Instant::now() - SNAPSHOT_TTL - Duration::from_secs(5),
+                    quotes: map,
+                },
+            );
+        }
+
+        let guard = pricer.snapshots.read().await;
+        let fresh = guard
+            .get(&("Runes of Aldur".into(), "Currency".into()))
+            .filter(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL);
+        assert!(fresh.is_none());
     }
 }

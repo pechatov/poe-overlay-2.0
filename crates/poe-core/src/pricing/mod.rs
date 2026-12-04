@@ -96,10 +96,18 @@ pub struct PricingEngine {
 
 impl PricingEngine {
     pub fn new(config: Config) -> Result<Self> {
-        Self::new_with_limiter(config, Arc::new(RateLimiter::new()))
+        Self::new_with_shared(
+            config,
+            Arc::new(RateLimiter::new()),
+            Arc::new(PriceCache::load(Config::cache_dir())),
+        )
     }
 
-    pub fn new_with_limiter(config: Config, rate_limiter: Arc<RateLimiter>) -> Result<Self> {
+    pub fn new_with_shared(
+        config: Config,
+        rate_limiter: Arc<RateLimiter>,
+        cache: Arc<PriceCache>,
+    ) -> Result<Self> {
         let public_headers = build_public_headers(&config);
         let trade2_headers = build_trade2_headers(&config);
 
@@ -114,7 +122,6 @@ impl PricingEngine {
             .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
             .build()?;
 
-        let cache = Arc::new(PriceCache::load(Config::cache_dir()));
         let ninja = ninja::CommodityPricer::new(public_http.clone());
         let trade2 = trade2::Trade2Pricer::new(
             trade2_http.clone(),

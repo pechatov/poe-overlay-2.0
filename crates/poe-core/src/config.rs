@@ -74,7 +74,9 @@ pub struct ClipboardConfig {
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
-            copy_mode: CopyMode::SendShortcut,
+            // Safe default: user presses Ctrl+C in-game, then triggers hotkey (no Wayland
+            // selection-provenance ambiguity). Opt in to `send_shortcut` for one-key convenience.
+            copy_mode: CopyMode::Manual,
             copy_timeout_ms: 350,
             debounce_ms: 50,
             fallback_to_existing_item: false,

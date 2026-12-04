@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use poe_core::cache::PriceCache;
 use poe_core::clipboard::{ClipboardWatcher, now_unix_ms, read_clipboard_text};
 use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
@@ -11,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -19,23 +20,19 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
-struct CaptureGuardState {
-    last_timeout_at: Option<Instant>,
-}
-
 struct DaemonState {
     config: RwLock<Config>,
     /// Shared across ReloadConfig so active Retry-After / GGG windows are never reset.
     rate_limiter: Arc<RateLimiter>,
+    /// Shared across ReloadConfig so concurrent disk cache writes remain serialized.
+    cache: Arc<PriceCache>,
     pricing: RwLock<Arc<PricingEngine>>,
     clipboard: ClipboardWatcher,
     ui: UiSupervisor,
-    /// Single source of truth for request/hide generation; updated atomically via `send_modify`
-    /// so readers and cancellation watchers can never observe out-of-order updates.
+    /// Single source of truth for request/hide generation; updated atomically via watch locks.
     gen_tx: Arc<watch::Sender<u64>>,
-    /// Serializes clipboard capture (focus check -> seq -> sendshortcut -> wait -> focus verify)
-    /// and tracks recent copy timeouts so delayed frames cannot satisfy a newer attempt.
-    capture_state: Mutex<CaptureGuardState>,
+    /// Serializes clipboard capture operations.
+    capture_lock: Mutex<()>,
     last_trigger: Mutex<Option<Instant>>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
@@ -50,6 +47,12 @@ impl DaemonState {
         next
     }
 
+    /// Atomically advance generation ONLY if it still equals `expected`.
+    /// Prevents a check started before `Hide` (or a newer check) from reopening the overlay.
+    fn try_advance_generation(&self, expected: u64) -> Option<u64> {
+        try_advance_watch_gen(&self.gen_tx, expected)
+    }
+
     fn current_gen(&self) -> u64 {
         *self.gen_tx.borrow()
     }
@@ -57,6 +60,20 @@ impl DaemonState {
     fn is_current_gen(&self, req_gen: u64) -> bool {
         self.current_gen() == req_gen
     }
+}
+
+fn try_advance_watch_gen(tx: &watch::Sender<u64>, expected: u64) -> Option<u64> {
+    let mut advanced = None;
+    tx.send_if_modified(|g| {
+        if *g == expected {
+            *g = g.saturating_add(1);
+            advanced = Some(*g);
+            true
+        } else {
+            false
+        }
+    });
+    advanced
 }
 
 pub async fn run(no_preload_ui: bool) -> Result<()> {
@@ -81,13 +98,16 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         ctl_sock = %ctl_path.display(),
         ui_sock = %ui_path.display(),
         league = %config.league,
+        copy_mode = ?config.clipboard.copy_mode,
         "poe-overlay headless daemon started"
     );
 
     let rate_limiter = Arc::new(RateLimiter::new());
-    let pricing = Arc::new(PricingEngine::new_with_limiter(
+    let cache = Arc::new(PriceCache::load(Config::cache_dir()));
+    let pricing = Arc::new(PricingEngine::new_with_shared(
         config.clone(),
         rate_limiter.clone(),
+        cache.clone(),
     )?);
     let clipboard = ClipboardWatcher::spawn();
     let (gen_tx_raw, _gen_rx) = watch::channel(0u64);
@@ -108,13 +128,12 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     let state = Arc::new(DaemonState {
         config: RwLock::new(config),
         rate_limiter,
+        cache,
         pricing: RwLock::new(pricing),
         clipboard,
         ui,
         gen_tx,
-        capture_state: Mutex::new(CaptureGuardState {
-            last_timeout_at: None,
-        }),
+        capture_lock: Mutex::new(()),
         last_trigger: Mutex::new(None),
         shutdown_tx,
     });
@@ -147,7 +166,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         }
     }
 
-    state.ui.send_quit().await;
+    state.ui.shutdown().await;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
     Ok(())
@@ -222,9 +241,10 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             })
         }
         ClientRequest::ReloadConfig => match Config::load() {
-            Ok(new_cfg) => match PricingEngine::new_with_limiter(
+            Ok(new_cfg) => match PricingEngine::new_with_shared(
                 new_cfg.clone(),
                 state.rate_limiter.clone(),
+                state.cache.clone(),
             ) {
                 Ok(new_engine) => {
                     *state.config.write().await = new_cfg;
@@ -272,7 +292,6 @@ async fn handle_price_check(
 ) -> ClientResponse {
     let cfg = state.config.read().await.clone();
 
-    // Debounce rapid double triggers.
     if raw_text.is_none() {
         let mut last = state.last_trigger.lock().await;
         if let Some(prev) = *last
@@ -285,22 +304,40 @@ async fn handle_price_check(
         *last = Some(Instant::now());
     }
 
-    // Do NOT invalidate the previous active overlay/request before focus verification,
-    // clipboard capture, and item parsing succeed—otherwise an ignored or empty-space
-    // hotkey would leave an earlier ShowLoading panel stuck without a result.
+    // Record starting generation; we will ONLY advance it via atomic CAS after capturing
+    // and parsing a valid item, so neither failed checks nor pre-Hide checks can disrupt state.
     let gen_at_start = state.current_gen();
 
     let (item_text, verified_active) = if let Some(text) = raw_text {
         (text, None)
     } else if from_clipboard || cfg.clipboard.copy_mode == CopyMode::Manual {
-        let _cap = state.capture_state.lock().await;
-        if state.current_gen() != gen_at_start {
+        let _cap = state.capture_lock.lock().await;
+        if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
-                message: Some("superseded".into()),
+                message: Some("cancelled".into()),
             };
         }
+        let active_opt = if !from_clipboard && !cfg.ignore_focus_guard {
+            match hypr::get_active_window().await {
+                Ok(w) if hypr::is_game_focused(&w, &cfg.game_window_classes) => Some(w),
+                Ok(w) => {
+                    debug!(class = %w.class, "ignoring manual price-check: PoE 2 not focused");
+                    return ClientResponse::Ok {
+                        message: Some(format!("ignored (active window: {})", w.class)),
+                    };
+                }
+                Err(e) => {
+                    return ClientResponse::Error {
+                        message: format!("failed to query active window: {e}"),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
         match read_clipboard_text().await {
-            Ok(t) => (t, None),
+            Ok(t) => (t, active_opt),
             Err(e) => {
                 return ClientResponse::Error {
                     message: format!("clipboard read failed: {e}"),
@@ -308,24 +345,15 @@ async fn handle_price_check(
             }
         }
     } else {
-        let mut cap = state.capture_state.lock().await;
-        if state.current_gen() != gen_at_start {
+        // Opt-in best-effort `send_shortcut` convenience mode (Wayland does not expose clipboard
+        // source PID; users who want strict provenance use the default `manual` CopyMode).
+        let _cap = state.capture_lock.lock().await;
+        if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
-                message: Some("superseded".into()),
+                message: Some("cancelled".into()),
             };
         }
 
-        // If the previous attempt timed out very recently, allow any lingering frame from
-        // that attempt to drain before sampling `seq_before` and sending a fresh Ctrl+C.
-        if let Some(prev_to) = cap.last_timeout_at {
-            let drain_window = Duration::from_millis(150);
-            if let Some(rem) = drain_window.checked_sub(prev_to.elapsed()) {
-                tokio::time::sleep(rem).await;
-            }
-            cap.last_timeout_at = None;
-        }
-
-        // Verify activewindow immediately before sending Ctrl+C (no geometry queries in between).
         let active_win = match hypr::get_active_window().await {
             Ok(w) => w,
             Err(e) => {
@@ -354,7 +382,7 @@ async fn handle_price_check(
             };
         }
 
-        if state.current_gen() != gen_at_start {
+        if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
                 message: Some("cancelled".into()),
             };
@@ -377,11 +405,7 @@ async fn handle_price_check(
             )
             .await;
 
-        if maybe_event.is_none() {
-            cap.last_timeout_at = Some(Instant::now());
-        }
-
-        if state.current_gen() != gen_at_start {
+        if !state.is_current_gen(gen_at_start) {
             return ClientResponse::Ok {
                 message: Some("cancelled".into()),
             };
@@ -412,7 +436,6 @@ async fn handle_price_check(
 
         match maybe_event {
             Some(ev) => {
-                // Reject if another selection event arrived while verifying focus.
                 if state.clipboard.current_seq() != ev.seq {
                     debug!(
                         captured_seq = ev.seq,
@@ -457,8 +480,15 @@ async fn handle_price_check(
         }
     };
 
-    // Only now that we have a valid new item to display, bump generation and supersede any older check.
-    let req_gen = state.bump_generation();
+    // Atomic compare-and-swap against `gen_at_start`: if `Hide` or another check intervened
+    // while reading the clipboard, abort cleanly instead of reopening a dismissed panel.
+    let Some(req_gen) = state.try_advance_generation(gen_at_start) else {
+        debug!(gen_at_start, "cancelling price-check: generation changed during capture");
+        return ClientResponse::Ok {
+            message: Some("cancelled".into()),
+        };
+    };
+
     let placement = resolve_placement(&cfg, verified_active.as_ref()).await;
     let cancel = RequestCancel::new(req_gen, state.gen_tx.subscribe());
     let pricing = state.pricing.read().await.clone();
@@ -576,7 +606,7 @@ struct UiState {
     last_active_cmd: Option<(u64, UiCommand)>,
 }
 
-/// Manages the separate `poe-overlay-ui` process, connection lifecycle, crash recovery,
+/// Manages the separate `poe-overlay-ui` process, supervised crash recovery, clean shutdown,
 /// and atomic delivery of the latest active generation's overlay command.
 #[derive(Clone)]
 struct UiSupervisor {
@@ -584,6 +614,7 @@ struct UiSupervisor {
     renderer: String,
     gen_tx: Arc<watch::Sender<u64>>,
     conn_seq: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
     state: Arc<Mutex<UiState>>,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -595,29 +626,26 @@ impl UiSupervisor {
             renderer,
             gen_tx,
             conn_seq: Arc::new(AtomicU64::new(1)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(UiState::default())),
             child: Arc::new(Mutex::new(None)),
         }
     }
 
     fn spawn_accept_loop(&self, listener: UnixListener) {
-        let ui_state = self.state.clone();
-        let conn_seq = self.conn_seq.clone();
-        let gen_tx = self.gen_tx.clone();
+        let supervisor = self.clone();
 
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
-                        let conn_id = conn_seq.fetch_add(1, Ordering::SeqCst);
+                        let conn_id = supervisor.conn_seq.fetch_add(1, Ordering::SeqCst);
                         info!(conn_id, "poe-overlay-ui connected");
                         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
 
-                        // Register connection AND enqueue any active replay atomically under one lock
-                        // so Hide or ShowPrice cannot slip between replay and connection registration.
                         {
-                            let mut st = ui_state.lock().await;
-                            let current_gen = *gen_tx.borrow();
+                            let mut st = supervisor.state.lock().await;
+                            let current_gen = *supervisor.gen_tx.borrow();
                             if let Some((cmd_gen, ref cmd)) = st.last_active_cmd
                                 && cmd_gen == current_gen
                                 && let Ok(mut line) = serde_json::to_string(cmd)
@@ -632,7 +660,7 @@ impl UiSupervisor {
                         }
 
                         let (reader, mut writer) = stream.into_split();
-                        let cleanup_state = ui_state.clone();
+                        let sup_cleanup = supervisor.clone();
 
                         tokio::spawn(async move {
                             let mut read_lines = BufReader::new(reader).lines();
@@ -654,13 +682,30 @@ impl UiSupervisor {
                                 }
                             }
                             info!(conn_id, "poe-overlay-ui disconnected");
-                            let mut st = cleanup_state.lock().await;
-                            if st.conn.as_ref().is_some_and(|c| c.id == conn_id) {
-                                st.conn = None;
+                            let should_recover = {
+                                let mut st = sup_cleanup.state.lock().await;
+                                let was_active = st.conn.as_ref().is_some_and(|c| c.id == conn_id);
+                                if was_active {
+                                    st.conn = None;
+                                }
+                                was_active
+                                    && !sup_cleanup.shutting_down.load(Ordering::SeqCst)
+                                    && st.last_active_cmd.is_some()
+                            };
+
+                            if should_recover {
+                                // UI crashed while an active card was visible: respawn so it replays cleanly.
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                if !sup_cleanup.shutting_down.load(Ordering::SeqCst) {
+                                    sup_cleanup.ensure_running().await;
+                                }
                             }
                         });
                     }
                     Err(e) => {
+                        if supervisor.shutting_down.load(Ordering::SeqCst) {
+                            break;
+                        }
                         warn!(error = %e, "ui socket accept error");
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
@@ -679,7 +724,7 @@ impl UiSupervisor {
     }
 
     async fn ensure_running(&self) {
-        if self.is_connected().await {
+        if self.shutting_down.load(Ordering::SeqCst) || self.is_connected().await {
             return;
         }
 
@@ -731,7 +776,7 @@ impl UiSupervisor {
     async fn wait_until_connected(&self, max_wait: Duration) {
         let start = Instant::now();
         while start.elapsed() < max_wait {
-            if self.is_connected().await {
+            if self.is_connected().await || self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -739,8 +784,6 @@ impl UiSupervisor {
         warn!("timed out waiting for poe-overlay-ui to connect");
     }
 
-    /// Atomically persist the latest state for `req_gen` and send it if UI is connected.
-    /// If UI crashed mid-lookup, respawns it and lets the accept loop atomically replay `last_active_cmd`.
     async fn deliver_for_gen(&self, req_gen: u64, cmd: UiCommand) {
         let need_spawn = {
             let mut st = self.state.lock().await;
@@ -776,14 +819,30 @@ impl UiSupervisor {
         }
     }
 
-    async fn send_quit(&self) {
-        let mut st = self.state.lock().await;
-        st.last_active_cmd = None;
-        if let Some(conn) = st.conn.as_ref()
-            && let Ok(mut line) = serde_json::to_string(&UiCommand::Quit)
+    /// Gracefully stop the owned child UI process and wait for exit (killing if still alive)
+    /// so an un-connected or stalled child is never orphaned on daemon shutdown.
+    async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         {
-            line.push('\n');
-            let _ = conn.tx.send(line);
+            let mut st = self.state.lock().await;
+            st.last_active_cmd = None;
+            if let Some(conn) = st.conn.as_ref()
+                && let Ok(mut line) = serde_json::to_string(&UiCommand::Quit)
+            {
+                line.push('\n');
+                let _ = conn.tx.send(line);
+            }
+            st.conn = None;
+        }
+
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            let waited = tokio::time::timeout(Duration::from_millis(600), child.wait()).await;
+            if waited.is_err() {
+                warn!("poe-overlay-ui did not exit promptly on shutdown; killing child");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
     }
 }
@@ -820,5 +879,22 @@ mod tests {
         assert!(second.is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cas_generation_rejects_check_when_hide_intervened() {
+        let (tx, _rx) = watch::channel(5u64);
+        let gen_at_start = *tx.borrow();
+
+        // Hide bumps generation from 5 -> 6 while capture was in flight.
+        tx.send_modify(|g| *g += 1);
+
+        // Pre-Hide check must NOT advance generation or reopen panel.
+        assert_eq!(try_advance_watch_gen(&tx, gen_at_start), None);
+        assert_eq!(*tx.borrow(), 6);
+
+        // A fresh check starting at 6 advances cleanly to 7.
+        assert_eq!(try_advance_watch_gen(&tx, 6), Some(7));
+        assert_eq!(*tx.borrow(), 7);
     }
 }

@@ -427,14 +427,21 @@ impl PricePanel {
             }
 
             let resolved_mon = if !placement.monitor_name.is_empty() {
-                let mon = find_gdk_monitor(&placement.monitor_name);
-                if mon.is_none() {
-                    warn!(connector = %placement.monitor_name, "GdkMonitor not found for connector");
+                match find_gdk_monitor(&placement.monitor_name) {
+                    Some(mon) => Some(mon),
+                    None => {
+                        warn!(
+                            connector = %placement.monitor_name,
+                            "GdkMonitor not found for connector; falling back to first monitor"
+                        );
+                        first_gdk_monitor()
+                    }
                 }
-                mon
             } else {
-                None
+                first_gdk_monitor()
             };
+            // Always bind layer-shell and margin clamping to the exact same GdkMonitor so
+            // falling back never leaves the surface on a previous output with mismatched geometry.
             if let Some(ref mon) = resolved_mon {
                 self.window.set_monitor(Some(mon));
             }
@@ -523,6 +530,14 @@ fn apply_empty_input_region(window: &ApplicationWindow) {
     }
 }
 
+fn first_gdk_monitor() -> Option<gdk::Monitor> {
+    gdk::Display::default().and_then(|d| {
+        d.monitors()
+            .item(0)
+            .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+    })
+}
+
 fn find_gdk_monitor(connector: &str) -> Option<gdk::Monitor> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
@@ -563,7 +578,17 @@ fn short_currency(cur: &str) -> &str {
 }
 
 fn format_num(v: f64) -> String {
-    if (v - v.round()).abs() < 0.05 {
+    if v > 0.0 && v < 1.0 {
+        let formatted = if v < 0.01 {
+            format!("{v:.4}")
+        } else {
+            format!("{v:.2}")
+        };
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    } else if (v - v.round()).abs() < 0.05 {
         format!("{:.0}", v.round())
     } else if v < 10.0 {
         format!("{v:.2}")
@@ -578,5 +603,20 @@ fn compact_indexed(raw: &str) -> &str {
         &raw[5..16]
     } else {
         raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_num_preserves_small_positive_fractions() {
+        assert_eq!(format_num(0.03), "0.03");
+        assert_eq!(format_num(0.005), "0.005");
+        assert_eq!(format_num(0.5), "0.5");
+        assert_eq!(format_num(1.0), "1");
+        assert_eq!(format_num(3.5), "3.50");
+        assert_eq!(format_num(557.6), "557.6");
     }
 }

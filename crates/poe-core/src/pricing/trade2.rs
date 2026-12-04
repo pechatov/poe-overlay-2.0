@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,6 +67,7 @@ impl Trade2Pricer {
             return Err(PricingError::Cancelled.into());
         }
 
+        let mut unique_stats_degraded = false;
         let stats_map = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
             && !item.mods.is_empty()
         {
@@ -74,16 +75,19 @@ impl Trade2Pricer {
             // `/data/stats` timeouts or 429s are never cached as "No listings".
             self.load_or_fetch_stats(cancel).await?
         } else if item.rarity == ItemRarity::Unique
+            && !item.unidentified
+            && item.name.is_some()
             && mode == SearchMode::Narrow
             && !item.mods.is_empty()
         {
-            // For Uniques in Narrow mode, try loading stats to filter high-value rolls; if stats
-            // fail transiently, continue with an explicit "unrolled" indicator.
+            // For identified Uniques in Narrow mode, try loading stats to filter high-value rolls;
+            // if stats fail transiently, mark skip_cache so the degraded unrolled result is not cached.
             match self.load_or_fetch_stats(cancel).await {
                 Ok(m) => m,
                 Err(e) if e.is::<PricingError>() => return Err(e),
                 Err(e) => {
-                    warn!(error = %e, "could not load stats for unique roll filtering; pricing unrolled");
+                    warn!(error = %e, "could not load stats for unique roll filtering; pricing unrolled (uncached)");
+                    unique_stats_degraded = true;
                     HashMap::new()
                 }
             }
@@ -97,6 +101,13 @@ impl Trade2Pricer {
 
         let built = build_search_query(item, &stats_map, config, mode);
         if !built.has_comparability {
+            let note = if item.rarity == ItemRarity::Unique
+                && (item.unidentified || item.name.is_none())
+            {
+                "Unidentified unique item: identify before price-checking"
+            } else {
+                "Insufficient comparable stats/filters for reliable price estimate"
+            };
             return Ok(PriceResult {
                 source: PriceSource::Trade2,
                 currency: String::new(),
@@ -112,9 +123,7 @@ impl Trade2Pricer {
                 cached: false,
                 unpriced: true,
                 skip_cache: true,
-                note: Some(
-                    "Insufficient comparable stats/filters for reliable price estimate".into(),
-                ),
+                note: Some(note.into()),
             });
         }
 
@@ -135,7 +144,7 @@ impl Trade2Pricer {
             }
         };
 
-        let mut skip_cache = false;
+        let mut skip_cache = unique_stats_degraded;
         let mut extra_note: Option<String> = if item.rarity == ItemRarity::Unique
             && built.matched_mods == 0
             && !item.mods.is_empty()
@@ -224,20 +233,7 @@ impl Trade2Pricer {
             .fetch_listings(&ids, &search.id, &config.realm, cancel)
             .await?;
 
-        let mut by_currency: HashMap<String, Vec<f64>> = HashMap::new();
-        for l in &listings {
-            if l.amount > 0.0 {
-                by_currency
-                    .entry(l.currency.clone())
-                    .or_default()
-                    .push(l.amount);
-            }
-        }
-
-        let Some((currency, amounts)) = by_currency
-            .into_iter()
-            .max_by_key(|(_, vals)| vals.len())
-        else {
+        let Some((currency, amounts, secondary_note)) = select_primary_currency_group(&listings) else {
             return Ok(PriceResult {
                 source: PriceSource::Trade2,
                 currency: String::new(),
@@ -258,6 +254,12 @@ impl Trade2Pricer {
         };
 
         let (min, median, mean) = summarize_prices(amounts);
+        let note = match (extra_note, secondary_note) {
+            (Some(a), Some(b)) => Some(format!("{a}  •  {b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         Ok(PriceResult {
             source: PriceSource::Trade2,
@@ -274,7 +276,7 @@ impl Trade2Pricer {
             cached: false,
             unpriced: false,
             skip_cache,
-            note: extra_note,
+            note,
         })
     }
 
@@ -285,7 +287,7 @@ impl Trade2Pricer {
         payload: &Value,
         cancel: &RequestCancel,
     ) -> Result<TradeSearchResponse> {
-        let Some(permit) = self
+        let Some(mut permit) = self
             .rate_limiter
             .acquire_cancellable("trade2_search", cancel)
             .await
@@ -299,6 +301,7 @@ impl Trade2Pricer {
             url_encode(league)
         );
         debug!(%url, "POST trade2 search");
+        permit.mark_dispatched();
         let resp = self.http.post(&url).json(payload).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -326,7 +329,7 @@ impl Trade2Pricer {
         realm: &str,
         cancel: &RequestCancel,
     ) -> Result<Vec<Listing>> {
-        let Some(permit) = self
+        let Some(mut permit) = self
             .rate_limiter
             .acquire_cancellable("trade2_fetch", cancel)
             .await
@@ -341,6 +344,7 @@ impl Trade2Pricer {
             url_encode(realm)
         );
         debug!(count = ids.len(), "GET trade2 fetch");
+        permit.mark_dispatched();
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -443,7 +447,7 @@ impl Trade2Pricer {
         now: u64,
         cancel: &RequestCancel,
     ) -> Result<HashMap<String, String>> {
-        let Some(permit) = self
+        let Some(mut permit) = self
             .rate_limiter
             .acquire_cancellable("trade2_data", cancel)
             .await
@@ -453,6 +457,7 @@ impl Trade2Pricer {
 
         info!("fetching trade2 stat definitions");
         let url = format!("{TRADE2_BASE}/data/stats");
+        permit.mark_dispatched();
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -498,7 +503,7 @@ pub async fn discover_active_league(
     realm: &str,
     cancel: &RequestCancel,
 ) -> Result<String> {
-    let Some(permit) = rate_limiter
+    let Some(mut permit) = rate_limiter
         .acquire_cancellable("trade2_data", cancel)
         .await
     else {
@@ -506,6 +511,7 @@ pub async fn discover_active_league(
     };
 
     let url = format!("{TRADE2_BASE}/data/leagues");
+    permit.mark_dispatched();
     let resp = http.get(&url).send().await?;
     let status = resp.status();
     permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -593,11 +599,13 @@ fn build_search_query(
 
     match item.rarity {
         ItemRarity::Unique => {
-            if let Some(name) = &item.name {
+            if !item.unidentified
+                && let Some(name) = &item.name
+            {
                 query.insert("name".into(), json!(name));
+                query.insert("type".into(), json!(item.base_type));
+                has_base_or_name = true;
             }
-            query.insert("type".into(), json!(item.base_type));
-            has_base_or_name = true;
         }
         ItemRarity::Currency | ItemRarity::Gem | ItemRarity::Normal => {
             query.insert("type".into(), json!(item.base_type));
@@ -745,6 +753,59 @@ fn build_search_query(
         payload,
         matched_mods,
         has_comparability,
+    }
+}
+
+/// Deterministically group listings by currency using a BTreeMap and fixed tie-break order.
+/// When multiple currencies appear, surfaces a secondary summary note instead of silently discarding them.
+fn select_primary_currency_group(listings: &[Listing]) -> Option<(String, Vec<f64>, Option<String>)> {
+    let mut by_currency: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for l in listings {
+        if l.amount > 0.0 && !l.currency.trim().is_empty() {
+            by_currency
+                .entry(l.currency.to_ascii_lowercase())
+                .or_default()
+                .push(l.amount);
+        }
+    }
+    if by_currency.is_empty() {
+        return None;
+    }
+
+    let mut groups: Vec<(String, Vec<f64>)> = by_currency.into_iter().collect();
+    groups.sort_by(|(ca, va), (cb, vb)| {
+        vb.len()
+            .cmp(&va.len())
+            .then_with(|| currency_tie_rank(cb).cmp(&currency_tie_rank(ca)))
+            .then_with(|| ca.cmp(cb))
+    });
+
+    let mut iter = groups.into_iter();
+    let (primary_cur, primary_vals) = iter.next()?;
+    let secondary_parts: Vec<String> = iter
+        .take(2)
+        .map(|(cur, vals)| {
+            let count = vals.len();
+            let (_, med, _) = summarize_prices(vals);
+            format!("{count}× {med} {cur}")
+        })
+        .collect();
+    let secondary_note = if secondary_parts.is_empty() {
+        None
+    } else {
+        Some(format!("also {}", secondary_parts.join(", ")))
+    };
+
+    Some((primary_cur, primary_vals, secondary_note))
+}
+
+fn currency_tie_rank(cur: &str) -> u8 {
+    match cur {
+        "divine" => 4,
+        "chaos" => 3,
+        "exalted" => 2,
+        "alch" | "regal" | "vaal" => 1,
+        _ => 0,
     }
 }
 
@@ -1008,6 +1069,49 @@ Item Level: 81
         assert!(wide.has_comparability);
         assert_eq!(wide.matched_mods, 0);
         assert!(wide.payload["query"].get("stats").is_none());
+    }
+
+    #[test]
+    fn unidentified_unique_is_not_priced_by_base_alone() {
+        let raw = r#"Item Class: Belts
+Rarity: Unique
+Utility Belt
+--------
+Item Level: 81
+--------
+Unidentified"#;
+
+        let item = parse_item(raw).unwrap();
+        assert!(item.unidentified);
+        assert!(item.name.is_none());
+
+        let built = build_search_query(&item, &HashMap::new(), &Config::default(), SearchMode::Narrow);
+        assert!(
+            !built.has_comparability,
+            "unidentified unique must not be priced using base_type listings"
+        );
+    }
+
+    #[test]
+    fn equal_currency_counts_pick_deterministically_with_secondary_note() {
+        let listings = vec![
+            Listing {
+                amount: 1.0,
+                currency: "divine".into(),
+                account: "a".into(),
+                indexed: String::new(),
+            },
+            Listing {
+                amount: 550.0,
+                currency: "exalted".into(),
+                account: "b".into(),
+                indexed: String::new(),
+            },
+        ];
+        let (cur, vals, note) = select_primary_currency_group(&listings).unwrap();
+        assert_eq!(cur, "divine");
+        assert_eq!(vals, vec![1.0]);
+        assert_eq!(note.as_deref(), Some("also 1× 550 exalted"));
     }
 
     #[test]

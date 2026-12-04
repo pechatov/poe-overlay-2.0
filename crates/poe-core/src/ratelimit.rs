@@ -110,10 +110,18 @@ impl Default for Bucket {
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
     state: Arc<Mutex<BucketState>>,
+    dispatched: bool,
     settled: bool,
 }
 
 impl RateLimitPermit {
+    /// Mark that the HTTP request has been handed to the network layer. If the permit is
+    /// later dropped without response headers (e.g. network timeout), the quota is accounted
+    /// conservatively because GGG may already have counted the request.
+    pub fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
         let mut st = self.state.lock().unwrap();
@@ -128,6 +136,30 @@ impl Drop for RateLimitPermit {
         if !self.settled {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
+            if self.dispatched {
+                // Request reached the network but no response headers arrived (timeout/reset):
+                // conservatively count 1 hit in every active rule so the next caller cannot exceed GGG limits.
+                let now = Instant::now();
+                if st.rules.is_empty() {
+                    let until = now + Duration::from_secs(2);
+                    st.blocked_until = Some(match st.blocked_until {
+                        Some(prev) if prev > until => prev,
+                        _ => until,
+                    });
+                    st.recovering_from_backoff = true;
+                } else {
+                    for tracked in &mut st.rules {
+                        let period = Duration::from_secs(tracked.rule.period_secs);
+                        if now.duration_since(tracked.observed_at) >= period {
+                            tracked.rule.current_hits = 1;
+                            tracked.observed_at = now;
+                        } else {
+                            tracked.rule.current_hits =
+                                tracked.rule.current_hits.saturating_add(1);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -207,6 +239,7 @@ impl RateLimiter {
                 None => {
                     return Some(RateLimitPermit {
                         state: bucket.state.clone(),
+                        dispatched: false,
                         settled: false,
                     });
                 }
@@ -784,5 +817,35 @@ mod tests {
         let res = handle.await.unwrap();
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn dropped_dispatched_permit_conservatively_consumes_slot() {
+        let rl = RateLimiter::new();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:10:60"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        rl.update_from_headers("trade2_timeout", &hdrs, 200);
+        assert!(!rl.status("trade2_timeout").throttled);
+
+        // Simulate request sent to GGG that timed out before headers returned.
+        {
+            let mut permit = rl.acquire("trade2_timeout").await;
+            permit.mark_dispatched();
+            // dropped without finish_with_headers
+        }
+
+        let st = rl.status("trade2_timeout");
+        assert!(
+            st.throttled,
+            "timed-out dispatched request must conservatively consume the last slot"
+        );
+        assert_eq!(st.summary, "2/2 (10s)");
     }
 }

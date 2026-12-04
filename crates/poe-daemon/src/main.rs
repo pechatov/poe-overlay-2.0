@@ -9,6 +9,8 @@ use poe_core::hypr;
 use poe_core::ipc::ClientRequest;
 use poe_core::item::parse_item;
 use std::io::Read;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -153,18 +155,29 @@ async fn main() -> Result<()> {
         },
         Commands::Spike => run_spike_diagnostics().await,
         Commands::ClipFrame => {
-            // Capture selection arrival timestamp BEFORE reading payload from stdin.
+            // Capture selection arrival timestamp BEFORE reading payload from stdin,
+            // and enforce a strict deadline so a stalled Wayland clipboard owner cannot hang this hook.
             let triggered_unix_ms = now_unix_ms();
-            let mut limited = std::io::stdin().take(64 * 1024);
             let mut bytes = Vec::new();
-            limited.read_to_end(&mut bytes)?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let frame = ClipboardFrame {
-                triggered_unix_ms,
-                text,
+            let read_fut = async {
+                let mut limited = tokio::io::stdin().take(64 * 1024);
+                limited.read_to_end(&mut bytes).await
             };
-            println!("{}", serde_json::to_string(&frame)?);
-            Ok(())
+            match tokio::time::timeout(Duration::from_millis(1000), read_fut).await {
+                Ok(Ok(_)) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let frame = ClipboardFrame {
+                        triggered_unix_ms,
+                        text,
+                    };
+                    println!("{}", serde_json::to_string(&frame)?);
+                    Ok(())
+                }
+                Ok(Err(e)) => Err(e.into()),
+                Err(_) => {
+                    std::process::exit(124);
+                }
+            }
         }
     }
 }

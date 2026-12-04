@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use poe_core::cache::PriceCache;
-use poe_core::clipboard::{ClipboardWatcher, now_unix_ms, read_clipboard_text};
+use poe_core::clipboard::{ClipboardWatcher, now_monotonic_ms, read_clipboard_text};
 use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
 use poe_core::ipc::{ClientRequest, ClientResponse, DaemonStatus, UiCommand};
@@ -513,7 +513,7 @@ async fn handle_price_check(
                 };
             };
 
-            let dispatch_start_ms = now_unix_ms();
+            let dispatch_start_mono_ms = now_monotonic_ms();
             if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                 return ClientResponse::Error {
                     message: format!("sendshortcut failed: {e}"),
@@ -525,7 +525,7 @@ async fn handle_price_check(
                 .wait_for_fresh_event(
                     watch_epoch,
                     seq_before,
-                    dispatch_start_ms,
+                    dispatch_start_mono_ms,
                     Duration::from_millis(cfg.clipboard.copy_timeout_ms),
                 )
                 .await;
@@ -908,7 +908,6 @@ impl UiSupervisor {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let conn_id = supervisor.conn_seq.fetch_add(1, Ordering::SeqCst);
-                        supervisor.connect_failures.store(0, Ordering::SeqCst);
                         info!(conn_id, "poe-overlay-ui connected");
                         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
 
@@ -939,6 +938,11 @@ impl UiSupervisor {
                                 tx: cmd_tx,
                             });
                         }
+
+                        // Only reset retry backoff AFTER this UI connection remains healthy for a
+                        // stability window (not immediately on accept), preventing an infinite
+                        // reconnect-and-crash loop when the UI crashes while handling replayed cards.
+                        supervisor.spawn_stability_reset(conn_id, Duration::from_secs(5));
 
                         let (reader, mut writer) = stream.into_split();
                         let sup_cleanup = supervisor.clone();
@@ -988,6 +992,26 @@ impl UiSupervisor {
             .conn
             .as_ref()
             .is_some_and(|c| !c.tx.is_closed())
+    }
+
+    async fn is_conn_still_active(&self, conn_id: u64) -> bool {
+        self.state
+            .lock()
+            .await
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.id == conn_id && !c.tx.is_closed())
+    }
+
+    fn spawn_stability_reset(&self, conn_id: u64, stability_window: Duration) {
+        let sup = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(stability_window).await;
+            if sup.is_conn_still_active(conn_id).await {
+                sup.connect_failures.store(0, Ordering::SeqCst);
+                debug!(conn_id, "poe-overlay-ui connection verified stable; reset retry counter");
+            }
+        });
     }
 
     fn ensure_running(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -1385,5 +1409,45 @@ mod tests {
         // Hide covering generation 10 clears the replay state.
         sup.hide(10).await;
         assert!(!sup.has_live_card().await);
+    }
+
+    #[tokio::test]
+    async fn connect_failures_reset_only_after_stability_window() {
+        let (gen_tx, _rx) = watch::channel(1u64);
+        let sup = UiSupervisor::new(
+            PathBuf::from("/tmp/nonexistent-poe-overlay-stable-test.sock"),
+            "cairo".into(),
+            Arc::new(gen_tx),
+        );
+        sup.connect_failures.store(3, Ordering::SeqCst);
+
+        // Connection 1 connects, schedules stability reset, then disconnects before window elapses.
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        {
+            let mut st = sup.state.lock().await;
+            st.conn = Some(UiConn { id: 1, tx: tx1 });
+        }
+        sup.spawn_stability_reset(1, Duration::from_millis(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let mut st = sup.state.lock().await;
+            st.conn = None;
+        }
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            sup.connect_failures.load(Ordering::SeqCst),
+            3,
+            "crashing before stability window must not reset retry counter"
+        );
+
+        // Connection 2 stays alive past stability window -> retry counter resets to 0.
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        {
+            let mut st = sup.state.lock().await;
+            st.conn = Some(UiConn { id: 2, tx: tx2 });
+        }
+        sup.spawn_stability_reset(2, Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sup.connect_failures.load(Ordering::SeqCst), 0);
     }
 }

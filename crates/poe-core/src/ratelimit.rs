@@ -143,13 +143,15 @@ impl RateLimitPermit {
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
-        let server_deadline_rem = {
+        let server_deadlines = {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
             apply_headers_to_state(&mut st, headers, status_code, self.dispatched)
         };
-        if let (Some(persister), Some(rem)) = (self.persister.as_ref(), server_deadline_rem) {
-            persister.record_deadline(&self.bucket_name, rem);
+        if let Some(persister) = self.persister.as_ref() {
+            for (scope_key, rem) in server_deadlines {
+                persister.record_deadline(&self.bucket_name, &scope_key, rem);
+            }
         }
         self.settled = true;
         self.released.notify_waiters();
@@ -225,15 +227,16 @@ impl DeadlinePersister {
         )
     }
 
-    fn record_deadline(&self, bucket: &str, remaining: Duration) {
+    fn record_deadline(&self, bucket: &str, scope_key: &str, remaining: Duration) {
         if remaining.is_zero() {
             return;
         }
         let now_ms = now_unix_ms();
         let deadline_ms = now_ms.saturating_add(remaining.as_millis() as u64);
+        let key = format!("{bucket}::{scope_key}");
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, &mut exp| exp > now_ms);
-        let entry = guard.entry(bucket.to_string()).or_insert(0);
+        let entry = guard.entry(key).or_insert(0);
         if deadline_ms > *entry {
             *entry = deadline_ms;
         }
@@ -244,6 +247,10 @@ impl DeadlinePersister {
             warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
         }
     }
+}
+
+fn bucket_name_from_persisted_key(key: &str) -> &str {
+    key.split("::").next().unwrap_or(key)
 }
 
 fn now_unix_ms() -> u64 {
@@ -280,21 +287,26 @@ impl RateLimiter {
         Self::default()
     }
 
-    /// Load a rate limiter that persists server-confirmed `Retry-After` / active penalty
-    /// deadlines under `cache_dir/ratelimit_deadlines.json` and restores them before first use.
+    /// Load a rate limiter that persists server-confirmed `Retry-After`, active penalties, and
+    /// exhausted window deadlines (per bucket & scope) under `cache_dir/ratelimit_deadlines.json`
+    /// and restores them before the first HTTP request.
     pub fn load(cache_dir: PathBuf) -> Self {
         let path = cache_dir.join("ratelimit_deadlines.json");
         let (persister, restored) = DeadlinePersister::load(path);
-        let mut buckets = HashMap::new();
+        let mut buckets: HashMap<String, Arc<Bucket>> = HashMap::new();
         let now = Instant::now();
-        for (name, rem) in restored {
-            let bucket = Bucket::default();
-            {
-                let mut st = bucket.state.lock().unwrap();
-                st.blocked_until = Some(now + rem);
-                st.recovering_from_backoff = true;
-            }
-            buckets.insert(name, Arc::new(bucket));
+        for (persisted_key, rem) in restored {
+            let bucket_name = bucket_name_from_persisted_key(&persisted_key).to_string();
+            let bucket = buckets
+                .entry(bucket_name)
+                .or_insert_with(|| Arc::new(Bucket::default()));
+            let until = now + rem;
+            let mut st = bucket.state.lock().unwrap();
+            st.blocked_until = Some(match st.blocked_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+            st.recovering_from_backoff = true;
         }
         Self {
             buckets: Mutex::new(buckets),
@@ -379,12 +391,14 @@ impl RateLimiter {
 
     pub fn update_from_headers(&self, bucket_name: &str, headers: &HeaderMap, status_code: u16) {
         let bucket = self.bucket(bucket_name);
-        let server_deadline_rem = {
+        let server_deadlines = {
             let mut st = bucket.state.lock().unwrap();
             apply_headers_to_state(&mut st, headers, status_code, false)
         };
-        if let (Some(persister), Some(rem)) = (self.persister.as_ref(), server_deadline_rem) {
-            persister.record_deadline(bucket_name, rem);
+        if let Some(persister) = self.persister.as_ref() {
+            for (scope_key, rem) in server_deadlines {
+                persister.record_deadline(bucket_name, &scope_key, rem);
+            }
         }
     }
 
@@ -433,16 +447,17 @@ impl RateLimiter {
     }
 }
 
-/// Apply server rate-limit headers to bucket state and return any server-confirmed backoff
-/// duration (`Retry-After`, HTTP 429, or active GGG penalty) that must survive daemon restarts.
+/// Apply server rate-limit headers to bucket state and return all server-confirmed deadlines
+/// (`Retry-After`, HTTP 429, active GGG penalties, and exhausted per-scope windows where
+/// `current_hits >= max_hits`) that must survive daemon restarts.
 fn apply_headers_to_state(
     state: &mut BucketState,
     headers: &HeaderMap,
     status_code: u16,
     was_dispatched: bool,
-) -> Option<Duration> {
+) -> Vec<(String, Duration)> {
     let now = Instant::now();
-    let mut server_backoff: Option<Duration> = None;
+    let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
 
     if let Some(retry_dur) = headers
         .get("retry-after")
@@ -456,10 +471,7 @@ fn apply_headers_to_state(
                 _ => until,
             });
             state.recovering_from_backoff = true;
-            server_backoff = Some(match server_backoff {
-                Some(prev) => prev.max(retry_dur),
-                None => retry_dur,
-            });
+            persisted_deadlines.push(("retry_after".to_string(), retry_dur));
             warn!(
                 retry_secs = retry_dur.as_secs(),
                 status_code,
@@ -474,10 +486,7 @@ fn apply_headers_to_state(
             _ => until,
         });
         state.recovering_from_backoff = true;
-        server_backoff = Some(match server_backoff {
-            Some(prev) => prev.max(dur),
-            None => dur,
-        });
+        persisted_deadlines.push(("retry_after".to_string(), dur));
         warn!("received 429 without valid Retry-After; backing off 10s");
     } else if status_code < 400 {
         state.recovering_from_backoff = false;
@@ -506,6 +515,10 @@ fn apply_headers_to_state(
 
     // Merge incoming rules monotonically within their exact (scope, max_hits, period_secs).
     for incoming in parsed_rules {
+        let scope_label = match incoming.scope {
+            RateLimitScope::Ip => "ip",
+            RateLimitScope::Account => "account",
+        };
         if incoming.active_penalty_secs > 0 {
             let dur = Duration::from_secs(incoming.active_penalty_secs);
             let until = now + dur;
@@ -514,10 +527,7 @@ fn apply_headers_to_state(
                 _ => until,
             });
             state.recovering_from_backoff = true;
-            server_backoff = Some(match server_backoff {
-                Some(prev) => prev.max(dur),
-                None => dur,
-            });
+            persisted_deadlines.push((format!("{scope_label}_penalty"), dur));
         }
 
         let prev_match = state.rules.iter().find(|t| {
@@ -558,6 +568,20 @@ fn apply_headers_to_state(
             .unwrap_or_default();
 
         let high_hits = observations.iter().map(|o| o.hits).max().unwrap_or(incoming.current_hits);
+        if incoming.max_hits > 0 && high_hits >= incoming.max_hits {
+            // Persist exhausted window deadline per bucket + scope so a daemon restart cannot
+            // exceed an already-saturated GGG quota before the window expires.
+            let exhaust_rem = observations
+                .iter()
+                .filter_map(|o| period.checked_sub(now.duration_since(o.observed_at)))
+                .filter(|d| !d.is_zero())
+                .min()
+                .unwrap_or(period);
+            persisted_deadlines.push((
+                format!("{scope_label}_{}_{}", incoming.max_hits, incoming.period_secs),
+                exhaust_rem,
+            ));
+        }
         next_rules.push(TrackedRule {
             rule: RateLimitRule {
                 current_hits: high_hits,
@@ -593,7 +617,7 @@ fn apply_headers_to_state(
         });
         state.recovering_from_backoff = true;
     }
-    server_backoff
+    persisted_deadlines
 }
 
 /// Parse RFC 9110 `Retry-After`: either integer delay-seconds or HTTP-date (IMF-fixdate / RFC 850 / asctime).
@@ -1329,6 +1353,48 @@ mod tests {
         assert!(
             start.elapsed() >= Duration::from_millis(800),
             "restarted RateLimiter bypassed persisted Retry-After: {:?}",
+            start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_exhausted_http_200_window_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-exhaust-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:1:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static("2:1:0"),
+            );
+            // Normal HTTP 200 with NO Retry-After, but last quota slot is exhausted (2/2 for 1s).
+            rl1.update_from_headers("trade2_search", &h, 200);
+            assert!(rl1.status("trade2_search").throttled);
+        }
+
+        // Brand-new limiter after restart must still respect the exhausted 1s window.
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_search").throttled,
+            "exhausted HTTP 200 quota window must persist across restart"
+        );
+        let start = Instant::now();
+        let _permit = rl2.acquire("trade2_search").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "restarted RateLimiter bypassed exhausted HTTP 200 window: {:?}",
             start.elapsed()
         );
 

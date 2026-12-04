@@ -3,14 +3,12 @@ mod daemon;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use poe_core::clipboard::{ClipboardFrame, now_unix_ms, read_clipboard_text};
+use poe_core::clipboard::{now_monotonic_ms, read_clipboard_text, run_clip_frame_blocking};
 use poe_core::config::{Config, SearchMode};
 use poe_core::hypr;
 use poe_core::ipc::{ClientRequest, ClientResponse};
 use poe_core::item::parse_item;
 use std::io::Read;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -100,8 +98,21 @@ enum ConfigAction {
     Path,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Capture `CLOCK_MONOTONIC` at process entry BEFORE initializing Tokio or clap so
+    // `wl-paste --watch` hooks record arrival without ~15ms runtime-startup skew.
+    let entry_mono_ms = now_monotonic_ms();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("clip-frame")) {
+        if !run_clip_frame_blocking(entry_mono_ms)? {
+            std::process::exit(124);
+        }
+        return Ok(());
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(async_main(entry_mono_ms))
+}
+
+async fn async_main(entry_mono_ms: u64) -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -159,29 +170,10 @@ async fn main() -> Result<()> {
         },
         Commands::Spike => run_spike_diagnostics().await,
         Commands::ClipFrame => {
-            // Capture selection arrival timestamp BEFORE reading payload from stdin,
-            // and enforce a strict deadline so a stalled Wayland clipboard owner cannot hang this hook.
-            let triggered_unix_ms = now_unix_ms();
-            let mut bytes = Vec::new();
-            let read_fut = async {
-                let mut limited = tokio::io::stdin().take(64 * 1024);
-                limited.read_to_end(&mut bytes).await
-            };
-            match tokio::time::timeout(Duration::from_millis(1000), read_fut).await {
-                Ok(Ok(_)) => {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    let frame = ClipboardFrame {
-                        triggered_unix_ms,
-                        text,
-                    };
-                    println!("{}", serde_json::to_string(&frame)?);
-                    Ok(())
-                }
-                Ok(Err(e)) => Err(e.into()),
-                Err(_) => {
-                    std::process::exit(124);
-                }
+            if !run_clip_frame_blocking(entry_mono_ms)? {
+                std::process::exit(124);
             }
+            Ok(())
         }
     }
 }

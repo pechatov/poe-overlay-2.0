@@ -254,8 +254,9 @@ impl Trade2Pricer {
             .take(take_n)
             .map(String::as_str)
             .collect();
+        let is_stackable = item.kind.is_commodity() || item.stack_size.is_some();
         let listings = self
-            .fetch_listings(&ids, &search.id, &config.realm, cancel)
+            .fetch_listings(&ids, &search.id, &config.realm, is_stackable, cancel)
             .await?;
 
         let Some((currency, amounts, secondary_note)) = select_primary_currency_group(&listings) else {
@@ -358,6 +359,7 @@ impl Trade2Pricer {
         ids: &[&str],
         query_id: &str,
         realm: &str,
+        is_stackable: bool,
         cancel: &RequestCancel,
     ) -> Result<Vec<Listing>> {
         let Some(mut permit) = self
@@ -394,7 +396,7 @@ impl Trade2Pricer {
             .await
             .context("failed to decode trade2 fetch JSON")?;
 
-        Ok(extract_listings_from_fetch(parsed))
+        Ok(extract_listings_from_fetch(parsed, is_stackable))
     }
 
     fn fresh_in_memory_stats(
@@ -559,26 +561,28 @@ pub async fn discover_active_league(
         anyhow::bail!("trade2 data/leagues HTTP {}", status.as_u16());
     }
     let parsed: TradeLeaguesResponse = resp.json().await?;
-    let candidate = parsed
-        .result
+    select_trade2_league(&parsed.result, realm)
+}
+
+fn select_trade2_league(leagues: &[TradeLeagueEntry], realm: &str) -> Result<String> {
+    let candidate = leagues
         .iter()
         .find(|l| {
             l.realm.as_deref().unwrap_or("poe2") == realm
                 && !l.id.eq_ignore_ascii_case("Standard")
                 && !l.id.to_ascii_lowercase().contains("hardcore")
                 && !l.id.to_ascii_lowercase().contains("ssf")
+                && !l.id.to_ascii_lowercase().contains("ruthless")
         })
         .or_else(|| {
-            parsed
-                .result
+            leagues
                 .iter()
                 .find(|l| l.realm.as_deref().unwrap_or("poe2") == realm)
-        })
-        .or_else(|| parsed.result.first());
+        });
 
     match candidate {
         Some(l) => Ok(l.id.clone()),
-        None => Ok("Standard".to_string()),
+        None => anyhow::bail!("trade2 data/leagues returned no matching league for realm '{realm}'"),
     }
 }
 
@@ -943,17 +947,76 @@ struct TradeSearchResponse {
     total: usize,
 }
 
-fn extract_listings_from_fetch(parsed: TradeFetchResponse) -> Vec<Listing> {
+/// Parse an explicit fractional pricing note such as `~b/o 100/10 exalted` or `~price 50/5 divine`.
+fn parse_fractional_note_ratio(note: &str) -> Option<(f64, f64)> {
+    for tok in note.split_whitespace() {
+        if let Some((num_s, den_s)) = tok.split_once('/')
+            && let (Ok(num), Ok(den)) = (num_s.parse::<f64>(), den_s.parse::<f64>())
+            && num > 0.0
+            && den > 0.0
+            && num.is_finite()
+            && den.is_finite()
+        {
+            return Some((num, den));
+        }
+    }
+    None
+}
+
+/// Normalize fetched trade2 listings to per-unit prices.
+/// For stackable items, preserves `item.stackSize`, normalizes whole-stack buyouts (`~b/o` / `~price`)
+/// to a per-unit price (without double-dividing fractional ratios like `100/20`), and excludes
+/// listings whose pricing unit cannot be determined reliably.
+fn extract_listings_from_fetch(parsed: TradeFetchResponse, is_stackable: bool) -> Vec<Listing> {
     let mut listings = Vec::new();
     for entry in parsed.result.into_iter().flatten() {
-        if let Some(price) = entry.listing.price {
-            listings.push(Listing {
-                amount: price.amount,
-                currency: price.currency,
-                account: entry.listing.account.name,
-                indexed: entry.listing.indexed,
-            });
+        let Some(price) = entry.listing.price else {
+            continue;
+        };
+        if !price.amount.is_finite() || price.amount <= 0.0 || price.currency.trim().is_empty() {
+            continue;
         }
+
+        let item_stack = entry.item.as_ref().and_then(|i| i.stack_size);
+        let note = entry.item.as_ref().and_then(|i| i.note.as_deref());
+        let unit_amount = if is_stackable {
+            let Some(stack) = item_stack.filter(|&s| s >= 1) else {
+                // Without confirmed stackSize on a stackable item, we cannot tell if buyout
+                // is for 1 unit or a whole stack — exclude rather than corrupt the median.
+                continue;
+            };
+            if let Some((num, den)) = note.and_then(parse_fractional_note_ratio) {
+                let ratio_unit = num / den;
+                if (price.amount - ratio_unit).abs() <= (ratio_unit * 0.01).max(1e-4) {
+                    ratio_unit
+                } else if (price.amount - num).abs() <= (num * 0.01).max(1e-4) {
+                    ratio_unit
+                } else {
+                    continue;
+                }
+            } else if stack == 1 {
+                price.amount
+            } else {
+                match price.price_type.as_deref() {
+                    Some("~b/o" | "~price") => price.amount / (stack as f64),
+                    _ => continue,
+                }
+            }
+        } else {
+            price.amount
+        };
+
+        if !unit_amount.is_finite() || unit_amount <= 0.0 {
+            continue;
+        }
+
+        listings.push(Listing {
+            amount: unit_amount,
+            currency: price.currency,
+            account: entry.listing.account.name,
+            indexed: entry.listing.indexed,
+            stack_size: item_stack,
+        });
     }
     listings
 }
@@ -967,6 +1030,16 @@ struct TradeFetchResponse {
 #[derive(Debug, Deserialize)]
 struct TradeFetchEntry {
     listing: TradeListingRaw,
+    #[serde(default)]
+    item: Option<TradeFetchItemRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TradeFetchItemRaw {
+    #[serde(rename = "stackSize", default)]
+    stack_size: Option<u32>,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -985,6 +1058,8 @@ struct TradeAccountRaw {
 
 #[derive(Debug, Deserialize)]
 struct TradePriceRaw {
+    #[serde(rename = "type", default)]
+    price_type: Option<String>,
     amount: f64,
     currency: String,
 }
@@ -1321,12 +1396,14 @@ Unidentified"#;
                 currency: "divine".into(),
                 account: "a".into(),
                 indexed: String::new(),
+                stack_size: None,
             },
             Listing {
                 amount: 550.0,
                 currency: "exalted".into(),
                 account: "b".into(),
                 indexed: String::new(),
+                stack_size: None,
             },
         ];
         let (cur, vals, note) = select_primary_currency_group(&listings).unwrap();
@@ -1395,11 +1472,93 @@ Item Level: 82
             ]
         }"#;
         let parsed: TradeFetchResponse = serde_json::from_str(json_body).unwrap();
-        let listings = extract_listings_from_fetch(parsed);
+        let listings = extract_listings_from_fetch(parsed, false);
         assert_eq!(listings.len(), 1);
         assert_eq!(listings[0].amount, 15.0);
         assert_eq!(listings[0].currency, "divine");
         assert_eq!(listings[0].account, "exile_ok");
+    }
+
+    #[test]
+    fn stackable_fetch_normalizes_lot_buyouts_and_excludes_ambiguous_units() {
+        let json_body = r#"{
+            "result": [
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:00:00Z",
+                        "account": { "name": "single" },
+                        "price": { "type": "~b/o", "amount": 5.0, "currency": "exalted" }
+                    },
+                    "item": { "stackSize": 1 }
+                },
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:01:00Z",
+                        "account": { "name": "stack10" },
+                        "price": { "type": "~b/o", "amount": 50.0, "currency": "exalted" }
+                    },
+                    "item": { "stackSize": 10 }
+                },
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:02:00Z",
+                        "account": { "name": "fraction20" },
+                        "price": { "type": "~b/o", "amount": 5.0, "currency": "exalted" }
+                    },
+                    "item": { "stackSize": 20, "note": "~b/o 100/20 exalted" }
+                },
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:03:00Z",
+                        "account": { "name": "missing_stack" },
+                        "price": { "type": "~b/o", "amount": 99.0, "currency": "exalted" }
+                    }
+                },
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:04:00Z",
+                        "account": { "name": "unknown_type" },
+                        "price": { "amount": 80.0, "currency": "exalted" }
+                    },
+                    "item": { "stackSize": 8 }
+                }
+            ]
+        }"#;
+        let parsed: TradeFetchResponse = serde_json::from_str(json_body).unwrap();
+        let listings = extract_listings_from_fetch(parsed, true);
+        assert_eq!(listings.len(), 3);
+        for l in &listings {
+            assert!((l.amount - 5.0).abs() < 1e-9, "expected 5.0 unit price, got {}", l.amount);
+        }
+        assert_eq!(listings[0].stack_size, Some(1));
+        assert_eq!(listings[1].stack_size, Some(10));
+        assert_eq!(listings[2].stack_size, Some(20));
+    }
+
+    #[test]
+    fn select_trade2_league_errors_on_empty_or_wrong_realm_result() {
+        assert!(select_trade2_league(&[], "poe2").is_err());
+
+        let poe1_only = vec![TradeLeagueEntry {
+            id: "Settlers".into(),
+            realm: Some("pc".into()),
+        }];
+        assert!(select_trade2_league(&poe1_only, "poe2").is_err());
+
+        let poe2_leagues = vec![
+            TradeLeagueEntry {
+                id: "Standard".into(),
+                realm: Some("poe2".into()),
+            },
+            TradeLeagueEntry {
+                id: "Runes of Aldur".into(),
+                realm: Some("poe2".into()),
+            },
+        ];
+        assert_eq!(
+            select_trade2_league(&poe2_leagues, "poe2").unwrap(),
+            "Runes of Aldur"
+        );
     }
 
     #[test]

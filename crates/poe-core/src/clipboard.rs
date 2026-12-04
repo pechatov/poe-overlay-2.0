@@ -5,7 +5,6 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -23,8 +22,12 @@ const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 pub struct ClipboardEvent {
     pub epoch: u64,
     pub seq: u64,
-    /// Wall-clock timestamp (ms since epoch) captured by `clip-frame` BEFORE reading payload.
-    pub triggered_unix_ms: u64,
+    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ms) captured at `clip-frame` process entry
+    /// BEFORE reading stdin payload.
+    pub triggered_mono_ms: u64,
+    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ms) captured in the watcher OS thread
+    /// when the frame arrived from `wl-paste`.
+    pub received_mono_ms: u64,
     pub text: String,
 }
 
@@ -38,15 +41,84 @@ struct WatcherState {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClipboardFrame {
     #[serde(default)]
-    pub triggered_unix_ms: u64,
+    pub triggered_mono_ms: u64,
     pub text: String,
 }
 
-pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+/// Process-wide monotonic timestamp in milliseconds (`CLOCK_MONOTONIC`), immune to wall-clock
+/// adjustments and comparable across `poe-overlay` daemon and `clip-frame` child processes.
+pub fn now_monotonic_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+/// Synchronous `clip-frame` fast-path (runs BEFORE Tokio/clap startup so `triggered_mono_ms`
+/// is captured immediately at process entry with sub-millisecond overhead).
+/// Reads up to 64 KiB from stdin within a strict 1000ms monotonic deadline.
+pub fn run_clip_frame_blocking(triggered_mono_ms: u64) -> Result<bool> {
+    let deadline = triggered_mono_ms.saturating_add(1000);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    while bytes.len() < MAX_CLIPBOARD_BYTES {
+        let now = now_monotonic_ms();
+        if now >= deadline {
+            return Ok(false);
+        }
+        let rem_ms = (deadline - now).min(i32::MAX as u64) as i32;
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc == 0 {
+            return Ok(false);
+        }
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        let to_read = (MAX_CLIPBOARD_BYTES - bytes.len()).min(buf.len());
+        let n = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                to_read,
+            )
+        };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        bytes.extend_from_slice(&buf[..n as usize]);
+    }
+
+    let frame = ClipboardFrame {
+        triggered_mono_ms,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    println!("{}", serde_json::to_string(&frame)?);
+    Ok(true)
 }
 
 struct WatcherTask {
@@ -178,11 +250,14 @@ impl ClipboardWatcher {
                             }
                             line_opt = watch_proc.line_rx.recv() => {
                                 match line_opt {
-                                    Some(line) => {
-                                        let (triggered_unix_ms, text) =
+                                    Some((received_mono_ms, line)) => {
+                                        let (triggered_mono_ms, text) =
                                             match serde_json::from_str::<ClipboardFrame>(&line) {
-                                                Ok(frame) => (frame.triggered_unix_ms, frame.text),
-                                                Err(_) => (now_unix_ms(), String::new()),
+                                                Ok(frame) if frame.triggered_mono_ms > 0 => {
+                                                    (frame.triggered_mono_ms, frame.text)
+                                                }
+                                                Ok(frame) => (received_mono_ms, frame.text),
+                                                Err(_) => (received_mono_ms, String::new()),
                                             };
                                         seq = seq.saturating_add(1);
                                         state_tx.send_modify(|s| {
@@ -191,11 +266,18 @@ impl ClipboardWatcher {
                                             s.event = ClipboardEvent {
                                                 epoch,
                                                 seq,
-                                                triggered_unix_ms,
+                                                triggered_mono_ms,
+                                                received_mono_ms,
                                                 text,
                                             };
                                         });
-                                        debug!(epoch, seq, triggered_unix_ms, "clipboard change captured");
+                                        debug!(
+                                            epoch,
+                                            seq,
+                                            triggered_mono_ms,
+                                            received_mono_ms,
+                                            "clipboard change captured"
+                                        );
                                     }
                                     None => break,
                                 }
@@ -254,13 +336,15 @@ impl ClipboardWatcher {
         }
     }
 
-    /// Wait for a genuine post-startup selection change in the SAME `expected_epoch`.
+    /// Wait for a genuine post-startup selection change in the SAME `expected_epoch`, requiring
+    /// both the hook entry timestamp (`triggered_mono_ms`) and watcher arrival timestamp
+    /// (`received_mono_ms`) to be at or after `min_triggered_mono_ms`.
     /// Immediately returns `None` if the watcher restarts or becomes unready.
     pub async fn wait_for_fresh_event(
         &self,
         expected_epoch: u64,
         since_seq: u64,
-        min_triggered_ms: u64,
+        min_triggered_mono_ms: u64,
         max_wait: Duration,
     ) -> Option<ClipboardEvent> {
         let mut rx = self.rx.clone();
@@ -271,7 +355,8 @@ impl ClipboardWatcher {
             }
             if cur.event.seq > since_seq
                 && cur.event.epoch == expected_epoch
-                && cur.event.triggered_unix_ms >= min_triggered_ms
+                && cur.event.triggered_mono_ms >= min_triggered_mono_ms
+                && cur.event.received_mono_ms >= min_triggered_mono_ms
             {
                 return Some(cur.event);
             }
@@ -287,7 +372,8 @@ impl ClipboardWatcher {
                 }
                 if cur.event.seq > since_seq
                     && cur.event.epoch == expected_epoch
-                    && cur.event.triggered_unix_ms >= min_triggered_ms
+                    && cur.event.triggered_mono_ms >= min_triggered_mono_ms
+                    && cur.event.received_mono_ms >= min_triggered_mono_ms
                 {
                     return Some(cur.event);
                 }
@@ -439,7 +525,7 @@ async fn probe_clipboard_plain_text_offer() -> ClipboardOfferProbe {
 }
 
 struct WatchedProcess {
-    line_rx: mpsc::UnboundedReceiver<String>,
+    line_rx: mpsc::UnboundedReceiver<(u64, String)>,
     child_pid: Arc<StdMutex<Option<libc::pid_t>>>,
 }
 
@@ -519,7 +605,8 @@ fn spawn_pdeathsig_wl_paste(exe: Option<PathBuf>) -> Result<WatchedProcess> {
                 for line in reader.lines() {
                     match line {
                         Ok(l) => {
-                            if line_tx.send(l).is_err() {
+                            let recv_mono_ms = now_monotonic_ms();
+                            if line_tx.send((recv_mono_ms, l)).is_err() {
                                 break;
                             }
                         }
@@ -552,14 +639,15 @@ mod tests {
     use super::*;
 
     impl ClipboardWatcher {
-        fn set_ready_for_test(&self, epoch: u64, seq: u64, triggered_unix_ms: u64, text: &str) {
+        fn set_ready_for_test(&self, epoch: u64, seq: u64, triggered_mono_ms: u64, text: &str) {
             self.tx.send_modify(|s| {
                 s.epoch = epoch;
                 s.ready = true;
                 s.event = ClipboardEvent {
                     epoch,
                     seq,
-                    triggered_unix_ms,
+                    triggered_mono_ms,
+                    received_mono_ms: triggered_mono_ms,
                     text: text.to_string(),
                 };
             });

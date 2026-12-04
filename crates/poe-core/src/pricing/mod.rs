@@ -49,6 +49,9 @@ pub struct Listing {
     pub currency: String,
     pub account: String,
     pub indexed: String,
+    /// Stack size of the listed lot when fetched from trade2 (used for per-unit normalization).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

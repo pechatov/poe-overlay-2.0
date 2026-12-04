@@ -20,8 +20,15 @@ const TRADE2_BASE: &str = "https://www.pathofexile.com/api/trade2";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StatIndexDisk {
     fetched_at_unix: u64,
-    /// (stat_group_id, normalized_template_lower) -> stat_id
+    /// `group::normalized_template_lower` -> `stat_id`
     entries: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct BuiltQuery {
+    payload: Value,
+    matched_mods: usize,
+    has_comparability: bool,
 }
 
 pub struct Trade2Pricer {
@@ -29,7 +36,7 @@ pub struct Trade2Pricer {
     rate_limiter: Arc<RateLimiter>,
     stats_cache_path: PathBuf,
     stats_ttl_secs: u64,
-    stats_index: RwLock<Option<HashMap<String, String>>>,
+    stats_index: RwLock<Option<StatIndexDisk>>,
 }
 
 impl Trade2Pricer {
@@ -63,31 +70,50 @@ impl Trade2Pricer {
             HashMap::new()
         };
 
-        let (payload, matched_mods) = build_search_query(item, &stats_map, config, mode);
+        let built = build_search_query(item, &stats_map, config, mode);
+        if !built.has_comparability {
+            return Ok(PriceResult {
+                source: PriceSource::Trade2,
+                currency: "exalted".into(),
+                min: 0.0,
+                median: 0.0,
+                mean: 0.0,
+                total_listings: 0,
+                listings: vec![],
+                stack_total: None,
+                trade_url: None,
+                mode_used: format!("{mode:?}").to_ascii_lowercase(),
+                cached: false,
+                note: Some(
+                    "Insufficient comparable stats/filters for reliable price estimate".into(),
+                ),
+            });
+        }
+
         let mut search = self
-            .execute_search(league, &config.realm, &payload)
+            .execute_search(league, &config.realm, &built.payload)
             .await?;
 
         let mut mode_used = match mode {
-            SearchMode::Narrow => format!("narrow ({matched_mods} mods)"),
-            SearchMode::Wide => format!("wide ({matched_mods} mods)"),
+            SearchMode::Narrow => format!("narrow ({} mods)", built.matched_mods),
+            SearchMode::Wide => format!("wide ({} mods)", built.matched_mods),
         };
 
         // Auto-widen if Narrow produced too few listings on a Rare item.
         if mode == SearchMode::Narrow
             && item.rarity == ItemRarity::Rare
             && search.result.len() < config.pricing.min_listings_before_widen
-            && matched_mods > 0
+            && built.matched_mods > 0
         {
-            let (wide_payload, wide_mods) =
-                build_search_query(item, &stats_map, config, SearchMode::Wide);
-            if let Ok(wide_res) = self
-                .execute_search(league, &config.realm, &wide_payload)
-                .await
+            let wide = build_search_query(item, &stats_map, config, SearchMode::Wide);
+            if wide.has_comparability
+                && let Ok(wide_res) = self
+                    .execute_search(league, &config.realm, &wide.payload)
+                    .await
                 && wide_res.result.len() > search.result.len()
             {
                 search = wide_res;
-                mode_used = format!("auto-wide ({wide_mods} mods)");
+                mode_used = format!("auto-wide ({} mods)", wide.matched_mods);
             }
         }
 
@@ -116,12 +142,16 @@ impl Trade2Pricer {
         }
 
         let take_n = config.pricing.max_listings.clamp(1, 10);
-        let ids: Vec<&str> = search.result.iter().take(take_n).map(String::as_str).collect();
+        let ids: Vec<&str> = search
+            .result
+            .iter()
+            .take(take_n)
+            .map(String::as_str)
+            .collect();
         let listings = self
             .fetch_listings(&ids, &search.id, &config.realm)
             .await?;
 
-        // Choose dominant currency across returned listings so median isn't skewed across currencies.
         let mut by_currency: HashMap<String, Vec<f64>> = HashMap::new();
         for l in &listings {
             if l.amount > 0.0 {
@@ -161,7 +191,7 @@ impl Trade2Pricer {
         realm: &str,
         payload: &Value,
     ) -> Result<TradeSearchResponse> {
-        self.rate_limiter.acquire("trade2_search").await;
+        let permit = self.rate_limiter.acquire("trade2_search").await;
         let url = format!(
             "{TRADE2_BASE}/search/{}/{}",
             url_encode(realm),
@@ -170,12 +200,15 @@ impl Trade2Pricer {
         debug!(%url, "POST trade2 search");
         let resp = self.http.post(&url).json(payload).send().await?;
         let status = resp.status();
-        self.rate_limiter
-            .update_from_headers("trade2_search", resp.headers(), status.as_u16());
+        permit.finish_with_headers(resp.headers(), status.as_u16());
 
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("trade2 search HTTP {}: {}", status.as_u16(), truncate(&body, 180));
+            anyhow::bail!(
+                "trade2 search HTTP {}: {}",
+                status.as_u16(),
+                truncate(&body, 180)
+            );
         }
 
         let parsed: TradeSearchResponse = resp
@@ -191,7 +224,7 @@ impl Trade2Pricer {
         query_id: &str,
         realm: &str,
     ) -> Result<Vec<Listing>> {
-        self.rate_limiter.acquire("trade2_fetch").await;
+        let permit = self.rate_limiter.acquire("trade2_fetch").await;
         let joined = ids.join(",");
         let url = format!(
             "{TRADE2_BASE}/fetch/{joined}?query={}&realm={}",
@@ -201,12 +234,15 @@ impl Trade2Pricer {
         debug!(count = ids.len(), "GET trade2 fetch");
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
-        self.rate_limiter
-            .update_from_headers("trade2_fetch", resp.headers(), status.as_u16());
+        permit.finish_with_headers(resp.headers(), status.as_u16());
 
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("trade2 fetch HTTP {}: {}", status.as_u16(), truncate(&body, 180));
+            anyhow::bail!(
+                "trade2 fetch HTTP {}: {}",
+                status.as_u16(),
+                truncate(&body, 180)
+            );
         }
 
         let parsed: TradeFetchResponse = resp
@@ -228,27 +264,48 @@ impl Trade2Pricer {
         Ok(listings)
     }
 
+    fn fresh_in_memory_stats(&self, now: u64, guard: &Option<StatIndexDisk>) -> Option<HashMap<String, String>> {
+        guard.as_ref().and_then(|cached| {
+            if now.saturating_sub(cached.fetched_at_unix) < self.stats_ttl_secs
+                && !cached.entries.is_empty()
+            {
+                Some(cached.entries.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     async fn load_or_fetch_stats(&self) -> Result<HashMap<String, String>> {
-        if let Some(mem) = self.stats_index.read().await.clone() {
-            return Ok(mem);
+        let now = now_unix();
+        {
+            let guard = self.stats_index.read().await;
+            if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
+                return Ok(mem);
+            }
         }
 
-        let now = now_unix();
         if self.stats_cache_path.exists()
             && let Ok(raw) = fs::read_to_string(&self.stats_cache_path)
             && let Ok(disk) = serde_json::from_str::<StatIndexDisk>(&raw)
             && now.saturating_sub(disk.fetched_at_unix) < self.stats_ttl_secs
             && !disk.entries.is_empty()
         {
-            *self.stats_index.write().await = Some(disk.entries.clone());
-            return Ok(disk.entries);
+            let entries = disk.entries.clone();
+            *self.stats_index.write().await = Some(disk);
+            return Ok(entries);
         }
 
+        // Route metadata request through shared RateLimiter so Retry-After / 429 are respected.
+        let permit = self.rate_limiter.acquire("trade2_data").await;
         info!("fetching trade2 stat definitions");
         let url = format!("{TRADE2_BASE}/data/stats");
         let resp = self.http.get(&url).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("trade2 data/stats HTTP {}", resp.status());
+        let status = resp.status();
+        permit.finish_with_headers(resp.headers(), status.as_u16());
+
+        if !status.is_success() {
+            anyhow::bail!("trade2 data/stats HTTP {}", status.as_u16());
         }
         let body: TradeStatsResponse = resp.json().await?;
 
@@ -269,22 +326,32 @@ impl Trade2Pricer {
             entries: entries.clone(),
         };
         if let Ok(json_str) = serde_json::to_string(&disk) {
-            let _ = fs::write(&self.stats_cache_path, json_str);
+            let tmp = self.stats_cache_path.with_extension("json.tmp");
+            if fs::write(&tmp, json_str).is_ok() {
+                let _ = fs::rename(&tmp, &self.stats_cache_path);
+            }
         }
 
-        *self.stats_index.write().await = Some(entries.clone());
+        *self.stats_index.write().await = Some(disk);
         Ok(entries)
     }
 }
 
-pub async fn discover_active_league(http: &Client, realm: &str) -> Result<String> {
+pub async fn discover_active_league(
+    http: &Client,
+    rate_limiter: &RateLimiter,
+    realm: &str,
+) -> Result<String> {
+    let permit = rate_limiter.acquire("trade2_data").await;
     let url = format!("{TRADE2_BASE}/data/leagues");
     let resp = http.get(&url).send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("trade2 data/leagues HTTP {}", resp.status());
+    let status = resp.status();
+    permit.finish_with_headers(resp.headers(), status.as_u16());
+
+    if !status.is_success() {
+        anyhow::bail!("trade2 data/leagues HTTP {}", status.as_u16());
     }
     let parsed: TradeLeaguesResponse = resp.json().await?;
-    // Prefer the first non-Standard, non-Hardcore, non-SSF league matching our realm.
     let candidate = parsed
         .result
         .iter()
@@ -308,15 +375,59 @@ pub async fn discover_active_league(http: &Client, realm: &str) -> Result<String
     }
 }
 
+/// Map PoE 2 clipboard `Item Class` to official trade2 `type_filters.filters.category.option`.
+pub fn trade2_category_for_class(item_class: &str) -> Option<&'static str> {
+    match item_class.trim().to_ascii_lowercase().as_str() {
+        "rings" => Some("accessory.ring"),
+        "amulets" => Some("accessory.amulet"),
+        "belts" => Some("accessory.belt"),
+        "charms" => Some("accessory.charm"),
+        "body armours" => Some("armour.chest"),
+        "helmets" => Some("armour.helmet"),
+        "gloves" => Some("armour.gloves"),
+        "boots" => Some("armour.boots"),
+        "shields" => Some("armour.shield"),
+        "bucklers" => Some("armour.buckler"),
+        "foci" | "focuses" => Some("armour.focus"),
+        "quivers" => Some("armour.quiver"),
+        "bows" => Some("weapon.bow"),
+        "crossbows" => Some("weapon.crossbow"),
+        "quarterstaves" => Some("weapon.warstaff"),
+        "staves" => Some("weapon.staff"),
+        "wands" => Some("weapon.wand"),
+        "sceptres" => Some("weapon.sceptre"),
+        "one hand maces" => Some("weapon.onemace"),
+        "two hand maces" => Some("weapon.twomace"),
+        "spears" => Some("weapon.spear"),
+        "flails" => Some("weapon.flail"),
+        "daggers" => Some("weapon.dagger"),
+        "claws" => Some("weapon.claw"),
+        "one hand swords" => Some("weapon.onesword"),
+        "two hand swords" => Some("weapon.twosword"),
+        "one hand axes" => Some("weapon.oneaxe"),
+        "two hand axes" => Some("weapon.twoaxe"),
+        "jewels" => Some("jewel"),
+        "waystones" => Some("map.waystone"),
+        "tablets" => Some("map.tablet"),
+        "life flasks" | "mana flasks" | "flasks" => Some("flask"),
+        "relics" => Some("sanctum.relic"),
+        _ => None,
+    }
+}
+
 /// Build an official PoE 2 trade2 search JSON payload from a parsed item.
-pub fn build_search_query(
+fn build_search_query(
     item: &ParsedItem,
     stats_map: &HashMap<String, String>,
     config: &Config,
     mode: SearchMode,
-) -> (Value, usize) {
+) -> BuiltQuery {
     let mut query = serde_json::Map::new();
     query.insert("status".into(), json!({ "option": "online" }));
+
+    let mut filters = serde_json::Map::new();
+    let category = trade2_category_for_class(&item.item_class);
+    let mut has_base_or_name = false;
 
     match item.rarity {
         ItemRarity::Unique => {
@@ -324,15 +435,33 @@ pub fn build_search_query(
                 query.insert("name".into(), json!(name));
             }
             query.insert("type".into(), json!(item.base_type));
+            has_base_or_name = true;
         }
         ItemRarity::Currency | ItemRarity::Gem | ItemRarity::Normal => {
             query.insert("type".into(), json!(item.base_type));
+            has_base_or_name = true;
         }
         ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Unknown => {
             if item.kind == ItemKind::Waystone {
+                if item.base_type_exact {
+                    query.insert("type".into(), json!(item.base_type));
+                    has_base_or_name = true;
+                }
+            } else if mode == SearchMode::Narrow && item.base_type_exact {
                 query.insert("type".into(), json!(item.base_type));
-            } else if mode == SearchMode::Narrow {
-                query.insert("type".into(), json!(item.base_type));
+                has_base_or_name = true;
+            } else {
+                // Wide mode (or Magic item with unresolved base): restrict by item slot category
+                // so a Ring is never compared against Body Armours or Weapons.
+                if let Some(cat) = category {
+                    filters.insert(
+                        "type_filters".into(),
+                        json!({ "filters": { "category": { "option": cat } } }),
+                    );
+                } else if item.base_type_exact {
+                    query.insert("type".into(), json!(item.base_type));
+                    has_base_or_name = true;
+                }
             }
         }
     }
@@ -375,7 +504,7 @@ pub fn build_search_query(
         }
     }
 
-    let matched_count = stat_filters.len();
+    let matched_mods = stat_filters.len();
     if !stat_filters.is_empty() {
         query.insert(
             "stats".into(),
@@ -383,8 +512,7 @@ pub fn build_search_query(
         );
     }
 
-    // Add misc / equipment filters when useful.
-    let mut filters = serde_json::Map::new();
+    let mut has_dps_filter = false;
     if let Some(tier) = item.waystone_tier {
         filters.insert(
             "map_filters".into(),
@@ -399,7 +527,7 @@ pub fn build_search_query(
             json!({ "filters": { "gem_level": { "min": glvl } } }),
         );
     }
-    if item.rarity == ItemRarity::Rare
+    if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
         && let Some(dps) = item.stats.dps
         && dps >= 150.0
     {
@@ -411,17 +539,34 @@ pub fn build_search_query(
             "equipment_filters".into(),
             json!({ "filters": { "dps": { "min": (dps * factor).floor() } } }),
         );
+        has_dps_filter = true;
     }
 
     if !filters.is_empty() {
         query.insert("filters".into(), Value::Object(filters));
     }
 
+    // For Rare/Magic non-Waystone gear, require at least one matched stat or DPS filter
+    // AND a slot/base constraint so we never return prices of unrelated items.
+    let has_slot_constraint = has_base_or_name || category.is_some();
+    let has_comparability = match item.rarity {
+        ItemRarity::Rare | ItemRarity::Magic if item.kind != ItemKind::Waystone => {
+            has_slot_constraint && (matched_mods > 0 || has_dps_filter)
+        }
+        ItemRarity::Rare | ItemRarity::Magic => item.waystone_tier.is_some() || has_base_or_name,
+        _ => has_base_or_name,
+    };
+
     let payload = json!({
         "query": Value::Object(query),
         "sort": { "price": "asc" }
     });
-    (payload, matched_count)
+
+    BuiltQuery {
+        payload,
+        matched_mods,
+        has_comparability,
+    }
 }
 
 fn match_mod_to_stat_id(m: &ModLine, stats_map: &HashMap<String, String>) -> Option<String> {
@@ -439,7 +584,6 @@ fn match_mod_to_stat_id(m: &ModLine, stats_map: &HashMap<String, String>) -> Opt
         if let Some(id) = stats_map.get(&k) {
             return Some(id.clone());
         }
-        // Also try without leading `+` (trade2 sometimes omits `+` or includes it).
         if let Some(stripped) = m.template.strip_prefix('+') {
             let k2 = stat_lookup_key(g, stripped);
             if let Some(id) = stats_map.get(&k2) {
@@ -569,13 +713,87 @@ Item Level: 82
         );
 
         let cfg = Config::default();
-        let (payload, matched) = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
-        assert_eq!(matched, 2);
-        assert_eq!(payload["query"]["type"], "Breach Ring");
+        let built = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
+        assert!(built.has_comparability);
+        assert_eq!(built.matched_mods, 2);
+        assert_eq!(built.payload["query"]["type"], "Breach Ring");
         assert_eq!(
-            payload["query"]["stats"][0]["filters"][0]["id"],
+            built.payload["query"]["stats"][0]["filters"][0]["id"],
             "explicit.stat_3299347043"
         );
-        assert_eq!(payload["query"]["stats"][0]["filters"][0]["value"]["min"], 85.0);
+        assert_eq!(
+            built.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            85.0
+        );
+    }
+
+    #[test]
+    fn wide_mode_preserves_slot_category_filter() {
+        let raw = r#"Item Class: Rings
+Rarity: Rare
+Viper Loop
+Breach Ring
+--------
+Item Level: 82
+--------
++100 to maximum Life
++40% to Fire Resistance"#;
+
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "+# to maximum Life"),
+            "explicit.stat_3299347043".into(),
+        );
+
+        let cfg = Config::default();
+        let built = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
+        assert!(built.has_comparability);
+        assert!(built.payload["query"].get("type").is_none());
+        assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "accessory.ring"
+        );
+    }
+
+    #[test]
+    fn rejects_rare_query_without_any_comparable_stats_or_dps() {
+        let raw = r#"Item Class: Rings
+Rarity: Rare
+Viper Loop
+Breach Ring
+--------
+Item Level: 82
+--------
++100 to maximum Life"#;
+
+        let item = parse_item(raw).unwrap();
+        let empty_stats = HashMap::new();
+        let cfg = Config::default();
+
+        let narrow = build_search_query(&item, &empty_stats, &cfg, SearchMode::Narrow);
+        assert!(!narrow.has_comparability);
+
+        let wide = build_search_query(&item, &empty_stats, &cfg, SearchMode::Wide);
+        assert!(!wide.has_comparability);
+    }
+
+    #[test]
+    fn in_memory_stats_index_respects_ttl() {
+        let pricer = Trade2Pricer::new(
+            Client::new(),
+            Arc::new(RateLimiter::new()),
+            std::env::temp_dir(),
+            60,
+        );
+        let mut entries = HashMap::new();
+        entries.insert("explicit::+# to maximum life".into(), "explicit.stat_1".into());
+
+        let fresh = Some(StatIndexDisk {
+            fetched_at_unix: 1000,
+            entries: entries.clone(),
+        });
+        assert!(pricer.fresh_in_memory_stats(1030, &fresh).is_some());
+        assert!(pricer.fresh_in_memory_stats(1060, &fresh).is_none());
     }
 }

@@ -54,7 +54,16 @@ fn main() {
         .init();
 
     let cli = Cli::parse();
-    let socket_path = cli.socket.unwrap_or_else(Config::ui_socket_path);
+    let socket_path = match cli.socket {
+        Some(p) => p,
+        None => match Config::ui_socket_path() {
+            Ok(p) => p,
+            Err(e) => {
+                error!(error = %e, "cannot resolve secure UI socket path");
+                std::process::exit(1);
+            }
+        },
+    };
     let demo_secs = cli.demo_secs;
     let demo_monitor = cli.monitor.unwrap_or_default();
     let demo_left = cli.left;
@@ -172,11 +181,11 @@ fn spawn_socket_reader(
                         auto_hide_secs,
                     );
                 }
-                UiCommand::Hide => panel_ref.hide(),
+                UiCommand::Hide { up_to_request_id } => panel_ref.hide(up_to_request_id),
                 UiCommand::Ping => {}
                 UiCommand::Quit => {
                     info!("received Quit from daemon; exiting poe-overlay-ui");
-                    panel_ref.hide();
+                    panel_ref.hide(u64::MAX);
                     hold_ref.borrow_mut().take();
                     app_ref.quit();
                     return glib::ControlFlow::Break;
@@ -306,7 +315,7 @@ Adds 24 to 48 Physical Damage
     let app_quit = app.clone();
     let hold_drop = hold_guard.clone();
     glib::timeout_add_local_once(Duration::from_secs(secs), move || {
-        panel_hide.hide();
+        panel_hide.hide(u64::MAX);
         // Give Wayland one frame to commit unmap before exiting so callers can observe unmapped state.
         glib::timeout_add_local_once(Duration::from_millis(200), move || {
             hold_drop.borrow_mut().take();

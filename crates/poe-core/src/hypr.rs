@@ -224,9 +224,14 @@ pub async fn get_cursor_pos() -> Result<CursorPos> {
     Ok(parsed)
 }
 
-pub async fn send_copy_shortcut(window_class: &str) -> Result<()> {
-    let escaped = escape_regex_literal(window_class);
-    let arg = format!("CTRL, C, class:^({escaped})$");
+/// Send `Ctrl+C` directly to a specific verified window address (`address:0x...`) so
+/// focus changes cannot accidentally dispatch to a different window of the same class.
+pub async fn send_copy_shortcut_to_address(window_address: &str) -> Result<()> {
+    let addr = window_address.trim();
+    if addr.is_empty() || !addr.starts_with("0x") || !addr[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid Hyprland window address: {window_address:?}");
+    }
+    let arg = format!("CTRL, C, address:{addr}");
     let out = Command::new("hyprctl")
         .args(["dispatch", "sendshortcut", &arg])
         .output()
@@ -239,20 +244,6 @@ pub async fn send_copy_shortcut(window_class: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn escape_regex_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(
-            ch,
-            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@ pub struct PricePanel {
     window: ApplicationWindow,
     card: GtkBox,
     last_request_id: Cell<u64>,
+    /// Any Show* command with `request_id <= dismissed_up_to` is ignored (prevents late
+    /// in-flight responses from reopening an already-hidden overlay).
+    dismissed_up_to: Cell<u64>,
     timer_gen: Rc<Cell<u64>>,
 }
 
@@ -59,6 +62,7 @@ impl PricePanel {
             window,
             card,
             last_request_id: Cell::new(0),
+            dismissed_up_to: Cell::new(0),
             timer_gen: Rc::new(Cell::new(0)),
         }
     }
@@ -72,6 +76,10 @@ impl PricePanel {
         opacity: f64,
         auto_hide_secs: u64,
     ) {
+        if request_id <= self.dismissed_up_to.get() || request_id < self.last_request_id.get() {
+            debug!(request_id, "ignoring stale ShowLoading");
+            return;
+        }
         self.clear_card(Some(item.rarity), false);
         self.append_item_header(item);
         self.append_sep();
@@ -95,6 +103,10 @@ impl PricePanel {
         opacity: f64,
         auto_hide_secs: u64,
     ) {
+        if request_id <= self.dismissed_up_to.get() || request_id < self.last_request_id.get() {
+            debug!(request_id, "ignoring stale ShowPrice");
+            return;
+        }
         self.clear_card(Some(item.rarity), false);
         self.append_item_header(item);
         self.append_sep();
@@ -203,6 +215,10 @@ impl PricePanel {
         opacity: f64,
         auto_hide_secs: u64,
     ) {
+        if request_id <= self.dismissed_up_to.get() || request_id < self.last_request_id.get() {
+            debug!(request_id, "ignoring stale ShowError");
+            return;
+        }
         self.clear_card(None, true);
 
         let title_lbl = Label::new(Some(title));
@@ -224,10 +240,14 @@ impl PricePanel {
 
     /// Real unmap: removes the OVERLAY layer surface from Hyprland's active layers
     /// so solitary/direct-scanout/tearing paths are not blocked while hidden.
-    pub fn hide(&self) {
+    pub fn hide(&self, up_to_request_id: u64) {
+        let cutoff = self.last_request_id.get().max(up_to_request_id);
+        if cutoff > self.dismissed_up_to.get() {
+            self.dismissed_up_to.set(cutoff);
+        }
         self.timer_gen.set(self.timer_gen.get().wrapping_add(1));
         if self.window.is_visible() {
-            debug!("unmapping poe-overlay layer surface");
+            debug!(cutoff, "unmapping poe-overlay layer surface");
             self.window.set_visible(false);
         }
     }

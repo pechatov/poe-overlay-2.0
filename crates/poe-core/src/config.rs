@@ -1,7 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -10,7 +13,7 @@ pub struct Config {
     pub league: String,
     /// Realm identifier for official trade2 API.
     pub realm: String,
-    /// Optional POESESSID cookie for higher rate limits (never logged).
+    /// Optional POESESSID cookie for higher rate limits on pathofexile.com (never logged or sent to 3rd parties).
     pub poesessid: Option<String>,
     /// Contact/project User-Agent sent to GGG and community APIs.
     pub user_agent: String,
@@ -195,44 +198,210 @@ impl Config {
             .join("poe-overlay")
     }
 
-    pub fn runtime_dir() -> PathBuf {
-        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-            && !dir.is_empty()
-        {
-            return PathBuf::from(dir).join("poe-overlay");
+    /// Resolve a user-private runtime directory for IPC sockets and lockfiles.
+    /// Requires `XDG_RUNTIME_DIR` (or fails with an actionable error instead of using a shared `/tmp` path).
+    pub fn runtime_dir() -> Result<PathBuf> {
+        let base = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "XDG_RUNTIME_DIR is not set; refusing to use an unisolated shared /tmp directory for IPC sockets"
+                )
+            })?;
+        let base_path = PathBuf::from(&base);
+        if !base_path.is_absolute() {
+            bail!("XDG_RUNTIME_DIR must be an absolute path, got {base:?}");
         }
-        PathBuf::from("/tmp").join("poe-overlay")
+        Ok(base_path.join("poe-overlay"))
     }
 
-    pub fn control_socket_path() -> PathBuf {
-        Self::runtime_dir().join("ctl.sock")
+    /// Ensure the runtime directory exists, is not a symlink, is owned by the current user,
+    /// and has private `0700` permissions.
+    pub fn ensure_secure_runtime_dir() -> Result<PathBuf> {
+        let dir = Self::runtime_dir()?;
+        ensure_private_dir(&dir)?;
+        Ok(dir)
     }
 
-    pub fn ui_socket_path() -> PathBuf {
-        Self::runtime_dir().join("ui.sock")
+    pub fn control_socket_path() -> Result<PathBuf> {
+        Ok(Self::runtime_dir()?.join("ctl.sock"))
+    }
+
+    pub fn ui_socket_path() -> Result<PathBuf> {
+        Ok(Self::runtime_dir()?.join("ui.sock"))
+    }
+
+    pub fn daemon_lock_path() -> Result<PathBuf> {
+        Ok(Self::runtime_dir()?.join("daemon.lock"))
     }
 
     pub fn load() -> Result<Self> {
         let path = Self::config_path();
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
+        let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
         let cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config at {}", path.display()))?;
+
+        if cfg
+            .poesessid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && let Ok(meta) = fs::metadata(path)
+        {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                warn!(
+                    path = %path.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "config.toml contains POESESSID but is readable by group/others; run `chmod 600 {}`",
+                    path.display()
+                );
+            }
+        }
         Ok(cfg)
     }
 
     pub fn save_default_if_missing(&self) -> Result<PathBuf> {
         let path = Self::config_path();
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let rendered = toml::to_string_pretty(self)?;
-            fs::write(&path, rendered)?;
-        }
+        self.save_default_if_missing_at(&path)?;
         Ok(path)
+    }
+
+    pub fn save_default_if_missing_at(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let rendered = toml::to_string_pretty(self)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(mut file) => {
+                file.write_all(rendered.as_bytes())?;
+                file.flush()?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("failed to create {}", path.display())),
+        }
+    }
+}
+
+/// Create `dir` with `0700` if absent, and verify it is a real directory owned by the
+/// current effective UID with no group/other access bits.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() && fs::symlink_metadata(dir).is_err() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .with_context(|| format!("failed to create private dir {}", dir.display()))?;
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat {}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to use symlink {} as private directory",
+            dir.display()
+        );
+    }
+    if !meta.is_dir() {
+        bail!("{} exists but is not a directory", dir.display());
+    }
+
+    let expected_uid = current_euid()?;
+    if meta.uid() != expected_uid {
+        bail!(
+            "refusing to use {} owned by uid {} (expected uid {})",
+            dir.display(),
+            meta.uid(),
+            expected_uid
+        );
+    }
+
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "refusing to use {} with mode {:04o} and failed to tighten to 0700",
+                dir.display(),
+                mode
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+fn current_euid() -> Result<u32> {
+    let status = fs::read_to_string("/proc/self/status")
+        .context("failed to read /proc/self/status for euid")?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Format: real effective saved fs
+            if let Some(eff) = rest.split_whitespace().nth(1) {
+                return eff.parse::<u32>().context("invalid euid in /proc/self/status");
+            }
+        }
+    }
+    bail!("Uid line missing from /proc/self/status")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn private_dir_enforces_0700_and_rejects_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "poe-overlay-sec-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let priv_dir = base.join("runtime");
+        ensure_private_dir(&priv_dir).unwrap();
+        let mode = fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link_path = base.join("evil-link");
+        symlink(&priv_dir, &link_path).unwrap();
+        assert!(ensure_private_dir(&link_path).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_created_with_0600_permissions() {
+        let base = std::env::temp_dir().join(format!(
+            "poe-overlay-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cfg_path = base.join("cfg").join("config.toml");
+
+        let cfg = Config::default();
+        cfg.save_default_if_missing_at(&cfg_path).unwrap();
+
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

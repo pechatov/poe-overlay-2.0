@@ -123,6 +123,10 @@ pub struct ParsedItem {
     pub name: Option<String>,
     /// Base type name (e.g. "Divine Orb", "Breach Ring", "Expert Gothic Quarterstaff").
     pub base_type: String,
+    /// True when `base_type` is known to be a canonical base type suitable for exact `trade2` `type` matching.
+    /// False for affixed Magic items whose base could not be resolved against known bases.
+    #[serde(default = "default_true")]
+    pub base_type_exact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_level: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,3 +173,7 @@ impl ParsedItem {
 }
 
 pub use parser::{ParseError, is_poe_item_text, parse_item};
+
+fn default_true() -> bool {
+    true
+}

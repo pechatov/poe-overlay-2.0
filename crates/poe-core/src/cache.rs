@@ -3,8 +3,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -19,10 +20,14 @@ struct DiskCache {
     entries: HashMap<String, CacheEntry>,
 }
 
-/// TTL cache with in-memory map + lazy persistence to `~/.cache/poe-overlay/price_cache.json`.
+/// TTL cache with in-memory map + serialized atomic disk persistence to `~/.cache/poe-overlay/price_cache.json`.
 pub struct PriceCache {
     path: PathBuf,
     entries: Mutex<HashMap<String, CacheEntry>>,
+    /// Serializes snapshot creation + disk rename so concurrent inserts cannot collide on temp files
+    /// or publish an older snapshot over a newer one.
+    persist_lock: Mutex<()>,
+    tmp_seq: AtomicU64,
 }
 
 impl PriceCache {
@@ -52,6 +57,8 @@ impl PriceCache {
         Self {
             path,
             entries: Mutex::new(entries),
+            persist_lock: Mutex::new(()),
+            tmp_seq: AtomicU64::new(1),
         }
     }
 
@@ -74,25 +81,32 @@ impl PriceCache {
 
     pub fn insert(&self, key: String, result: PriceResult, ttl_secs: u64) {
         let expires_at_unix = now_unix().saturating_add(ttl_secs);
-        let mut guard = self.entries.lock().unwrap();
-        guard.insert(
-            key,
-            CacheEntry {
-                result,
-                expires_at_unix,
-            },
-        );
-        // Prune expired entries occasionally.
-        if guard.len() > 256 {
-            let now = now_unix();
-            guard.retain(|_, v| v.expires_at_unix > now);
+        {
+            let mut guard = self.entries.lock().unwrap();
+            guard.insert(
+                key,
+                CacheEntry {
+                    result,
+                    expires_at_unix,
+                },
+            );
+            if guard.len() > 256 {
+                let now = now_unix();
+                guard.retain(|_, v| v.expires_at_unix > now);
+            }
         }
-        let snapshot = DiskCache {
-            entries: guard.clone(),
-        };
-        drop(guard);
 
-        if let Err(e) = persist_disk_cache(&self.path, &snapshot) {
+        // Acquire persist_lock BEFORE taking the snapshot so disk publication order
+        // strictly matches the latest in-memory state and never collides on temp files.
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let snapshot = {
+            let guard = self.entries.lock().unwrap();
+            DiskCache {
+                entries: guard.clone(),
+            }
+        };
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = persist_disk_cache(&self.path, &snapshot, seq) {
             warn!(error = %e, "failed to persist price cache");
         }
     }
@@ -108,14 +122,17 @@ impl PriceCache {
     }
 }
 
-fn persist_disk_cache(path: &PathBuf, data: &DiskCache) -> Result<()> {
+fn persist_disk_cache(path: &Path, data: &DiskCache, seq: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     let raw = serde_json::to_string(data)?;
     fs::write(&tmp, raw)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -130,40 +147,72 @@ fn now_unix() -> u64 {
 mod tests {
     use super::*;
     use crate::pricing::{PriceResult, PriceSource};
+    use std::sync::Arc;
 
-    #[test]
-    fn round_trip_and_expiration() {
-        let dir = std::env::temp_dir().join(format!("poe-overlay-cache-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-
-        let cache = PriceCache::load(dir.clone());
-        let sample = PriceResult {
-            source: PriceSource::Poe2Scout,
+    fn sample_price(val: f64) -> PriceResult {
+        PriceResult {
+            source: PriceSource::PoeNinja,
             currency: "exalted".into(),
-            min: 120.0,
-            median: 125.0,
-            mean: 126.0,
+            min: val,
+            median: val,
+            mean: val,
             total_listings: 42,
             listings: vec![],
             stack_total: None,
             trade_url: None,
-            mode_used: "bulk".into(),
+            mode_used: "commodity".into(),
             cached: false,
             note: None,
-        };
+        }
+    }
+
+    #[test]
+    fn round_trip_and_expiration() {
+        let dir =
+            std::env::temp_dir().join(format!("poe-overlay-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cache = PriceCache::load(dir.clone());
+        let sample = sample_price(125.0);
         cache.insert("k1".into(), sample.clone(), 60);
         assert_eq!(cache.len(), 1);
         let got = cache.get("k1").unwrap();
         assert!(got.cached);
         assert_eq!(got.median, 125.0);
 
-        // Reload from disk.
         let reloaded = PriceCache::load(dir.clone());
         assert_eq!(reloaded.get("k1").unwrap().median, 125.0);
 
-        // Expired entry returns None.
         cache.insert("expired".into(), sample, 0);
         assert!(cache.get("expired").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_inserts_preserve_valid_latest_disk_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-cache-conc-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cache = Arc::new(PriceCache::load(dir.clone()));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let c = cache.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    c.insert(format!("t{t}-k{i}"), sample_price((t * 10 + i) as f64), 60);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let reloaded = PriceCache::load(dir.clone());
+        assert_eq!(reloaded.len(), 80);
 
         let _ = fs::remove_dir_all(&dir);
     }

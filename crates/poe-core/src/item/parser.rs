@@ -63,11 +63,18 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
         return Err(ParseError::IncompleteHeader);
     }
 
-    let (name, base_type) = match rarity {
-        ItemRarity::Rare | ItemRarity::Unique if title_lines.len() >= 2 => {
-            (Some(title_lines[0].to_string()), title_lines[1].to_string())
+    let (name, base_type, base_type_exact) = match rarity {
+        ItemRarity::Rare | ItemRarity::Unique if title_lines.len() >= 2 => (
+            Some(title_lines[0].to_string()),
+            title_lines[1].to_string(),
+            true,
+        ),
+        ItemRarity::Magic => {
+            let full = title_lines.last().unwrap().to_string();
+            let (resolved_base, exact) = resolve_magic_base_type(&full, &item_class);
+            (Some(full), resolved_base, exact)
         }
-        _ => (None, title_lines.last().unwrap().to_string()),
+        _ => (None, title_lines.last().unwrap().to_string(), true),
     };
 
     let mut item_level: Option<u32> = None;
@@ -285,6 +292,7 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
         kind,
         name,
         base_type,
+        base_type_exact,
         item_level,
         quality,
         stack_size,
@@ -610,6 +618,168 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// Resolve the canonical base type of a Magic item that may have prefix/suffix affixes
+/// in its single title line (e.g. "Sanguine Breach Ring of the Magma" -> ("Breach Ring", true)).
+fn resolve_magic_base_type(full_title: &str, item_class: &str) -> (String, bool) {
+    // Strip trailing suffix `" of ..."` first for cleaner matching.
+    let without_suffix = full_title
+        .split(" of ")
+        .next()
+        .unwrap_or(full_title)
+        .trim();
+
+    // Special canonical pattern for Waystones: e.g. "Overlord's Waystone (Tier 15) of Flames".
+    if item_class.to_ascii_lowercase().contains("waystone")
+        && let Some(idx) = without_suffix.find("Waystone")
+    {
+        return (without_suffix[idx..].trim().to_string(), true);
+    }
+
+    // Match against known PoE 2 base types for the item class (longest match wins).
+    let candidates = known_bases_for_class(item_class);
+    let mut best: Option<&str> = None;
+    for &base in candidates {
+        if let Some(pos) = without_suffix.find(base) {
+            let at_start = pos == 0 || without_suffix.as_bytes()[pos - 1] == b' ';
+            let end = pos + base.len();
+            let at_end = end == without_suffix.len();
+            if at_start && at_end && best.is_none_or(|prev| base.len() > prev.len()) {
+                best = Some(base);
+            }
+        }
+    }
+    if let Some(matched) = best {
+        return (matched.to_string(), true);
+    }
+
+    // Fallback: return suffix-stripped title, marked non-exact so trade2 filters by category
+    // instead of sending an affixed name as an exact `query.type`.
+    (without_suffix.to_string(), false)
+}
+
+fn known_bases_for_class(item_class: &str) -> &'static [&'static str] {
+    match item_class.to_ascii_lowercase().as_str() {
+        "rings" => &[
+            "Iron Ring",
+            "Lazuli Ring",
+            "Ruby Ring",
+            "Sapphire Ring",
+            "Topaz Ring",
+            "Amethyst Ring",
+            "Emerald Ring",
+            "Pearl Ring",
+            "Prismatic Ring",
+            "Gold Ring",
+            "Unset Ring",
+            "Breach Ring",
+            "Dusk Ring",
+            "Gloam Ring",
+            "Tenebrous Ring",
+        ],
+        "amulets" => &[
+            "Crimson Amulet",
+            "Azure Amulet",
+            "Amber Amulet",
+            "Jade Amulet",
+            "Lapis Amulet",
+            "Lunar Amulet",
+            "Bloodstone Amulet",
+            "Stellar Amulet",
+            "Solar Amulet",
+            "Gold Amulet",
+        ],
+        "belts" => &[
+            "Rawhide Belt",
+            "Linen Belt",
+            "Wide Belt",
+            "Long Belt",
+            "Plate Belt",
+            "Ornate Belt",
+            "Mail Belt",
+            "Double Belt",
+            "Heavy Belt",
+            "Utility Belt",
+            "Fine Belt",
+        ],
+        "jewels" => &[
+            "Ruby",
+            "Emerald",
+            "Sapphire",
+            "Time-Lost Ruby",
+            "Time-Lost Emerald",
+            "Time-Lost Sapphire",
+        ],
+        "life flasks" => &[
+            "Lesser Life Flask",
+            "Medium Life Flask",
+            "Greater Life Flask",
+            "Grand Life Flask",
+            "Giant Life Flask",
+            "Colossal Life Flask",
+            "Gargantuan Life Flask",
+            "Transcendent Life Flask",
+            "Ultimate Life Flask",
+        ],
+        "mana flasks" => &[
+            "Lesser Mana Flask",
+            "Medium Mana Flask",
+            "Greater Mana Flask",
+            "Grand Mana Flask",
+            "Giant Mana Flask",
+            "Colossal Mana Flask",
+            "Gargantuan Mana Flask",
+            "Transcendent Mana Flask",
+            "Ultimate Mana Flask",
+        ],
+        "charms" => &[
+            "Thawing Charm",
+            "Staunching Charm",
+            "Antidote Charm",
+            "Dousing Charm",
+            "Grounding Charm",
+            "Stone Charm",
+            "Silver Charm",
+            "Ruby Charm",
+            "Sapphire Charm",
+            "Topaz Charm",
+            "Amethyst Charm",
+            "Golden Charm",
+        ],
+        "quarterstaves" => &[
+            "Wrapped Quarterstaff",
+            "Long Quarterstaff",
+            "Gothic Quarterstaff",
+            "Crackling Quarterstaff",
+            "Crescent Quarterstaff",
+            "Steelpoint Quarterstaff",
+            "Slicing Quarterstaff",
+            "Barrier Quarterstaff",
+            "Hefty Quarterstaff",
+            "Smooth Quarterstaff",
+            "Advanced Long Quarterstaff",
+            "Advanced Gothic Quarterstaff",
+            "Advanced Crackling Quarterstaff",
+            "Advanced Crescent Quarterstaff",
+            "Advanced Barrier Quarterstaff",
+            "Expert Long Quarterstaff",
+            "Expert Gothic Quarterstaff",
+            "Expert Crackling Quarterstaff",
+            "Expert Crescent Quarterstaff",
+            "Expert Slicing Quarterstaff",
+            "Expert Barrier Quarterstaff",
+        ],
+        "tablets" => &[
+            "Precursor Tablet",
+            "Breach Precursor Tablet",
+            "Delirium Precursor Tablet",
+            "Expedition Precursor Tablet",
+            "Ritual Precursor Tablet",
+            "Overseer Precursor Tablet",
+        ],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,6 +936,48 @@ Item Level: 82
         assert_eq!(item.mods[1].tier.as_deref(), Some("T2"));
         assert_eq!(item.mods[1].text, "+38% to Fire Resistance");
         assert_eq!(item.mods[1].values, vec![38.0]);
+    }
+
+    #[test]
+    fn golden_magic_item_with_affixes_resolves_canonical_base() {
+        let raw = r#"Item Class: Rings
+Rarity: Magic
+Sanguine Breach Ring of the Magma
+--------
+Item Level: 82
+--------
++88 to maximum Life
++34% to Fire Resistance"#;
+
+        let item = parse_item(raw).unwrap();
+        assert_eq!(item.rarity, ItemRarity::Magic);
+        assert_eq!(item.name.as_deref(), Some("Sanguine Breach Ring of the Magma"));
+        assert_eq!(item.base_type, "Breach Ring");
+        assert!(item.base_type_exact);
+        assert_eq!(item.mods.len(), 2);
+
+        let raw_waystone = r#"Item Class: Waystones
+Rarity: Magic
+Overlord's Waystone (Tier 15) of Flames
+--------
+Waystone Tier: 15
+--------
+Item Level: 80
+--------
+Monsters deal 25% of Damage as Extra Fire"#;
+        let ws = parse_item(raw_waystone).unwrap();
+        assert_eq!(ws.base_type, "Waystone (Tier 15)");
+        assert!(ws.base_type_exact);
+
+        let raw_unknown = r#"Item Class: Gloves
+Rarity: Magic
+Vigorous Custom Unknown Wraps of Skill
+--------
+Item Level: 75
+--------
++50 to maximum Life"#;
+        let unk = parse_item(raw_unknown).unwrap();
+        assert!(!unk.base_type_exact);
     }
 
     #[test]

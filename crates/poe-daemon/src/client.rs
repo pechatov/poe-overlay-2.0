@@ -5,7 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub async fn send_request(req: &ClientRequest) -> Result<ClientResponse> {
-    let sock_path = Config::control_socket_path();
+    let _runtime = Config::ensure_secure_runtime_dir()?;
+    let sock_path = Config::control_socket_path()?;
     let stream = UnixStream::connect(&sock_path).await.with_context(|| {
         format!(
             "cannot connect to daemon at {} (is `poe-overlay daemon` running?)",

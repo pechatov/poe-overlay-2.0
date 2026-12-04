@@ -7,6 +7,7 @@ use crate::item::ParsedItem;
 use crate::ratelimit::{RateLimitStatus, RateLimiter};
 use anyhow::Result;
 use reqwest::Client;
+use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +62,10 @@ pub struct PriceResult {
 }
 
 pub struct PricingEngine {
-    http: Client,
+    /// HTTP client strictly without cookies — used ONLY for third-party APIs (poe.ninja).
+    public_http: Client,
+    /// HTTP client dedicated to official pathofexile.com endpoints (attaches POESESSID if set).
+    trade2_http: Client,
     config: Config,
     resolved_league: RwLock<Option<String>>,
     rate_limiter: Arc<RateLimiter>,
@@ -72,38 +76,33 @@ pub struct PricingEngine {
 
 impl PricingEngine {
     pub fn new(config: Config) -> Result<Self> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(ua) = reqwest::header::HeaderValue::from_str(&config.user_agent) {
-            headers.insert(reqwest::header::USER_AGENT, ua);
-        }
-        headers.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static("application/json"),
-        );
-        if let Some(sess) = &config.poesessid
-            && !sess.trim().is_empty()
-            && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("POESESSID={sess}"))
-        {
-            headers.insert(reqwest::header::COOKIE, val);
-        }
+        let public_headers = build_public_headers(&config);
+        let trade2_headers = build_trade2_headers(&config);
 
-        let http = Client::builder()
-            .default_headers(headers)
+        let public_http = Client::builder()
+            .default_headers(public_headers)
+            .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
+            .build()?;
+
+        let trade2_http = Client::builder()
+            .default_headers(trade2_headers)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
             .build()?;
 
         let rate_limiter = Arc::new(RateLimiter::new());
         let cache = Arc::new(PriceCache::load(Config::cache_dir()));
-        let ninja = ninja::CommodityPricer::new(http.clone());
+        let ninja = ninja::CommodityPricer::new(public_http.clone());
         let trade2 = trade2::Trade2Pricer::new(
-            http.clone(),
+            trade2_http.clone(),
             rate_limiter.clone(),
             Config::cache_dir(),
             config.cache.stats_ttl_secs,
         );
 
         Ok(Self {
-            http,
+            public_http,
+            trade2_http,
             config,
             resolved_league: RwLock::new(None),
             rate_limiter,
@@ -128,12 +127,18 @@ impl PricingEngine {
         if let Some(cached) = self.resolved_league.read().await.clone() {
             return cached;
         }
-        if let Ok(league) = ninja::discover_active_league_ninja(&self.http).await {
+        if let Ok(league) = ninja::discover_active_league_ninja(&self.public_http).await {
             info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
             *self.resolved_league.write().await = Some(league.clone());
             return league;
         }
-        match trade2::discover_active_league(&self.http, &self.config.realm).await {
+        match trade2::discover_active_league(
+            &self.trade2_http,
+            &self.rate_limiter,
+            &self.config.realm,
+        )
+        .await
+        {
             Ok(league) => {
                 info!(league = %league, "auto-detected active PoE 2 league via trade2");
                 *self.resolved_league.write().await = Some(league.clone());
@@ -202,6 +207,28 @@ impl PricingEngine {
     }
 }
 
+fn build_public_headers(config: &Config) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(ua) = HeaderValue::from_str(&config.user_agent) {
+        headers.insert(USER_AGENT, ua);
+    }
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers
+}
+
+fn build_trade2_headers(config: &Config) -> HeaderMap {
+    let mut headers = build_public_headers(config);
+    if let Some(sess) = &config.poesessid {
+        let trimmed = sess.trim();
+        if !trimmed.is_empty()
+            && let Ok(val) = HeaderValue::from_str(&format!("POESESSID={trimmed}"))
+        {
+            headers.insert(COOKIE, val);
+        }
+    }
+    headers
+}
+
 /// Trim extreme low/high outliers and compute (min, median, mean).
 pub fn summarize_prices(mut values: Vec<f64>) -> (f64, f64, f64) {
     if values.is_empty() {
@@ -209,7 +236,6 @@ pub fn summarize_prices(mut values: Vec<f64>) -> (f64, f64, f64) {
     }
     values.sort_by(f64::total_cmp);
 
-    // Drop potential price-fixing outliers when we have enough listings.
     let slice: &[f64] = if values.len() >= 6 {
         let trim = (values.len() / 6).max(1);
         &values[trim..values.len() - trim]
@@ -244,5 +270,21 @@ mod tests {
         let (min, med, _mean) = summarize_prices(vec![1.0, 10.0, 11.0, 12.0, 12.0, 15.0, 500.0]);
         assert_eq!(min, 10.0);
         assert_eq!(med, 12.0);
+    }
+
+    #[test]
+    fn poesessid_never_attached_to_public_client_headers() {
+        let cfg = Config {
+            poesessid: Some("secret_session_token".into()),
+            ..Config::default()
+        };
+        let public = build_public_headers(&cfg);
+        assert!(public.get(COOKIE).is_none());
+
+        let ggg = build_trade2_headers(&cfg);
+        assert_eq!(
+            ggg.get(COOKIE).and_then(|v| v.to_str().ok()),
+            Some("POESESSID=secret_session_token")
+        );
     }
 }

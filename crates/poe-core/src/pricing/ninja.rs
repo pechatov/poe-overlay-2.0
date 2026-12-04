@@ -11,55 +11,61 @@ use tracing::{debug, info};
 const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
-struct CommodityQuote {
-    divine_value: f64,
-    exalted_value: f64,
-    source: PriceSource,
-    volume: usize,
-    change_7d: Option<f64>,
+pub(crate) struct CommodityQuote {
+    pub(crate) divine_value: f64,
+    pub(crate) exalted_value: f64,
+    pub(crate) source: PriceSource,
+    pub(crate) volume: usize,
+    pub(crate) change_7d: Option<f64>,
 }
 
-#[derive(Default)]
-struct CommoditySnapshot {
-    league: String,
-    fetched_at: Option<Instant>,
-    /// Lowercase item name -> quote.
+#[derive(Debug, Clone)]
+struct CategorySnapshot {
+    fetched_at: Instant,
+    /// Lowercase item name -> quote for this specific `(league, overview_type)`.
     quotes: HashMap<String, CommodityQuote>,
 }
 
-/// Bulk commodity pricer backed by poe.ninja PoE 2 exchange API (with poe2scout fallback).
+/// Bulk commodity pricer backed by poe.ninja PoE 2 exchange API.
+/// Stores snapshots per `(league, overview_type)` so loading Currency never blocks Essences,
+/// and replaces a category's map on refresh so removed quotes do not linger.
 pub struct CommodityPricer {
     http: Client,
-    snapshot: RwLock<CommoditySnapshot>,
+    snapshots: RwLock<HashMap<(String, String), CategorySnapshot>>,
 }
 
 impl CommodityPricer {
     pub fn new(http: Client) -> Self {
         Self {
             http,
-            snapshot: RwLock::new(CommoditySnapshot::default()),
+            snapshots: RwLock::new(HashMap::new()),
         }
     }
 
     pub async fn lookup(&self, item: &ParsedItem, league: &str) -> Result<Option<PriceResult>> {
-        self.ensure_snapshot(league, item.kind).await?;
+        let categories = overview_types_for_kind(item.kind);
+        self.ensure_categories(league, categories).await;
 
         let key = item.base_type.to_ascii_lowercase();
-        let guard = self.snapshot.read().await;
-        let Some(quote) = guard.quotes.get(&key) else {
+        let guard = self.snapshots.read().await;
+        let quote = categories.iter().find_map(|&cat| {
+            guard
+                .get(&(league.to_string(), cat.to_string()))
+                .and_then(|snap| snap.quotes.get(&key))
+                .cloned()
+        });
+        drop(guard);
+
+        let Some(quote) = quote else {
             return Ok(None);
         };
 
-        // Display in Divine Orbs when >= 0.9 div, otherwise in Exalted Orbs.
         let (currency, unit_price, note) = if quote.divine_value >= 0.9 && key != "divine orb" {
             let mut n = format!("≈ {} ex", round2(quote.exalted_value));
             if let Some(chg) = quote.change_7d {
                 n.push_str(&format!("  •  7d {chg:+.1}%"));
             }
             ("divine".to_string(), round2(quote.divine_value), Some(n))
-        } else if key == "divine orb" {
-            let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
-            ("exalted".to_string(), round2(quote.exalted_value), note)
         } else {
             let note = quote.change_7d.map(|chg| format!("7d {chg:+.1}%"));
             ("exalted".to_string(), round2(quote.exalted_value), note)
@@ -81,48 +87,45 @@ impl CommodityPricer {
         }))
     }
 
-    async fn ensure_snapshot(&self, league: &str, kind: ItemKind) -> Result<()> {
-        {
-            let guard = self.snapshot.read().await;
-            if guard.league == league
-                && guard
-                    .fetched_at
-                    .is_some_and(|t| t.elapsed() < SNAPSHOT_TTL)
-                && !guard.quotes.is_empty()
-            {
-                return Ok(());
-            }
-        }
-
-        let ninja_types: &[&str] = match kind {
-            ItemKind::Currency => &["Currency"],
-            ItemKind::RuneOrSoulCore => &["Runes", "SoulCores", "Currency"],
-            ItemKind::Essence => &["Essences", "Currency"],
-            ItemKind::Omen => &["Ritual", "Omens", "Currency"],
-            ItemKind::Catalyst => &["Breach", "Catalysts", "Currency"],
-            ItemKind::DistilledEmotion => &["Delirium", "Currency"],
-            ItemKind::FragmentOrTablet => &["Fragments", "Expedition", "Ultimatum", "Currency"],
-            _ => &["Currency"],
+    async fn ensure_categories(&self, league: &str, categories: &[&str]) {
+        let missing_or_stale: Vec<&str> = {
+            let guard = self.snapshots.read().await;
+            categories
+                .iter()
+                .copied()
+                .filter(|&cat| {
+                    !guard
+                        .get(&(league.to_string(), cat.to_string()))
+                        .is_some_and(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL)
+                })
+                .collect()
         };
 
-        let mut merged: HashMap<String, CommodityQuote> = HashMap::new();
-
-        for &ty in ninja_types {
-            if let Ok(items) = self.fetch_poe_ninja_exchange(league, ty).await {
-                for (name, q) in items {
-                    merged.insert(name, q);
-                }
+        for cat in missing_or_stale {
+            if let Ok(items) = self.fetch_poe_ninja_exchange(league, cat).await {
+                self.replace_category_snapshot(league, cat, items).await;
             }
         }
+    }
 
-        if !merged.is_empty() {
-            let mut guard = self.snapshot.write().await;
-            guard.league = league.to_string();
-            guard.fetched_at = Some(Instant::now());
-            guard.quotes.extend(merged);
+    async fn replace_category_snapshot(
+        &self,
+        league: &str,
+        category: &str,
+        items: Vec<(String, CommodityQuote)>,
+    ) {
+        let mut map = HashMap::with_capacity(items.len());
+        for (name, q) in items {
+            map.insert(name, q);
         }
-
-        Ok(())
+        let mut guard = self.snapshots.write().await;
+        guard.insert(
+            (league.to_string(), category.to_string()),
+            CategorySnapshot {
+                fetched_at: Instant::now(),
+                quotes: map,
+            },
+        );
     }
 
     async fn fetch_poe_ninja_exchange(
@@ -149,15 +152,11 @@ impl CommodityPricer {
             .filter(|&r| r > 0.0)
             .unwrap_or(1.0);
 
-        let mut id_to_name: HashMap<String, String> = body
-            .items
-            .into_iter()
-            .map(|i| (i.id, i.name))
-            .collect();
+        let mut id_to_name: HashMap<String, String> =
+            body.items.into_iter().map(|i| (i.id, i.name)).collect();
 
         let mut out = Vec::new();
 
-        // Include core currencies (Divine Orb, Exalted Orb, Chaos Orb) explicitly.
         if let Some(core) = &body.core {
             for c_item in &core.items {
                 id_to_name
@@ -229,6 +228,19 @@ impl CommodityPricer {
             "loaded poe.ninja exchange snapshot"
         );
         Ok(out)
+    }
+}
+
+fn overview_types_for_kind(kind: ItemKind) -> &'static [&'static str] {
+    match kind {
+        ItemKind::Currency => &["Currency"],
+        ItemKind::RuneOrSoulCore => &["Runes", "SoulCores", "Currency"],
+        ItemKind::Essence => &["Essences", "Currency"],
+        ItemKind::Omen => &["Ritual", "Omens", "Currency"],
+        ItemKind::Catalyst => &["Breach", "Catalysts", "Currency"],
+        ItemKind::DistilledEmotion => &["Delirium", "Currency"],
+        ItemKind::FragmentOrTablet => &["Fragments", "Expedition", "Ultimatum", "Currency"],
+        _ => &["Currency"],
     }
 }
 
@@ -330,4 +342,56 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_quote(ex: f64) -> CommodityQuote {
+        CommodityQuote {
+            divine_value: ex / 500.0,
+            exalted_value: ex,
+            source: PriceSource::PoeNinja,
+            volume: 10,
+            change_7d: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn category_snapshots_are_independent_and_replace_stale_quotes() {
+        let pricer = CommodityPricer::new(Client::new());
+        pricer
+            .replace_category_snapshot(
+                "Runes of Aldur",
+                "Currency",
+                vec![
+                    ("divine orb".into(), dummy_quote(500.0)),
+                    ("removed orb".into(), dummy_quote(10.0)),
+                ],
+            )
+            .await;
+
+        // Essences must still be considered missing even when Currency is fresh.
+        {
+            let guard = pricer.snapshots.read().await;
+            assert!(guard.contains_key(&("Runes of Aldur".into(), "Currency".into())));
+            assert!(!guard.contains_key(&("Runes of Aldur".into(), "Essences".into())));
+        }
+
+        // Refreshing Currency replaces removed quotes instead of retaining them via extend.
+        pricer
+            .replace_category_snapshot(
+                "Runes of Aldur",
+                "Currency",
+                vec![("divine orb".into(), dummy_quote(550.0))],
+            )
+            .await;
+        {
+            let guard = pricer.snapshots.read().await;
+            let snap = &guard[&("Runes of Aldur".into(), "Currency".into())];
+            assert_eq!(snap.quotes["divine orb"].exalted_value, 550.0);
+            assert!(!snap.quotes.contains_key("removed orb"));
+        }
+    }
 }

@@ -77,7 +77,10 @@ pub enum UiCommand {
         opacity: f64,
         auto_hide_secs: u64,
     },
-    Hide,
+    Hide {
+        #[serde(default)]
+        up_to_request_id: u64,
+    },
     Ping,
     Quit,
 }

@@ -1,11 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use poe_core::clipboard::{ClipboardWatcher, read_clipboard_text};
 use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
 use poe_core::ipc::{ClientRequest, ClientResponse, DaemonStatus, UiCommand};
 use poe_core::item::{is_poe_item_text, parse_item};
 use poe_core::pricing::PricingEngine;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,7 +23,12 @@ struct DaemonState {
     pricing: RwLock<Arc<PricingEngine>>,
     clipboard: ClipboardWatcher,
     ui: UiSupervisor,
-    request_counter: AtomicU64,
+    /// Monotonic generation incremented on every new PriceCheck AND on every Hide.
+    /// Any in-flight async work whose `gen != active_gen` is silently discarded.
+    active_gen: AtomicU64,
+    /// Serializes clipboard capture (focus check -> seq -> sendshortcut -> wait -> read)
+    /// so overlapping hotkeys cannot share a single clipboard selection event.
+    capture_lock: Mutex<()>,
     last_trigger: Mutex<Option<Instant>>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
@@ -31,11 +37,12 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     let config = Config::load()?;
     let _ = config.save_default_if_missing();
 
-    let runtime_dir = Config::runtime_dir();
-    fs::create_dir_all(&runtime_dir)?;
+    let _runtime_dir = Config::ensure_secure_runtime_dir()?;
+    let lock_path = Config::daemon_lock_path()?;
+    let _daemon_lock = acquire_exclusive_daemon_lock(&lock_path)?;
 
-    let ctl_path = Config::control_socket_path();
-    let ui_path = Config::ui_socket_path();
+    let ctl_path = Config::control_socket_path()?;
+    let ui_path = Config::ui_socket_path()?;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
 
@@ -66,7 +73,8 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         pricing: RwLock::new(pricing),
         clipboard,
         ui,
-        request_counter: AtomicU64::new(1),
+        active_gen: AtomicU64::new(0),
+        capture_lock: Mutex::new(()),
         last_trigger: Mutex::new(None),
         shutdown_tx,
     });
@@ -99,10 +107,36 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         }
     }
 
-    let _ = state.ui.send(&UiCommand::Quit).await;
+    state.ui.send(&UiCommand::Quit).await;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
+    // `_daemon_lock` is dropped here after sockets are cleaned up.
     Ok(())
+}
+
+/// Acquire a non-blocking exclusive flock on `daemon.lock` so a second daemon cannot
+/// delete or hijack the sockets of an already-running instance.
+fn acquire_exclusive_daemon_lock(lock_path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(lock_path)
+        .with_context(|| format!("failed to open lockfile {}", lock_path.display()))?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!(
+                "another poe-overlay daemon is already running (lock held at {})",
+                lock_path.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("failed to lock {}", lock_path.display()))
+        }
+    }
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
@@ -130,7 +164,14 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
             from_clipboard,
         } => handle_price_check(state, mode, raw_text, from_clipboard).await,
         ClientRequest::Hide => {
-            state.ui.send(&UiCommand::Hide).await;
+            // Invalidate any pending async price-check so a late response cannot reopen the overlay.
+            let hide_gen = state.active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            state
+                .ui
+                .send(&UiCommand::Hide {
+                    up_to_request_id: hide_gen,
+                })
+                .await;
             ClientResponse::Ok {
                 message: Some("hidden".into()),
             }
@@ -208,39 +249,24 @@ async fn handle_price_check(
         *last = Some(Instant::now());
     }
 
-    // Query Hyprland state in parallel (monitors, cursor, active window).
-    let (monitors_res, cursor_res, active_res) = tokio::join!(
-        hypr::get_monitors(),
-        hypr::get_cursor_pos(),
-        hypr::get_active_window()
-    );
-    let monitors = monitors_res.unwrap_or_default();
-    let cursor = cursor_res.ok();
-    let active = active_res.ok();
+    // Reserve a unique monotonic generation for this price check.
+    let req_gen = state.active_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
-    let placement = hypr::compute_placement(
-        &monitors,
-        cursor,
-        active.as_ref(),
-        cfg.overlay.panel_width,
-        cfg.overlay.panel_height,
-        cfg.overlay.offset_x,
-        cfg.overlay.offset_y,
-        cfg.overlay.fallback_corner,
-    )
-    .unwrap_or(OverlayPlacement {
-        monitor_name: String::new(),
-        margin_left: 24,
-        margin_top: 24,
-        is_fallback: true,
-    });
-
-    // Determine item text: explicit text -> manual clipboard -> focus-guarded sendshortcut.
-    let item_text = if let Some(text) = raw_text {
-        text
+    // Serialize clipboard capture + focus verification so overlapping hotkeys cannot share
+    // one clipboard selection event or dispatch Ctrl+C to a window that lost focus.
+    let (item_text, placement) = if let Some(text) = raw_text {
+        let placement = resolve_placement(&cfg, None).await;
+        (text, placement)
     } else if from_clipboard || cfg.clipboard.copy_mode == CopyMode::Manual {
+        let _cap = state.capture_lock.lock().await;
+        if state.active_gen.load(Ordering::SeqCst) != req_gen {
+            return ClientResponse::Ok {
+                message: Some("superseded".into()),
+            };
+        }
+        let placement = resolve_placement(&cfg, None).await;
         match read_clipboard_text().await {
-            Ok(t) => t,
+            Ok(t) => (t, placement),
             Err(e) => {
                 return ClientResponse::Error {
                     message: format!("clipboard read failed: {e}"),
@@ -248,8 +274,23 @@ async fn handle_price_check(
             }
         }
     } else {
-        // Focus guard: ignore hotkey when PoE 2 is not focused.
-        let active_win = active.unwrap_or_default();
+        let _cap = state.capture_lock.lock().await;
+        if state.active_gen.load(Ordering::SeqCst) != req_gen {
+            return ClientResponse::Ok {
+                message: Some("superseded".into()),
+            };
+        }
+
+        // Re-read activewindow right before sending Ctrl+C and bind sendshortcut to its address.
+        let active_win = match hypr::get_active_window().await {
+            Ok(w) => w,
+            Err(e) => {
+                return ClientResponse::Error {
+                    message: format!("failed to query active window: {e}"),
+                };
+            }
+        };
+
         if !cfg.ignore_focus_guard
             && !hypr::is_game_focused(&active_win, &cfg.game_window_classes)
         {
@@ -262,17 +303,17 @@ async fn handle_price_check(
             };
         }
 
-        let seq_before = state.clipboard.current_seq();
-        let target_class = if !active_win.class.is_empty() {
-            active_win.class.as_str()
-        } else {
-            cfg.game_window_classes
-                .first()
-                .map(String::as_str)
-                .unwrap_or("steam_app_2694490")
-        };
+        let target_address = active_win.address.clone();
+        if target_address.is_empty() {
+            return ClientResponse::Ok {
+                message: Some("ignored (active window has no address)".into()),
+            };
+        }
 
-        if let Err(e) = hypr::send_copy_shortcut(target_class).await {
+        let placement = resolve_placement(&cfg, Some(&active_win)).await;
+        let seq_before = state.clipboard.current_seq();
+
+        if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
             return ClientResponse::Error {
                 message: format!("sendshortcut failed: {e}"),
             };
@@ -283,6 +324,26 @@ async fn handle_price_check(
             .wait_for_change(seq_before, Duration::from_millis(cfg.clipboard.copy_timeout_ms))
             .await;
 
+        // Abort if focus moved away from the verified window or a Hide/newer check intervened.
+        if state.active_gen.load(Ordering::SeqCst) != req_gen {
+            return ClientResponse::Ok {
+                message: Some("cancelled".into()),
+            };
+        }
+        if !cfg.ignore_focus_guard
+            && let Ok(now_active) = hypr::get_active_window().await
+            && now_active.address != target_address
+        {
+            debug!(
+                expected = %target_address,
+                actual = %now_active.address,
+                "cancelling price-check: target window lost focus during copy"
+            );
+            return ClientResponse::Ok {
+                message: Some("cancelled (focus changed)".into()),
+            };
+        }
+
         if !changed && !cfg.clipboard.fallback_to_existing_item {
             debug!("no fresh clipboard event after sendshortcut (cursor probably not over item)");
             return ClientResponse::Ok {
@@ -291,7 +352,7 @@ async fn handle_price_check(
         }
 
         match read_clipboard_text().await {
-            Ok(t) => t,
+            Ok(t) => (t, placement),
             Err(e) => {
                 return ClientResponse::Error {
                     message: format!("clipboard read failed: {e}"),
@@ -299,6 +360,12 @@ async fn handle_price_check(
             }
         }
     };
+
+    if state.active_gen.load(Ordering::SeqCst) != req_gen {
+        return ClientResponse::Ok {
+            message: Some("cancelled".into()),
+        };
+    }
 
     if !is_poe_item_text(&item_text) {
         return ClientResponse::Ok {
@@ -315,16 +382,22 @@ async fn handle_price_check(
         }
     };
 
-    let req_id = state.request_counter.fetch_add(1, Ordering::SeqCst);
     let pricing = state.pricing.read().await.clone();
     let league = pricing.active_league().await;
 
-    // Ensure overlay UI is connected before pushing ShowLoading.
+    // Ensure overlay UI is connected before pushing ShowLoading, then re-verify generation.
     state.ui.ensure_running().await;
+    if state.active_gen.load(Ordering::SeqCst) != req_gen {
+        debug!(req_gen, "dropping ShowLoading after Hide/newer request");
+        return ClientResponse::Ok {
+            message: Some("cancelled".into()),
+        };
+    }
+
     state
         .ui
         .send(&UiCommand::ShowLoading {
-            request_id: req_id,
+            request_id: req_gen,
             item: item.clone(),
             placement: placement.clone(),
             league,
@@ -335,20 +408,19 @@ async fn handle_price_check(
 
     let title_for_resp = item.display_title();
 
-    // Run network pricing asynchronously so the CLI hotkey returns immediately (<10ms).
+    // Run network pricing asynchronously so the CLI hotkey returns immediately.
     let st = state.clone();
     tokio::spawn(async move {
         match pricing.price_item(&item, mode).await {
             Ok(price) => {
-                let latest = st.request_counter.load(Ordering::SeqCst).saturating_sub(1);
-                if req_id < latest {
-                    debug!(req_id, latest, "dropping stale price response");
+                if st.active_gen.load(Ordering::SeqCst) != req_gen {
+                    debug!(req_gen, "dropping stale ShowPrice response");
                     return;
                 }
                 let rl = pricing.rate_limit_status();
                 st.ui
                     .send(&UiCommand::ShowPrice {
-                        request_id: req_id,
+                        request_id: req_gen,
                         item,
                         price,
                         placement,
@@ -360,9 +432,13 @@ async fn handle_price_check(
             }
             Err(e) => {
                 warn!(error = %e, item = %item.base_type, "price lookup failed");
+                if st.active_gen.load(Ordering::SeqCst) != req_gen {
+                    debug!(req_gen, "dropping stale ShowError response");
+                    return;
+                }
                 st.ui
                     .send(&UiCommand::ShowError {
-                        request_id: req_id,
+                        request_id: req_gen,
                         title: item.display_title(),
                         message: e.to_string(),
                         placement,
@@ -379,12 +455,50 @@ async fn handle_price_check(
     }
 }
 
+async fn resolve_placement(
+    cfg: &Config,
+    known_active: Option<&hypr::ActiveWindow>,
+) -> OverlayPlacement {
+    let (monitors_res, cursor_res) = tokio::join!(hypr::get_monitors(), hypr::get_cursor_pos());
+    let monitors = monitors_res.unwrap_or_default();
+    let cursor = cursor_res.ok();
+    let fetched_active = if known_active.is_none() {
+        hypr::get_active_window().await.ok()
+    } else {
+        None
+    };
+    let active_ref = known_active.or(fetched_active.as_ref());
+
+    hypr::compute_placement(
+        &monitors,
+        cursor,
+        active_ref,
+        cfg.overlay.panel_width,
+        cfg.overlay.panel_height,
+        cfg.overlay.offset_x,
+        cfg.overlay.offset_y,
+        cfg.overlay.fallback_corner,
+    )
+    .unwrap_or(OverlayPlacement {
+        monitor_name: String::new(),
+        margin_left: 24,
+        margin_top: 24,
+        is_fallback: true,
+    })
+}
+
+struct UiConn {
+    id: u64,
+    tx: mpsc::UnboundedSender<String>,
+}
+
 /// Manages the separate `poe-overlay-ui` process and its JSON-lines Unix socket channel.
 #[derive(Clone)]
 struct UiSupervisor {
     ui_sock_path: PathBuf,
     renderer: String,
-    tx: Arc<RwLock<Option<mpsc::UnboundedSender<String>>>>,
+    conn_seq: Arc<AtomicU64>,
+    active_conn: Arc<RwLock<Option<UiConn>>>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
@@ -393,23 +507,29 @@ impl UiSupervisor {
         Self {
             ui_sock_path,
             renderer,
-            tx: Arc::new(RwLock::new(None)),
+            conn_seq: Arc::new(AtomicU64::new(1)),
+            active_conn: Arc::new(RwLock::new(None)),
             child: Arc::new(Mutex::new(None)),
         }
     }
 
     fn spawn_accept_loop(&self, listener: UnixListener) {
-        let tx_slot = self.tx.clone();
+        let conn_slot = self.active_conn.clone();
+        let conn_seq = self.conn_seq.clone();
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
-                        info!("poe-overlay-ui connected");
+                        let conn_id = conn_seq.fetch_add(1, Ordering::SeqCst);
+                        info!(conn_id, "poe-overlay-ui connected");
                         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
-                        *tx_slot.write().await = Some(cmd_tx);
+                        *conn_slot.write().await = Some(UiConn {
+                            id: conn_id,
+                            tx: cmd_tx,
+                        });
 
                         let (reader, mut writer) = stream.into_split();
-                        let tx_slot_cleanup = tx_slot.clone();
+                        let cleanup_slot = conn_slot.clone();
 
                         tokio::spawn(async move {
                             let mut read_lines = BufReader::new(reader).lines();
@@ -418,24 +538,23 @@ impl UiSupervisor {
                                     maybe_cmd = cmd_rx.recv() => {
                                         let Some(line) = maybe_cmd else { break };
                                         if let Err(e) = writer.write_all(line.as_bytes()).await {
-                                            warn!(error = %e, "failed writing to poe-overlay-ui");
+                                            warn!(conn_id, error = %e, "failed writing to poe-overlay-ui");
                                             break;
                                         }
                                     }
                                     read_res = read_lines.next_line() => {
                                         match read_res {
-                                            Ok(Some(msg)) => debug!(msg = %msg, "message from UI"),
+                                            Ok(Some(msg)) => debug!(conn_id, msg = %msg, "message from UI"),
                                             Ok(None) | Err(_) => break,
                                         }
                                     }
                                 }
                             }
-                            info!("poe-overlay-ui disconnected");
-                            let mut slot = tx_slot_cleanup.write().await;
-                            // Clear slot if it still points to this disconnected channel.
-                            if slot.as_ref().is_some_and(|s| s.is_closed()) {
-                                *slot = None;
-                            } else {
+                            info!(conn_id, "poe-overlay-ui disconnected");
+                            let mut slot = cleanup_slot.write().await;
+                            // Clear slot ONLY if it still holds this connection's ID, so an older
+                            // disconnecting UI never wipes out a newer UI connection.
+                            if slot.as_ref().is_some_and(|c| c.id == conn_id) {
                                 *slot = None;
                             }
                         });
@@ -450,11 +569,11 @@ impl UiSupervisor {
     }
 
     async fn is_connected(&self) -> bool {
-        self.tx
+        self.active_conn
             .read()
             .await
             .as_ref()
-            .is_some_and(|s| !s.is_closed())
+            .is_some_and(|c| !c.tx.is_closed())
     }
 
     async fn ensure_running(&self) {
@@ -463,7 +582,6 @@ impl UiSupervisor {
         }
 
         let mut child_guard = self.child.lock().await;
-        // Reap exited child if any.
         if let Some(child) = child_guard.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -471,7 +589,6 @@ impl UiSupervisor {
                     *child_guard = None;
                 }
                 Ok(None) => {
-                    // Process is alive and likely still connecting; wait briefly.
                     drop(child_guard);
                     self.wait_until_connected(Duration::from_millis(1200)).await;
                     return;
@@ -526,9 +643,9 @@ impl UiSupervisor {
         };
         line.push('\n');
 
-        let guard = self.tx.read().await;
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(line);
+        let guard = self.active_conn.read().await;
+        if let Some(conn) = guard.as_ref() {
+            let _ = conn.tx.send(line);
         }
     }
 }
@@ -543,4 +660,26 @@ fn find_ui_binary() -> PathBuf {
         }
     }
     Path::new("poe-overlay-ui").to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_daemon_lock_blocks_second_instance() {
+        let dir = std::env::temp_dir().join(format!("poe-overlay-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("daemon.lock");
+
+        let first = acquire_exclusive_daemon_lock(&lock_path).unwrap();
+        assert!(acquire_exclusive_daemon_lock(&lock_path).is_err());
+
+        drop(first);
+        let second = acquire_exclusive_daemon_lock(&lock_path);
+        assert!(second.is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

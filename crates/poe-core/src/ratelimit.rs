@@ -106,6 +106,13 @@ struct LiveBucketTarget {
     bucket: Arc<Bucket>,
 }
 
+#[derive(Debug)]
+struct ActiveDispatched {
+    route: String,
+    http_timeout: Duration,
+    live: Arc<Mutex<LiveBucketTarget>>,
+}
+
 #[derive(Debug, Default)]
 struct BucketState {
     rules: Vec<TrackedRule>,
@@ -115,18 +122,61 @@ struct BucketState {
     /// Subset of `in_flight` already handed to the network; persisted as pending hits so a crash
     /// before their responses cannot free their slots after a restart.
     dispatched_in_flight: u32,
-    /// Live handles for every dispatched permit currently accounted in this bucket, keyed by
-    /// monotonic permit ID -> `(route, live_target)`. On a policy switch (`P -> Q`), all active
+    /// Live handles and per-request HTTP timeouts for every dispatched permit currently accounted
+    /// in this bucket, keyed by monotonic permit ID. On a policy switch (`P -> Q`), all active
     /// dispatched permits of the switching route are migrated directly to `policy:Q` so their
-    /// `in_flight` / `dispatched_in_flight` reservations, disk crash markers, and `Drop` timeout
-    /// accounting stay on `policy:Q` until they actually settle.
-    active_dispatched: HashMap<u64, (String, Arc<Mutex<LiveBucketTarget>>)>,
+    /// `in_flight` / `dispatched_in_flight` reservations, per-permit HTTP timeout deadlines, and
+    /// `Drop` timeout accounting stay on `policy:Q` until they actually settle.
+    active_dispatched: HashMap<u64, ActiveDispatched>,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
     last_acquired: Option<Instant>,
     /// Set when a 429 / Retry-After occurs so only one probe runs until headers confirm recovery.
     recovering_from_backoff: bool,
     /// Server `X-Rate-Limit-Policy` last reported for this route; routes sharing a policy share quota.
     policy: Option<String>,
+}
+
+impl BucketState {
+    /// Per-permit HTTP timeouts for every dispatched request currently in this bucket (plus an
+    /// optional timeout for a permit mid-`mark_dispatched` and an optional external probe timeout).
+    fn pending_dispatched_timeouts(
+        &self,
+        extra_timeout: Option<Duration>,
+        probe_timeout: Option<Duration>,
+    ) -> Vec<Duration> {
+        let mut out: Vec<Duration> = self
+            .active_dispatched
+            .values()
+            .map(|a| a.http_timeout)
+            .collect();
+        let fallback = extra_timeout.unwrap_or(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS));
+        while out.len() < self.dispatched_in_flight as usize {
+            out.push(fallback);
+        }
+        if let Some(pt) = probe_timeout {
+            out.push(pt);
+        }
+        out
+    }
+
+    fn cold_inflight_pause(&self, extra_timeout: Option<Duration>) -> Option<Duration> {
+        if !self.rules.is_empty() || self.dispatched_in_flight == 0 {
+            return None;
+        }
+        let max_timeout = self
+            .pending_dispatched_timeouts(extra_timeout, None)
+            .into_iter()
+            .max()
+            .unwrap_or(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS));
+        Some(
+            max_timeout
+                .saturating_add(Duration::from_secs(COLD_POST_TIMEOUT_MARGIN_SECS))
+                .clamp(
+                    Duration::from_secs(COLD_POST_TIMEOUT_MARGIN_SECS),
+                    Duration::from_secs(MAX_SERVER_DURATION_SECS),
+                ),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -202,15 +252,6 @@ impl Registry {
             self.http_timeout_secs
                 .load(Ordering::SeqCst)
                 .min(MAX_SERVER_DURATION_SECS),
-        )
-    }
-
-    fn cold_dispatch_pause(&self) -> Duration {
-        Duration::from_secs(
-            self.http_timeout_secs
-                .load(Ordering::SeqCst)
-                .saturating_add(COLD_POST_TIMEOUT_MARGIN_SECS)
-                .clamp(COLD_POST_TIMEOUT_MARGIN_SECS, MAX_SERVER_DURATION_SECS),
         )
     }
 
@@ -350,8 +391,8 @@ impl Registry {
         &self,
         origin_key: &str,
         persister: &DeadlinePersister,
-        active: bool,
-    ) {
+        probe_timeout: Option<Duration>,
+    ) -> std::io::Result<()> {
         let other_buckets: Vec<(String, Arc<Bucket>)> = {
             let guard = self.buckets.lock().unwrap();
             guard
@@ -361,34 +402,43 @@ impl Registry {
                 .collect()
         };
         let now = Instant::now();
-        let http_timeout = self.http_timeout();
         for (key, bucket) in other_buckets {
             let st = bucket.state.lock().unwrap();
             if st.rules.is_empty() {
                 continue;
             }
             for tracked in &st.rules {
-                let rem = active
-                    .then(|| {
+                let rem = probe_timeout
+                    .and_then(|pt| {
                         let mut projected = tracked.clone();
-                        let exp = now
-                            + Duration::from_secs(tracked.rule.period_secs)
-                                .saturating_add(http_timeout)
-                                .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
-                        projected
-                            .unconfirmed_expiries
-                            .extend(std::iter::repeat_n(exp, st.in_flight as usize + 1));
+                        let period = Duration::from_secs(tracked.rule.period_secs);
+                        let timeouts = st.pending_dispatched_timeouts(None, Some(pt));
+                        for t in timeouts {
+                            let exp = now
+                                + period
+                                    .saturating_add(t)
+                                    .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
+                            projected.unconfirmed_expiries.push(exp);
+                        }
+                        // Also include any undispatched in_flight slots conservatively.
+                        let undispatched = st.in_flight.saturating_sub(st.dispatched_in_flight);
+                        if undispatched > 0 {
+                            let exp = now + period;
+                            projected
+                                .unconfirmed_expiries
+                                .extend(std::iter::repeat_n(exp, undispatched as usize));
+                        }
                         exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
-                    })
-                    .flatten();
+                    });
                 persister.replace_deadline(
                     &key,
                     &format!("{}_probe_inflight", rule_scope_key(&tracked.rule)),
                     rem,
-                );
+                )?;
             }
-            persister.record_bucket_rules_with(&key, &st, if active { 1 } else { 0 });
+            persister.record_bucket_rules_with(&key, &st, probe_timeout)?;
         }
+        Ok(())
     }
 
     fn end_probe(&self) {
@@ -471,13 +521,11 @@ impl Registry {
                     .insert(route.to_string(), policy.to_string());
                 if let Some(p) = persister {
                     let now = Instant::now();
-                    let http_timeout = self.http_timeout();
-                    let cold_pause = self.cold_dispatch_pause();
-                    let route_inflight = compute_inflight_deadlines(&route_st, now, http_timeout);
-                    let route_cold = cold_inflight_pause_for(&route_st, cold_pause);
-                    let policy_inflight = compute_inflight_deadlines(&st, now, http_timeout);
-                    let policy_cold = cold_inflight_pause_for(&st, cold_pause);
-                    p.commit_policy_switch_snapshot(
+                    let route_inflight = compute_inflight_deadlines(&route_st, now, None);
+                    let route_cold = route_st.cold_inflight_pause(None);
+                    let policy_inflight = compute_inflight_deadlines(&st, now, None);
+                    let policy_cold = st.cold_inflight_pause(None);
+                    let _ = p.commit_policy_switch_snapshot(
                         route,
                         &route_st,
                         &route_inflight,
@@ -502,26 +550,24 @@ impl Registry {
                     apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
                 if let Some(p) = persister {
                     let now = Instant::now();
-                    let http_timeout = self.http_timeout();
-                    let cold_pause = self.cold_dispatch_pause();
-                    let route_inflight = compute_inflight_deadlines(&route_st, now, http_timeout);
-                    let route_cold = cold_inflight_pause_for(&route_st, cold_pause);
-                    p.commit_bucket_snapshot(
+                    let route_inflight = compute_inflight_deadlines(&route_st, now, None);
+                    let route_cold = route_st.cold_inflight_pause(None);
+                    let _ = p.commit_bucket_snapshot(
                         route,
                         &route_st,
-                        0,
+                        None,
                         &route_deadlines,
                         &route_inflight,
                         route_cold,
                         global_backoff,
                         None,
                     );
-                    let policy_inflight = compute_inflight_deadlines(&st, now, http_timeout);
-                    let policy_cold = cold_inflight_pause_for(&st, cold_pause);
-                    p.commit_bucket_snapshot(
+                    let policy_inflight = compute_inflight_deadlines(&st, now, None);
+                    let policy_cold = st.cold_inflight_pause(None);
+                    let _ = p.commit_bucket_snapshot(
                         &policy_key,
                         &st,
-                        0,
+                        None,
                         &policy_deadlines,
                         &policy_inflight,
                         policy_cold,
@@ -585,26 +631,26 @@ impl Registry {
             }
 
             // Migrate every remaining already-dispatched permit of `route` from `old_key` to
-            // `new_key` so its in-flight reservation, disk crash-protection, and timeout `Drop`
-            // accounting all stay on `policy:Q` until it settles.
+            // `new_key` so its in-flight reservation, per-permit HTTP timeout crash-protection,
+            // and timeout `Drop` accounting all stay on `policy:Q` until it settles.
             let migrated_ids: Vec<u64> = old_st
                 .active_dispatched
                 .iter()
-                .filter(|(_, (r, _))| r == route)
+                .filter(|(_, a)| a.route == route)
                 .map(|(&id, _)| id)
                 .collect();
             for id in migrated_ids {
-                if let Some((r, live)) = old_st.active_dispatched.remove(&id) {
+                if let Some(active) = old_st.active_dispatched.remove(&id) {
                     old_st.in_flight = old_st.in_flight.saturating_sub(1);
                     old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
                     {
-                        let mut target = live.lock().unwrap();
+                        let mut target = active.live.lock().unwrap();
                         target.key = new_key.clone();
                         target.bucket = new_bucket.clone();
                     }
                     new_st.in_flight = new_st.in_flight.saturating_add(1);
                     new_st.dispatched_in_flight = new_st.dispatched_in_flight.saturating_add(1);
-                    new_st.active_dispatched.insert(id, (r, live));
+                    new_st.active_dispatched.insert(id, active);
                 }
             }
 
@@ -627,13 +673,11 @@ impl Registry {
 
             if let Some(p) = persister {
                 let now = Instant::now();
-                let http_timeout = self.http_timeout();
-                let cold_pause = self.cold_dispatch_pause();
-                let old_inflight = compute_inflight_deadlines(&old_st, now, http_timeout);
-                let old_cold = cold_inflight_pause_for(&old_st, cold_pause);
-                let new_inflight = compute_inflight_deadlines(&new_st, now, http_timeout);
-                let new_cold = cold_inflight_pause_for(&new_st, cold_pause);
-                p.commit_policy_switch_snapshot(
+                let old_inflight = compute_inflight_deadlines(&old_st, now, None);
+                let old_cold = old_st.cold_inflight_pause(None);
+                let new_inflight = compute_inflight_deadlines(&new_st, now, None);
+                let new_cold = new_st.cold_inflight_pause(None);
+                let _ = p.commit_policy_switch_snapshot(
                     old_key,
                     &old_st,
                     &old_inflight,
@@ -838,10 +882,25 @@ fn propagate_unconfirmed(
     }
 }
 
+/// Outcome of `RateLimitPermit::mark_dispatched_checked`.
+#[derive(Debug)]
+pub enum DispatchStatus {
+    /// Permit is dispatched and its crash-recovery snapshot is persisted; safe to send HTTP request.
+    Ready,
+    /// Reservation was invalidated before dispatch (API pause, policy switch, quota exhausted);
+    /// caller should release this permit and acquire a fresh one.
+    Retry,
+    /// Persisting the crash-recovery snapshot to disk failed; caller MUST NOT send the HTTP request.
+    PersistFailed(std::io::Error),
+}
+
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
     id: u64,
     route: String,
+    /// HTTP timeout of the specific `reqwest::Client` that will execute this request, fixed at
+    /// permit acquisition so a concurrent config reload cannot shrink its persisted crash deadline.
+    http_timeout: Duration,
     /// Live target bucket (`(key, bucket)`); updated atomically if `route` switches policy while
     /// this dispatched permit is still in flight.
     live: Arc<Mutex<LiveBucketTarget>>,
@@ -887,7 +946,7 @@ fn quota_allows_this_permit(st: &BucketState, now: Instant) -> bool {
 fn compute_inflight_deadlines(
     st: &BucketState,
     now: Instant,
-    http_timeout: Duration,
+    extra_timeout: Option<Duration>,
 ) -> Vec<(String, Option<Duration>)> {
     st.rules
         .iter()
@@ -896,25 +955,29 @@ fn compute_inflight_deadlines(
             let rem = (st.in_flight > 0)
                 .then(|| {
                     let mut projected = tracked.clone();
-                    // GGG may accept an in-flight request anywhere up to `http_timeout` after
-                    // local dispatch, so its server-side window can run until `now + http_timeout + period`.
-                    let exp = now
-                        + Duration::from_secs(tracked.rule.period_secs)
-                            .saturating_add(http_timeout)
-                            .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
-                    projected
-                        .unconfirmed_expiries
-                        .extend(std::iter::repeat_n(exp, st.in_flight as usize));
+                    let period = Duration::from_secs(tracked.rule.period_secs);
+                    // GGG may accept each dispatched request anywhere up to THAT request's own
+                    // `http_timeout`, so its server-side window can run until `now + http_timeout + period`.
+                    for t in st.pending_dispatched_timeouts(extra_timeout, None) {
+                        let exp = now
+                            + period
+                                .saturating_add(t)
+                                .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
+                        projected.unconfirmed_expiries.push(exp);
+                    }
+                    let undispatched = st.in_flight.saturating_sub(st.dispatched_in_flight);
+                    if undispatched > 0 {
+                        let exp = now + period;
+                        projected
+                            .unconfirmed_expiries
+                            .extend(std::iter::repeat_n(exp, undispatched as usize));
+                    }
                     exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
                 })
                 .flatten();
             (key, rem)
         })
         .collect()
-}
-
-fn cold_inflight_pause_for(st: &BucketState, pause: Duration) -> Option<Duration> {
-    (st.rules.is_empty() && st.dispatched_in_flight > 0).then_some(pause)
 }
 
 impl RateLimitPermit {
@@ -929,9 +992,12 @@ impl RateLimitPermit {
     /// Returns `false` (leaving the permit undispatched, so dropping it consumes no quota) when
     /// an API-wide pause, shutdown, or a concurrent response exhausting this bucket's quota
     /// invalidated the reservation before dispatch.
-    pub fn mark_dispatched(&mut self) -> bool {
-        // Before `mark_dispatched()` succeeds, this permit is not in `active_dispatched`, so its
-        // target bucket cannot be migrated yet.
+    /// Mark that the HTTP request has been handed to the network layer, returning `DispatchStatus`
+    /// so callers distinguish retryable quota/pause races (`Retry`) from disk persistence failures
+    /// (`PersistFailed`, where the HTTP request MUST NOT be sent).
+    pub fn mark_dispatched_checked(&mut self) -> DispatchStatus {
+        // Before `mark_dispatched_checked()` succeeds, this permit is not in `active_dispatched`,
+        // so its target bucket cannot be migrated yet.
         let (bucket_key, bucket) = self.current_bucket();
         {
             let mut st = bucket.state.lock().unwrap();
@@ -941,29 +1007,51 @@ impl RateLimitPermit {
                 || self.registry.key_for_route(&self.route) != bucket_key
                 || !quota_allows_this_permit(&st, now)
             {
-                return false;
+                return DispatchStatus::Retry;
             }
             st.dispatched_in_flight += 1;
             if let Some(persister) = self.persister.as_ref() {
-                let inflight = compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                persister.commit_bucket_snapshot(
+                let inflight = compute_inflight_deadlines(&st, now, Some(self.http_timeout));
+                let cold = st.cold_inflight_pause(Some(self.http_timeout));
+                if let Err(e) = persister.commit_bucket_snapshot(
                     &bucket_key,
                     &st,
-                    0,
+                    Some(self.http_timeout),
                     &[],
                     &inflight,
                     cold,
                     None,
                     None,
-                );
+                ) {
+                    st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                    return DispatchStatus::PersistFailed(e);
+                }
             }
         }
         if self.probe
             && let Some(persister) = self.persister.as_ref()
+            && let Err(e) =
+                self.registry
+                    .sync_probe_deadlines(&bucket_key, persister, Some(self.http_timeout))
         {
-            self.registry
-                .sync_probe_deadlines(&bucket_key, persister, true);
+            let mut st = bucket.state.lock().unwrap();
+            let now = Instant::now();
+            st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+            let inflight = compute_inflight_deadlines(&st, now, None);
+            let cold = st.cold_inflight_pause(None);
+            let _ = persister.commit_bucket_snapshot(
+                &bucket_key,
+                &st,
+                None,
+                &[],
+                &inflight,
+                cold,
+                None,
+                None,
+            );
+            drop(st);
+            let _ = self.registry.sync_probe_deadlines(&bucket_key, persister, None);
+            return DispatchStatus::PersistFailed(e);
         }
         // Final re-check under the bucket lock AFTER disk writes (which may have yielded while
         // another response arrived and exhausted a window or switched this route's policy).
@@ -977,13 +1065,12 @@ impl RateLimitPermit {
             {
                 st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
                 if let Some(persister) = self.persister.as_ref() {
-                    let inflight =
-                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                    persister.commit_bucket_snapshot(
+                    let inflight = compute_inflight_deadlines(&st, now, None);
+                    let cold = st.cold_inflight_pause(None);
+                    let _ = persister.commit_bucket_snapshot(
                         &bucket_key,
                         &st,
-                        0,
+                        None,
                         &[],
                         &inflight,
                         cold,
@@ -992,19 +1079,31 @@ impl RateLimitPermit {
                     );
                     drop(st);
                     if self.probe {
-                        self.registry
-                            .sync_probe_deadlines(&bucket_key, persister, false);
+                        let _ = self
+                            .registry
+                            .sync_probe_deadlines(&bucket_key, persister, None);
                     }
                 }
-                return false;
+                return DispatchStatus::Retry;
             }
             // Register as an active dispatched permit right as dispatch commits so any subsequent
-            // policy switch migrates this permit cleanly to the new policy bucket.
-            st.active_dispatched
-                .insert(self.id, (self.route.clone(), self.live.clone()));
+            // policy switch migrates this permit cleanly with its exact `http_timeout`.
+            st.active_dispatched.insert(
+                self.id,
+                ActiveDispatched {
+                    route: self.route.clone(),
+                    http_timeout: self.http_timeout,
+                    live: self.live.clone(),
+                },
+            );
         }
         self.dispatched = true;
-        true
+        DispatchStatus::Ready
+    }
+
+    /// Convenience boolean wrapper around `mark_dispatched_checked`.
+    pub fn mark_dispatched(&mut self) -> bool {
+        matches!(self.mark_dispatched_checked(), DispatchStatus::Ready)
     }
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
@@ -1063,15 +1162,14 @@ impl RateLimitPermit {
                 apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
             if let Some(persister) = self.persister.as_ref() {
                 let now = Instant::now();
-                let inflight =
-                    compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
+                let inflight = compute_inflight_deadlines(&st, now, None);
+                let cold = st.cold_inflight_pause(None);
                 // Atomically clear any cold-dispatch marker and publish newly learned rules,
                 // deadlines, and any global Retry-After pause in a single disk snapshot.
-                persister.commit_bucket_snapshot(
+                let _ = persister.commit_bucket_snapshot(
                     &cur_key,
                     &st,
-                    0,
+                    None,
                     &server_deadlines,
                     &inflight,
                     cold,
@@ -1099,8 +1197,9 @@ impl RateLimitPermit {
                     .charge_unattributed_probe(&origin_key, self.persister.as_deref());
             }
             if let Some(persister) = self.persister.as_ref() {
-                self.registry
-                    .sync_probe_deadlines(&origin_key, persister, false);
+                let _ = self
+                    .registry
+                    .sync_probe_deadlines(&origin_key, persister, None);
             }
             self.registry.end_probe();
         }
@@ -1165,13 +1264,12 @@ impl Drop for RateLimitPermit {
                 }
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
-                    let inflight =
-                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                    persister.commit_bucket_snapshot(
+                    let inflight = compute_inflight_deadlines(&st, now, None);
+                    let cold = st.cold_inflight_pause(None);
+                    let _ = persister.commit_bucket_snapshot(
                         &key,
                         &st,
-                        0,
+                        None,
                         &persisted_deadlines,
                         &inflight,
                         cold,
@@ -1194,8 +1292,7 @@ impl Drop for RateLimitPermit {
                         .charge_unattributed_probe(&cur_key, self.persister.as_deref());
                 }
                 if let Some(persister) = self.persister.as_ref() {
-                    self.registry
-                        .sync_probe_deadlines(&cur_key, persister, false);
+                    let _ = self.registry.sync_probe_deadlines(&cur_key, persister, None);
                 }
                 self.registry.end_probe();
             }
@@ -1329,9 +1426,6 @@ struct DeadlinePersister {
     lock: Mutex<HashMap<String, u64>>,
     route_policies: Mutex<HashMap<String, String>>,
     bucket_rules: Mutex<HashMap<String, Vec<PersistedRule>>>,
-    /// HTTP timeout (seconds) added to persisted in-flight window expiries (`http_timeout + period`)
-    /// so a request accepted late by GGG cannot appear expired after a crash/restart.
-    http_timeout_secs: AtomicU64,
 }
 
 impl DeadlinePersister {
@@ -1363,7 +1457,6 @@ impl DeadlinePersister {
                 lock: Mutex::new(active_ms),
                 route_policies: Mutex::new(route_policies.clone()),
                 bucket_rules: Mutex::new(bucket_rules.clone()),
-                http_timeout_secs: AtomicU64::new(DEFAULT_HTTP_TIMEOUT_SECS),
             },
             LoadedLimiterState {
                 deadlines: restored,
@@ -1378,7 +1471,7 @@ impl DeadlinePersister {
         deadlines: &HashMap<String, u64>,
         route_policies: &HashMap<String, String>,
         bucket_rules: &HashMap<String, Vec<PersistedRule>>,
-    ) {
+    ) -> std::io::Result<()> {
         let snapshot = PersistedDeadlinesFile {
             deadlines_unix_ms: deadlines.clone(),
             route_policies: route_policies.clone(),
@@ -1386,28 +1479,15 @@ impl DeadlinePersister {
         };
         if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
             warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
+            return Err(e);
         }
+        Ok(())
     }
 
-    fn write_snapshot(&self, deadlines: &HashMap<String, u64>) {
+    fn write_snapshot(&self, deadlines: &HashMap<String, u64>) -> std::io::Result<()> {
         let route_policies = self.route_policies.lock().unwrap_or_else(|e| e.into_inner());
         let bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_snapshot_locked(deadlines, &route_policies, &bucket_rules);
-    }
-
-    fn set_http_timeout(&self, http_timeout: Duration) {
-        let secs = http_timeout
-            .as_secs()
-            .saturating_add(u64::from(http_timeout.subsec_nanos() > 0))
-            .min(MAX_SERVER_DURATION_SECS);
-        self.http_timeout_secs.store(secs, Ordering::SeqCst);
-    }
-
-    fn http_timeout_ms(&self) -> u64 {
-        self.http_timeout_secs
-            .load(Ordering::SeqCst)
-            .min(MAX_SERVER_DURATION_SECS)
-            .saturating_mul(1000)
+        self.write_snapshot_locked(deadlines, &route_policies, &bucket_rules)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1416,27 +1496,31 @@ impl DeadlinePersister {
         bucket_rules: &mut HashMap<String, Vec<PersistedRule>>,
         now: Instant,
         now_ms: u64,
-        http_timeout_ms: u64,
         key: &str,
         st: &BucketState,
-        extra_pending: u32,
+        extra_timeout: Option<Duration>,
         server_deadlines: &[(String, Duration)],
         inflight_deadlines: &[(String, Option<Duration>)],
         cold_inflight_pause: Option<Duration>,
     ) {
-        let pending = st.dispatched_in_flight + extra_pending;
+        let pending_timeouts = st.pending_dispatched_timeouts(extra_timeout, None);
         let captured: Vec<PersistedRule> = st
             .rules
             .iter()
             .map(|t| {
                 let mut r = PersistedRule::capture(t, now, now_ms);
-                // Pad pending in-flight hits by `http_timeout` because GGG may count the request
-                // late in its network lifetime; normal completion immediately replaces this snapshot.
-                let until = now_ms
-                    .saturating_add(http_timeout_ms)
-                    .saturating_add(t.rule.period_secs.saturating_mul(1000));
-                r.unconfirmed_until_unix_ms
-                    .extend(std::iter::repeat_n(until, pending as usize));
+                let period_ms = t.rule.period_secs.saturating_mul(1000);
+                // Pad each pending in-flight hit by THAT request's own `http_timeout` because GGG
+                // may count the request late in its network lifetime; normal completion immediately
+                // replaces this snapshot.
+                for timeout in &pending_timeouts {
+                    let timeout_ms = (timeout.as_millis() as u64)
+                        .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
+                    let until = now_ms
+                        .saturating_add(timeout_ms)
+                        .saturating_add(period_ms);
+                    r.unconfirmed_until_unix_ms.push(until);
+                }
                 r
             })
             .collect();
@@ -1497,13 +1581,13 @@ impl DeadlinePersister {
         &self,
         key: &str,
         st: &BucketState,
-        extra_pending: u32,
+        extra_timeout: Option<Duration>,
         server_deadlines: &[(String, Duration)],
         inflight_deadlines: &[(String, Option<Duration>)],
         cold_inflight_pause: Option<Duration>,
         global_backoff: Option<Duration>,
         route_policy: Option<(&str, &str)>,
-    ) {
+    ) -> std::io::Result<()> {
         let now = Instant::now();
         let now_ms = now_unix_ms();
 
@@ -1522,15 +1606,14 @@ impl DeadlinePersister {
             &mut bucket_rules,
             now,
             now_ms,
-            self.http_timeout_ms(),
             key,
             st,
-            extra_pending,
+            extra_timeout,
             server_deadlines,
             inflight_deadlines,
             cold_inflight_pause,
         );
-        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules);
+        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules)
     }
 
     /// Atomically persist a policy switch (`old_key -> new_key`) along with the updated
@@ -1550,7 +1633,7 @@ impl DeadlinePersister {
         route: &str,
         new_policy: &str,
         global_backoff: Option<Duration>,
-    ) {
+    ) -> std::io::Result<()> {
         let now = Instant::now();
         let now_ms = now_unix_ms();
 
@@ -1562,16 +1645,14 @@ impl DeadlinePersister {
         route_policies.insert(route.to_string(), new_policy.to_string());
 
         let mut bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
-        let http_timeout_ms = self.http_timeout_ms();
         Self::apply_bucket_to_maps(
             &mut guard,
             &mut bucket_rules,
             now,
             now_ms,
-            http_timeout_ms,
             old_key,
             old_st,
-            0,
+            None,
             &[],
             old_inflight,
             old_cold,
@@ -1581,40 +1662,47 @@ impl DeadlinePersister {
             &mut bucket_rules,
             now,
             now_ms,
-            http_timeout_ms,
             new_key,
             new_st,
-            0,
+            None,
             new_deadlines,
             new_inflight,
             new_cold,
         );
-        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules);
+        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules)
     }
 
     /// Persist the current windows and usage of bucket `key` (called whenever its rules change).
     fn record_bucket_rules(&self, key: &str, st: &BucketState) {
-        self.record_bucket_rules_with(key, st, 0);
+        let _ = self.record_bucket_rules_with(key, st, None);
     }
 
     /// Like `record_bucket_rules`, with every dispatched-but-unanswered request of this bucket
-    /// (plus `extra`, e.g. a probe that may have used this quota) saved as an unconfirmed hit
-    /// expiring `http_timeout + period` from now.
-    fn record_bucket_rules_with(&self, key: &str, st: &BucketState, extra: u32) {
+    /// (plus an optional active probe timeout) saved as an unconfirmed hit expiring
+    /// `http_timeout + period` from now.
+    fn record_bucket_rules_with(
+        &self,
+        key: &str,
+        st: &BucketState,
+        probe_timeout: Option<Duration>,
+    ) -> std::io::Result<()> {
         let now = Instant::now();
         let now_ms = now_unix_ms();
-        let http_timeout_ms = self.http_timeout_ms();
-        let pending = st.dispatched_in_flight + extra;
+        let pending_timeouts = st.pending_dispatched_timeouts(None, probe_timeout);
         let captured: Vec<PersistedRule> = st
             .rules
             .iter()
             .map(|t| {
                 let mut r = PersistedRule::capture(t, now, now_ms);
-                let until = now_ms
-                    .saturating_add(http_timeout_ms)
-                    .saturating_add(t.rule.period_secs.saturating_mul(1000));
-                r.unconfirmed_until_unix_ms
-                    .extend(std::iter::repeat_n(until, pending as usize));
+                let period_ms = t.rule.period_secs.saturating_mul(1000);
+                for timeout in &pending_timeouts {
+                    let timeout_ms = (timeout.as_millis() as u64)
+                        .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
+                    let until = now_ms
+                        .saturating_add(timeout_ms)
+                        .saturating_add(period_ms);
+                    r.unconfirmed_until_unix_ms.push(until);
+                }
                 r
             })
             .collect();
@@ -1623,7 +1711,7 @@ impl DeadlinePersister {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), captured);
-        self.write_snapshot(&guard);
+        self.write_snapshot(&guard)
     }
 
     fn record_deadline(&self, bucket: &str, scope_key: &str, remaining: Duration) {
@@ -1639,12 +1727,17 @@ impl DeadlinePersister {
         if deadline_ms > *entry {
             *entry = deadline_ms;
         }
-        self.write_snapshot(&guard);
+        let _ = self.write_snapshot(&guard);
     }
 
     /// Set (or remove, with `None`) a recomputed deadline exactly, unlike the monotonic
     /// `record_deadline`; used for the in-flight projection, which may legitimately shrink.
-    fn replace_deadline(&self, bucket: &str, scope_key: &str, remaining: Option<Duration>) {
+    fn replace_deadline(
+        &self,
+        bucket: &str,
+        scope_key: &str,
+        remaining: Option<Duration>,
+    ) -> std::io::Result<()> {
         let now_ms = now_unix_ms();
         let key = format!("{bucket}::{scope_key}");
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1653,7 +1746,7 @@ impl DeadlinePersister {
             .filter(|d| !d.is_zero())
             .map(|d| now_ms.saturating_add(d.as_millis() as u64));
         if previous == next {
-            return;
+            return Ok(());
         }
         match next {
             Some(deadline_ms) => {
@@ -1664,7 +1757,7 @@ impl DeadlinePersister {
             }
         }
         guard.retain(|_, &mut exp| exp > now_ms);
-        self.write_snapshot(&guard);
+        self.write_snapshot(&guard)
     }
 }
 
@@ -1706,14 +1799,29 @@ impl RateLimiter {
         Self::default()
     }
 
-    /// Configure the HTTP client timeout used to size cold-bucket crash-protection markers
-    /// (`http_timeout + 2s` safety margin) and pad persisted in-flight window deadlines
-    /// (`http_timeout + period`) so an unanswered request cannot expire before GGG finishes counting it.
+    /// Configure the default HTTP timeout for callers that do not pass an explicit per-request
+    /// timeout via `acquire_dispatch_with_timeout`.
     pub fn set_http_timeout(&self, http_timeout: Duration) {
         self.registry.set_http_timeout(http_timeout);
-        if let Some(p) = self.persister.as_ref() {
-            p.set_http_timeout(http_timeout);
-        }
+    }
+
+    /// Longest HTTP timeout among all currently dispatched requests across all buckets, so
+    /// graceful shutdown waits long enough even if a reload shortened the current config's timeout.
+    pub fn max_active_http_timeout(&self) -> Option<Duration> {
+        let buckets: Vec<Arc<Bucket>> =
+            self.registry.buckets.lock().unwrap().values().cloned().collect();
+        buckets
+            .iter()
+            .filter_map(|b| {
+                b.state
+                    .lock()
+                    .unwrap()
+                    .active_dispatched
+                    .values()
+                    .map(|a| a.http_timeout)
+                    .max()
+            })
+            .max()
     }
 
     /// Load a rate limiter that persists server-confirmed `Retry-After`, active penalties, and
@@ -1775,19 +1883,46 @@ impl RateLimiter {
             .expect("never-cancelling acquire cannot cancel")
     }
 
-    /// Acquire a permit already marked dispatched: if an API-wide pause lands between issuing the
-    /// permit and dispatch, the unused permit is released and the wait starts over.
+    /// Acquire a permit already marked dispatched using this limiter's default HTTP timeout.
+    /// Returns `Ok(None)` if `cancel` triggered, or `Err` if persisting the crash-recovery
+    /// reservation to disk failed (in which case no HTTP request may be sent).
     pub async fn acquire_dispatch(
         &self,
         bucket_name: &str,
         cancel: &RequestCancel,
-    ) -> Option<RateLimitPermit> {
+    ) -> anyhow::Result<Option<RateLimitPermit>> {
+        self.acquire_dispatch_with_timeout(bucket_name, self.registry.http_timeout(), cancel)
+            .await
+    }
+
+    /// Acquire a permit already marked dispatched, pinning `http_timeout` (the exact timeout of the
+    /// `reqwest::Client` that will send this request) onto the permit so a concurrent config reload
+    /// cannot shorten its persisted crash-recovery deadline.
+    pub async fn acquire_dispatch_with_timeout(
+        &self,
+        bucket_name: &str,
+        http_timeout: Duration,
+        cancel: &RequestCancel,
+    ) -> anyhow::Result<Option<RateLimitPermit>> {
+        let clamped_timeout = http_timeout.min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
         loop {
-            let mut permit = self.acquire_cancellable(bucket_name, cancel).await?;
-            if permit.mark_dispatched() {
-                return Some(permit);
+            let Some(mut permit) = self
+                .acquire_cancellable_with_timeout(bucket_name, clamped_timeout, cancel)
+                .await
+            else {
+                return Ok(None);
+            };
+            match permit.mark_dispatched_checked() {
+                DispatchStatus::Ready => return Ok(Some(permit)),
+                DispatchStatus::Retry => {
+                    debug!(bucket = bucket_name, "API paused before dispatch; waiting again");
+                }
+                DispatchStatus::PersistFailed(e) => {
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "failed to persist rate-limit reservation for {bucket_name}; refusing to send GGG request"
+                    )));
+                }
             }
-            debug!(bucket = bucket_name, "API paused before dispatch; waiting again");
         }
     }
 
@@ -1795,6 +1930,16 @@ impl RateLimiter {
     pub async fn acquire_cancellable(
         &self,
         bucket_name: &str,
+        cancel: &RequestCancel,
+    ) -> Option<RateLimitPermit> {
+        self.acquire_cancellable_with_timeout(bucket_name, self.registry.http_timeout(), cancel)
+            .await
+    }
+
+    pub async fn acquire_cancellable_with_timeout(
+        &self,
+        bucket_name: &str,
+        http_timeout: Duration,
         cancel: &RequestCancel,
     ) -> Option<RateLimitPermit> {
         if cancel.is_cancelled() {
@@ -1877,6 +2022,8 @@ impl RateLimiter {
                         return Some(RateLimitPermit {
                             id,
                             route: bucket_name.to_string(),
+                            http_timeout: http_timeout
+                                .min(Duration::from_secs(MAX_SERVER_DURATION_SECS)),
                             live: Arc::new(Mutex::new(LiveBucketTarget {
                                 key,
                                 bucket: bucket.clone(),
@@ -1994,13 +2141,12 @@ impl RateLimiter {
             let server_deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
             if let Some(persister) = self.persister.as_ref() {
                 let now = Instant::now();
-                let inflight =
-                    compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                persister.commit_bucket_snapshot(
+                let inflight = compute_inflight_deadlines(&st, now, None);
+                let cold = st.cold_inflight_pause(None);
+                let _ = persister.commit_bucket_snapshot(
                     &key,
                     &st,
-                    0,
+                    None,
                     &server_deadlines,
                     &inflight,
                     cold,
@@ -4630,6 +4776,7 @@ mod tests {
         )
         .await
         .expect("undispatched permit from old policy must not falsely block last free slot on new policy")
+        .expect("persistence ok")
         .expect("not cancelled");
         drop(reacquired);
     }
@@ -4849,5 +4996,78 @@ mod tests {
         .await
         .expect("second slot of 2:60 limit should be immediately available");
         drop(p2);
+    }
+
+    #[tokio::test]
+    async fn acquire_dispatch_refuses_request_when_quota_persistence_fails() {
+        // Point `RateLimiter::load` at a path where the parent is a regular file so atomic
+        // snapshot creation fails deterministically (simulating ENOSPC / read-only filesystem).
+        let blocking_file = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-persist-fail-file-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&blocking_file);
+        fs::write(&blocking_file, b"not a directory").unwrap();
+
+        let rl = RateLimiter::load(blocking_file.clone());
+        let res = rl
+            .acquire_dispatch("trade2_search", &RequestCancel::never())
+            .await;
+        assert!(
+            res.is_err(),
+            "acquire_dispatch must return Err and refuse dispatch when ratelimit_deadlines.json cannot be saved"
+        );
+        // The rejected reservation must NOT leak in_flight / dispatched_in_flight.
+        assert!(!rl.status("trade2_search").throttled);
+
+        let _ = fs::remove_file(&blocking_file);
+    }
+
+    #[tokio::test]
+    async fn per_permit_http_timeout_is_not_shortened_by_shared_limiter_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-per-permit-timeout-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:1:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:1:0"),
+        );
+
+        {
+            let rl = RateLimiter::load(dir.clone());
+            rl.update_from_headers("trade2_search", &h, 200);
+            // Simulate a reload shortening the default timeout to 1s while an older PricingEngine
+            // still dispatches with its own 15s HTTP client timeout.
+            rl.set_http_timeout(Duration::from_secs(1));
+            let p = rl
+                .acquire_dispatch_with_timeout(
+                    "trade2_search",
+                    Duration::from_secs(15),
+                    &RequestCancel::never(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            std::mem::forget(p);
+        }
+
+        let rl_restarted = RateLimiter::load(dir.clone());
+        let st = rl_restarted.status("trade2_search");
+        assert!(
+            st.throttled && st.wait_secs >= 14,
+            "persisted deadline must honor the old client's 15s timeout despite 1s default: got {:?}",
+            st
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

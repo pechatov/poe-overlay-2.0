@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
@@ -58,6 +58,8 @@ pub struct Trade2Pricer {
     rate_limiter: Arc<RateLimiter>,
     stats_store: Arc<Trade2StatsStore>,
     stats_ttl_secs: u64,
+    /// Timeout of `self.http`, passed per-request to `RateLimiter` so reloads never shorten it.
+    http_timeout: Duration,
     base_url: String,
 }
 
@@ -67,12 +69,14 @@ impl Trade2Pricer {
         rate_limiter: Arc<RateLimiter>,
         stats_store: Arc<Trade2StatsStore>,
         stats_ttl_secs: u64,
+        http_timeout: Duration,
     ) -> Self {
         Self {
             http,
             rate_limiter,
             stats_store,
             stats_ttl_secs,
+            http_timeout,
             base_url: TRADE2_BASE.to_string(),
         }
     }
@@ -90,6 +94,7 @@ impl Trade2Pricer {
             rate_limiter,
             stats_store,
             stats_ttl_secs,
+            http_timeout: Duration::from_secs(10),
             base_url,
         }
     }
@@ -384,8 +389,8 @@ impl Trade2Pricer {
     ) -> Result<TradeSearchResponse> {
         let Some(permit) = self
             .rate_limiter
-            .acquire_dispatch("trade2_search", cancel)
-            .await
+            .acquire_dispatch_with_timeout("trade2_search", self.http_timeout, cancel)
+            .await?
         else {
             return Err(PricingError::Cancelled.into());
         };
@@ -427,8 +432,8 @@ impl Trade2Pricer {
     ) -> Result<Vec<Listing>> {
         let Some(permit) = self
             .rate_limiter
-            .acquire_dispatch("trade2_fetch", cancel)
-            .await
+            .acquire_dispatch_with_timeout("trade2_fetch", self.http_timeout, cancel)
+            .await?
         else {
             return Err(PricingError::Cancelled.into());
         };
@@ -552,8 +557,8 @@ impl Trade2Pricer {
     ) -> Result<HashMap<String, String>> {
         let Some(permit) = self
             .rate_limiter
-            .acquire_dispatch("trade2_data", cancel)
-            .await
+            .acquire_dispatch_with_timeout("trade2_data", self.http_timeout, cancel)
+            .await?
         else {
             return Err(PricingError::Cancelled.into());
         };
@@ -603,11 +608,12 @@ pub async fn discover_active_league(
     http: &Client,
     rate_limiter: &RateLimiter,
     realm: &str,
+    http_timeout: Duration,
     cancel: &RequestCancel,
 ) -> Result<String> {
     let Some(permit) = rate_limiter
-        .acquire_dispatch("trade2_data", cancel)
-        .await
+        .acquire_dispatch_with_timeout("trade2_data", http_timeout, cancel)
+        .await?
     else {
         return Err(PricingError::Cancelled.into());
     };
@@ -726,6 +732,7 @@ fn build_search_query(
     let mut type_filters_inner = serde_json::Map::new();
     let category = trade2_category_for_class(&item.item_class);
     let mut has_base_or_name = false;
+    let mut has_category_filter = false;
 
     match item.rarity {
         ItemRarity::Unique => {
@@ -774,6 +781,7 @@ fn build_search_query(
                 has_base_or_name = true;
             } else if let Some(cat) = category {
                 type_filters_inner.insert("category".into(), json!({ "option": cat }));
+                has_category_filter = true;
             } else if item.base_type_exact {
                 query.insert("type".into(), json!(item.base_type));
                 has_base_or_name = true;
@@ -929,7 +937,10 @@ fn build_search_query(
         query.insert("filters".into(), Value::Object(filters));
     }
 
-    let has_slot_constraint = has_base_or_name || category.is_some();
+    // Only count a slot constraint that was ACTUALLY emitted into the query (e.g. an unknown-base
+    // Magic Tablet emits neither `query.type` nor generic `map.tablet` so unrelated tablet
+    // mechanics are never mixed).
+    let has_slot_constraint = has_base_or_name || has_category_filter;
     let has_comparability = match item.rarity {
         // Affixes of unidentified equipment are unknown: base DPS alone would match identified
         // listings and report their median as this item's price.
@@ -1623,6 +1634,38 @@ Item Level: 80
     }
 
     #[test]
+    fn magic_tablet_with_unknown_base_and_matched_affix_is_not_comparable() {
+        let raw = r#"Item Class: Tablets
+Rarity: Magic
+Teeming Mysterious Future Tablet of Radiance
+--------
+Item Level: 80
+--------
+10% increased Quantity of Items found in your Maps"#;
+        let item = parse_item(raw).unwrap();
+        assert_eq!(item.kind, ItemKind::Tablet);
+        assert!(!item.base_type_exact, "unknown tablet base must not be marked exact");
+
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "#% increased quantity of items found in your maps"),
+            "explicit.stat_tablet_iiq".into(),
+        );
+        let cfg = Config::default();
+        let narrow = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
+        let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
+        assert_eq!(narrow.matched_mods, 1);
+        assert!(
+            !narrow.has_comparability,
+            "unknown-base Magic Tablet must not be queried without an exact base filter"
+        );
+        assert!(
+            !wide.has_comparability,
+            "unknown-base Magic Tablet must not fall back to generic map.tablet in Wide mode"
+        );
+    }
+
+    #[test]
     fn empty_narrow_dps_only_weapon_search_auto_widens() {
         let raw = r#"Item Class: Quarterstaves
 Rarity: Rare
@@ -1843,6 +1886,7 @@ Item Level: 80
             Arc::new(RateLimiter::new()),
             Arc::new(Trade2StatsStore::new(dir.clone())),
             60,
+            Duration::from_secs(10),
         );
 
         let weapon = parse_item(
@@ -1917,6 +1961,7 @@ Unidentified"#;
             Arc::new(RateLimiter::new()),
             Arc::new(Trade2StatsStore::new(dir)),
             60,
+            Duration::from_secs(10),
         );
         let res = pricer
             .price_item(
@@ -2057,7 +2102,13 @@ Item Level: 82
             fetched_at_unix: 0,
             entries,
         });
-        let pricer = Trade2Pricer::new(offline, Arc::new(RateLimiter::new()), store, 60);
+        let pricer = Trade2Pricer::new(
+            offline,
+            Arc::new(RateLimiter::new()),
+            store,
+            60,
+            Duration::from_secs(10),
+        );
 
         let (index, stale) = pricer
             .load_or_fetch_stats(&RequestCancel::never())
@@ -2076,6 +2127,7 @@ Item Level: 82
             Arc::new(RateLimiter::new()),
             Arc::new(Trade2StatsStore::new(std::env::temp_dir())),
             60,
+            Duration::from_secs(10),
         );
         let mut entries = HashMap::new();
         entries.insert(

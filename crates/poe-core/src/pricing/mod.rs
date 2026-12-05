@@ -143,31 +143,34 @@ impl PricingEngine {
         cache: Arc<PriceCache>,
         stats_store: Arc<trade2::Trade2StatsStore>,
     ) -> Result<Self> {
-        rate_limiter.set_http_timeout(Duration::from_secs(config.pricing.http_timeout_secs));
-
+        let http_timeout = Duration::from_secs(config.pricing.http_timeout_secs);
         let public_headers = build_public_headers(&config);
         let trade2_headers = build_trade2_headers(&config);
 
         let public_http = Client::builder()
             .default_headers(public_headers)
-            .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
+            .timeout(http_timeout)
             .build()?;
 
         let trade2_http = Client::builder()
             .default_headers(trade2_headers)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
+            .timeout(http_timeout)
             .build()?;
 
         let ninja = ninja::CommodityPricer::new(
             public_http.clone(),
             Duration::from_secs(config.cache.currency_ttl_secs),
         );
+        // Pin this client's exact `http_timeout` into `Trade2Pricer` instead of mutating the
+        // shared `RateLimiter`, so a concurrent config reload never shortens crash-recovery
+        // deadlines for requests issued by an older `PricingEngine` generation.
         let trade2 = trade2::Trade2Pricer::new(
             trade2_http.clone(),
             rate_limiter.clone(),
             stats_store,
             config.cache.stats_ttl_secs,
+            http_timeout,
         );
 
         Ok(Self {
@@ -273,6 +276,7 @@ impl PricingEngine {
             &self.trade2_http,
             &self.rate_limiter,
             &self.config.realm,
+            Duration::from_secs(self.config.pricing.http_timeout_secs),
             cancel,
         )
         .await

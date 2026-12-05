@@ -321,6 +321,16 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     }
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+    // Bind daemon lifetime to this specific Hyprland instance when launched under Hyprland:
+    // watching `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` for EOF
+    // guarantees that when Hyprland exits/restarts, this daemon persists rate-limit state and
+    // releases the user-wide `daemon.lock` so the new Hyprland instance's daemon can start.
+    if let Some(sock2) = hyprland_event_socket_path() {
+        let tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            watch_hyprland_socket2_until_exit(&sock2, tx).await;
+        });
+    }
     let state = Arc::new(DaemonState {
         runtime: RwLock::new(RuntimeConfigSnapshot { config, pricing }),
         reload_lock: Mutex::new(()),
@@ -381,9 +391,13 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     // Wait as long as a request can take (the HTTP timeout); anything still unanswered after
     // that gets a conservative persisted pause instead of being forgotten.
     state.rate_limiter.begin_shutdown();
-    let http_timeout = Duration::from_secs(
+    let configured_timeout = Duration::from_secs(
         state.runtime.read().await.config.pricing.http_timeout_secs,
     );
+    let http_timeout = state
+        .rate_limiter
+        .max_active_http_timeout()
+        .map_or(configured_timeout, |active| active.max(configured_timeout));
     if !state
         .rate_limiter
         .drain_in_flight(http_timeout + Duration::from_secs(1))
@@ -399,6 +413,62 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
     Ok(())
+}
+
+/// Resolve Hyprland's per-instance event socket (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`).
+fn hyprland_event_socket_path() -> Option<PathBuf> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let sig = sig.trim();
+    if sig.is_empty() || sig.contains('/') || sig.contains("..") {
+        return None;
+    }
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let xdg = xdg.trim();
+    if xdg.is_empty() || !Path::new(xdg).is_absolute() {
+        return None;
+    }
+    Some(PathBuf::from(xdg).join("hypr").join(sig).join(".socket2.sock"))
+}
+
+/// Drain Hyprland's `.socket2.sock` until EOF or error, then trigger graceful daemon shutdown so
+/// the user-wide `daemon.lock` is released promptly when this Hyprland instance exits or restarts.
+async fn watch_hyprland_socket2_until_exit(
+    socket2_path: &Path,
+    shutdown_tx: mpsc::UnboundedSender<()>,
+) {
+    match UnixStream::connect(socket2_path).await {
+        Ok(mut stream) => {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => {
+                        info!(
+                            socket = %socket2_path.display(),
+                            "Hyprland instance event socket closed; shutting down daemon"
+                        );
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            socket = %socket2_path.display(),
+                            "Hyprland instance event socket read failed; shutting down daemon"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                socket = %socket2_path.display(),
+                "failed to connect to Hyprland instance event socket; shutting down daemon"
+            );
+        }
+    }
+    let _ = shutdown_tx.send(());
 }
 
 /// Acquire a non-blocking exclusive flock on `daemon.lock` so a second daemon cannot
@@ -2079,5 +2149,39 @@ mod tests {
                 .check_and_clear_for_dispatch("0x9999", post_dispatch_offer)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn hyprland_socket2_watcher_triggers_shutdown_on_eof() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "poe-overlay-hypr-sock2-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let p = sock_path.clone();
+        let watcher = tokio::spawn(async move {
+            watch_hyprland_socket2_until_exit(&p, tx).await;
+        });
+
+        // Accept connection (Hyprland alive), write one event, verify daemon stays up, then close
+        // socket (simulating Hyprland exit/restart) and verify shutdown triggers promptly.
+        let (mut srv_conn, _) = listener.accept().await.unwrap();
+        srv_conn.write_all(b"workspace>>1\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "daemon must stay alive while Hyprland event socket is open"
+        );
+        drop(srv_conn);
+
+        tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("shutdown should trigger promptly on Hyprland socket2 EOF")
+            .expect("shutdown channel should deliver signal");
+        let _ = watcher.await;
+        let _ = fs::remove_file(&sock_path);
     }
 }

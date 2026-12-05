@@ -190,6 +190,33 @@ impl PricingEngine {
         self.cache.len()
     }
 
+    /// Snapshot the confirmed auto-detected league and its discovery timestamp so an `ipc reload`
+    /// that keeps the same `(realm, league)` setting can carry it over without hitting the network.
+    pub async fn export_resolved_league(&self) -> Option<(String, String, String, Instant)> {
+        let guard = self.resolved_league.read().await;
+        guard.as_ref().map(|(name, fetched_at)| {
+            (
+                self.config.realm.clone(),
+                self.config.league.clone(),
+                name.clone(),
+                *fetched_at,
+            )
+        })
+    }
+
+    /// Restore a previously confirmed auto-detected league when `(realm, league)` is unchanged.
+    pub async fn import_resolved_league(
+        &self,
+        prev: Option<(String, String, String, Instant)>,
+    ) {
+        if let Some((prev_realm, prev_league_cfg, resolved_name, fetched_at)) = prev
+            && prev_realm.eq_ignore_ascii_case(&self.config.realm)
+            && prev_league_cfg.eq_ignore_ascii_case(&self.config.league)
+        {
+            *self.resolved_league.write().await = Some((resolved_name, fetched_at));
+        }
+    }
+
     pub fn rate_limit_status(&self) -> RateLimitStatus {
         self.rate_limiter.status("trade2_search")
     }
@@ -634,5 +661,95 @@ mod tests {
         let total = res.stack_total.expect("numeric quote yields a stack total");
         assert!(total > 0.0 && total < 0.005);
         assert!((total - 0.002).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn reload_preserves_resolved_league_for_offline_cache_reads_when_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-reload-league-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rl = Arc::new(RateLimiter::new());
+        let cache = Arc::new(PriceCache::load(dir.clone()));
+        let stats = Arc::new(trade2::Trade2StatsStore::new(dir.clone()));
+
+        let mut cfg1 = Config::default();
+        cfg1.league = "auto".into();
+        cfg1.realm = "poe2".into();
+        cfg1.pricing.http_timeout_secs = 1;
+
+        let engine1 =
+            PricingEngine::new_with_shared(cfg1.clone(), rl.clone(), cache.clone(), stats.clone())
+                .unwrap();
+        *engine1.resolved_league.write().await = Some(("Runes of Aldur".into(), Instant::now()));
+
+        let item = crate::item::parse_item(
+            "Item Class: Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20",
+        )
+        .unwrap();
+        let key = pricing_cache_key(&cfg1, "Runes of Aldur", &item.hash, SearchMode::Narrow);
+        cache.insert(
+            key,
+            PriceResult {
+                source: PriceSource::PoeNinja,
+                currency: "exalted".into(),
+                min: 200.0,
+                median: 205.0,
+                mean: 205.0,
+                total_listings: None,
+                exchange_volume: Some(100),
+                exchange_volume_currency: Some("exalted".into()),
+                listings: vec![],
+                stack_total: None,
+                trade_url: None,
+                mode_used: "commodity".into(),
+                cached: false,
+                unpriced: false,
+                skip_cache: false,
+                note: None,
+                league: Some("Runes of Aldur".into()),
+                league_stale: false,
+            },
+            60,
+        );
+
+        // Reload changes only `overlay.renderer` (same `realm` and `league = "auto"`), using an
+        // offline client (unreachable proxy) to prove no network league discovery runs.
+        let mut cfg2 = cfg1.clone();
+        cfg2.overlay.renderer = "gl".into();
+        let mut engine2 =
+            PricingEngine::new_with_shared(cfg2.clone(), rl.clone(), cache.clone(), stats.clone())
+                .unwrap();
+        let offline = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        engine2.public_http = offline.clone();
+        engine2.trade2_http = offline;
+        engine2
+            .import_resolved_league(engine1.export_resolved_league().await)
+            .await;
+
+        let res = engine2
+            .price_item(&item, None, &RequestCancel::never())
+            .await
+            .expect("cached quote must still be served offline after renderer-only reload");
+        assert!(res.cached);
+        assert_eq!(res.league.as_deref(), Some("Runes of Aldur"));
+
+        // If `realm` changes on reload, the previous league must NOT be imported.
+        let mut cfg3 = cfg1;
+        cfg3.realm = "sony".into();
+        let engine3 = PricingEngine::new_with_shared(cfg3, rl, cache, stats).unwrap();
+        engine3
+            .import_resolved_league(engine1.export_resolved_league().await)
+            .await;
+        assert!(engine3.resolved_league.read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

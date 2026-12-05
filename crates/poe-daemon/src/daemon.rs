@@ -9,6 +9,7 @@ use poe_core::pricing::trade2::Trade2StatsStore;
 use poe_core::pricing::{PricingEngine, PricingError};
 use poe_core::ratelimit::{RateLimiter, RequestCancel};
 use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -267,7 +268,15 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
 
     let _runtime_dir = Config::ensure_secure_runtime_dir()?;
     let lock_path = Config::daemon_lock_path()?;
-    let _daemon_lock = acquire_exclusive_daemon_lock(&lock_path)?;
+    let own_hypr_sig = current_hyprland_signature();
+    let handoff_timeout =
+        Duration::from_secs(config.pricing.http_timeout_secs.saturating_add(5).max(15));
+    let _daemon_lock = acquire_exclusive_daemon_lock_with_handoff(
+        &lock_path,
+        own_hypr_sig.as_deref(),
+        handoff_timeout,
+    )
+    .await?;
 
     let ctl_path = Config::control_socket_path()?;
     let ui_path = Config::ui_socket_path()?;
@@ -415,10 +424,16 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
     Ok(())
 }
 
-/// Resolve Hyprland's per-instance event socket (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`).
-fn hyprland_event_socket_path() -> Option<PathBuf> {
+fn current_hyprland_signature() -> Option<String> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let sig = sig.trim();
+    if sig.is_empty() || sig.contains('/') || sig.contains("..") {
+        return None;
+    }
+    Some(sig.to_string())
+}
+
+fn hyprland_event_socket_for_sig(sig: &str) -> Option<PathBuf> {
     if sig.is_empty() || sig.contains('/') || sig.contains("..") {
         return None;
     }
@@ -428,6 +443,12 @@ fn hyprland_event_socket_path() -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(xdg).join("hypr").join(sig).join(".socket2.sock"))
+}
+
+/// Resolve Hyprland's per-instance event socket (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`).
+fn hyprland_event_socket_path() -> Option<PathBuf> {
+    let sig = current_hyprland_signature()?;
+    hyprland_event_socket_for_sig(&sig)
 }
 
 /// Drain Hyprland's `.socket2.sock` until EOF or error, then trigger graceful daemon shutdown so
@@ -471,8 +492,103 @@ async fn watch_hyprland_socket2_until_exit(
     let _ = shutdown_tx.send(());
 }
 
-/// Acquire a non-blocking exclusive flock on `daemon.lock` so a second daemon cannot
-/// delete or hijack the sockets of an already-running instance.
+/// Record the lock holder's Hyprland signature (if any) in the locked `daemon.lock` file so a
+/// newly restarted Hyprland session can tell whether the holder belongs to a dead compositor
+/// instance that is still gracefully draining GGG requests.
+fn write_lock_holder_sig(file: &mut File, hypr_sig: Option<&str>) {
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    if let Some(sig) = hypr_sig {
+        let _ = file.write_all(sig.as_bytes());
+    }
+    let _ = file.flush();
+}
+
+fn read_lock_holder_sig(file: &mut File) -> Option<String> {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut raw = String::new();
+    let _ = file.take(256).read_to_string(&mut raw);
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Returns `true` when `holder_sig` belongs to a different Hyprland instance whose `.socket2.sock`
+/// is already gone (meaning the previous Hyprland session exited/restarted and its daemon is only
+/// finishing graceful shutdown drain before releasing `daemon.lock`).
+async fn is_exiting_previous_hyprland_session(
+    holder_sig: Option<&str>,
+    own_hypr_sig: Option<&str>,
+) -> bool {
+    let (Some(holder), Some(own)) = (holder_sig, own_hypr_sig) else {
+        return false;
+    };
+    if holder == own {
+        return false;
+    }
+    let Some(old_sock2) = hyprland_event_socket_for_sig(holder) else {
+        return false;
+    };
+    UnixStream::connect(&old_sock2).await.is_err()
+}
+
+/// Acquire the user-wide exclusive flock on `daemon.lock`.
+/// - If another daemon is running in the SAME session or in another STILL-LIVE Hyprland session,
+///   fail immediately so two `RateLimiter` instances can never run concurrently.
+/// - If the lock is held by a daemon from a DIFFERENT, ALREADY-EXITED Hyprland instance (e.g.
+///   during a Hyprland restart while the old daemon drains in-flight GGG requests), wait cleanly
+///   up to `handoff_timeout` for the old daemon to persist deadlines and release `daemon.lock`.
+async fn acquire_exclusive_daemon_lock_with_handoff(
+    lock_path: &Path,
+    own_hypr_sig: Option<&str>,
+    handoff_timeout: Duration,
+) -> Result<File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(lock_path)
+        .with_context(|| format!("failed to open lockfile {}", lock_path.display()))?;
+
+    let deadline = Instant::now() + handoff_timeout;
+    let mut logged_handoff = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                write_lock_holder_sig(&mut file, own_hypr_sig);
+                return Ok(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let holder_sig = read_lock_holder_sig(&mut file);
+                if Instant::now() < deadline
+                    && is_exiting_previous_hyprland_session(holder_sig.as_deref(), own_hypr_sig)
+                        .await
+                {
+                    if !logged_handoff {
+                        info!(
+                            prev_session = holder_sig.as_deref().unwrap_or(""),
+                            "waiting for previous Hyprland session's daemon to finish draining and release daemon.lock"
+                        );
+                        logged_handoff = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                bail!(
+                    "another poe-overlay daemon is already running (lock held at {})",
+                    lock_path.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e)
+                    .with_context(|| format!("failed to lock {}", lock_path.display()));
+            }
+        }
+    }
+}
+
+/// Non-blocking exclusive flock helper (used by unit tests).
+#[cfg(test)]
 fn acquire_exclusive_daemon_lock(lock_path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -591,8 +707,18 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
 
     // Synchronize atomic runtime snapshot + clipboard watcher transition with capture_lock
     // so queued price checks never execute with mixed config/engine generations.
+    // Carry over any previously confirmed auto-detected league when `(realm, league)` is unchanged
+    // so fresh PriceCache entries stay readable offline after a non-league reload (e.g. renderer).
     let new_renderer = {
         let _cap = state.capture_lock.lock().await;
+        let prev_league = state
+            .runtime
+            .read()
+            .await
+            .pricing
+            .export_resolved_league()
+            .await;
+        new_engine.import_resolved_league(prev_league).await;
         let copy_mode = new_cfg.clipboard.copy_mode;
         let renderer = new_cfg.overlay.renderer.clone();
         *state.runtime.write().await = RuntimeConfigSnapshot {
@@ -2183,5 +2309,54 @@ mod tests {
             .expect("shutdown channel should deliver signal");
         let _ = watcher.await;
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn daemon_lock_waits_for_exiting_previous_hyprland_session_handoff() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "poe-overlay-handoff-lock-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&lock_path);
+
+        // First daemon acquires lock under an old (already-exited: no live socket2) Hyprland sig.
+        let old_sig = format!("dead_hypr_sig_{}", std::process::id());
+        let new_sig = format!("new_hypr_sig_{}", std::process::id());
+        let first = acquire_exclusive_daemon_lock_with_handoff(
+            &lock_path,
+            Some(&old_sig),
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("first lock should succeed");
+
+        // Duplicate start in the SAME Hyprland session must still fail immediately!
+        let same_session = acquire_exclusive_daemon_lock_with_handoff(
+            &lock_path,
+            Some(&old_sig),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(
+            same_session.is_err(),
+            "duplicate daemon in the same Hyprland session must fail immediately"
+        );
+
+        // Release old lock after 120ms (simulating graceful GGG drain completion).
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(first);
+        });
+
+        // New Hyprland session must wait for handoff and cleanly acquire `daemon.lock`.
+        let second = acquire_exclusive_daemon_lock_with_handoff(
+            &lock_path,
+            Some(&new_sig),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("new Hyprland session must acquire lock after exiting previous daemon releases it");
+        drop(second);
+        let _ = fs::remove_file(&lock_path);
     }
 }

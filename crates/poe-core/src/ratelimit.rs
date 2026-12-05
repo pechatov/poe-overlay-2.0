@@ -192,24 +192,29 @@ impl Registry {
             .max()
     }
 
-    fn policy_in_flight(&self) -> bool {
-        let policy_buckets: Vec<Arc<Bucket>> = {
+    /// Whether any bucket other than `own_key` (whose lock the caller holds) has requests in
+    /// flight. Only the probe-flag holder calls this while holding a route lock, so the nested
+    /// route -> other-bucket locking cannot deadlock.
+    fn others_in_flight(&self, own_key: &str) -> bool {
+        let others: Vec<Arc<Bucket>> = {
             let guard = self.buckets.lock().unwrap();
             guard
                 .iter()
-                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .filter(|(key, _)| key.as_str() != own_key)
                 .map(|(_, b)| b.clone())
                 .collect()
         };
-        policy_buckets
-            .iter()
-            .any(|b| b.state.lock().unwrap().in_flight > 0)
+        others.iter().any(|b| b.state.lock().unwrap().in_flight > 0)
     }
 
-    /// Claim the exclusive probe slot. The flag is raised BEFORE inspecting policy buckets, and
-    /// policy reservations read it under their own lock, so either a policy reservation is seen
-    /// in flight here (the probe backs off) or it sees the flag and waits.
-    fn try_begin_probe(&self) -> bool {
+    /// Claim the exclusive probe slot for a request on the unaliased route `own_key`. The flag is
+    /// raised BEFORE inspecting other buckets, and every non-probe reservation reads it under its
+    /// own lock, so either a reservation is seen in flight here (the probe backs off) or it sees
+    /// the flag and waits.
+    fn try_begin_probe(&self, own_key: &str, own_in_flight: u32) -> bool {
+        if own_in_flight > 0 {
+            return false;
+        }
         if self
             .probe_active
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -217,7 +222,7 @@ impl Registry {
         {
             return false;
         }
-        if self.policy_in_flight() {
+        if self.others_in_flight(own_key) {
             self.probe_active.store(false, Ordering::SeqCst);
             return false;
         }
@@ -517,7 +522,9 @@ impl RateLimitPermit {
             let st = self.state.lock().unwrap();
             sync_inflight_deadlines(&st, &self.bucket_name, persister);
         }
-        if self.registry.global_delay(Instant::now()).is_some() {
+        if self.registry.global_delay(Instant::now()).is_some()
+            || self.registry.shutting_down.load(Ordering::SeqCst)
+        {
             return false;
         }
         self.dispatched = true;
@@ -933,8 +940,10 @@ impl RateLimiter {
                     // lock; it is published before any disk write or bucket visit), so no route
                     // can slip a request through after a `Retry-After` was received.
                     let now = Instant::now();
-                    // First request of a route whose policy is unknown = exclusive probe.
-                    let probe = st.rules.is_empty() && !key.starts_with(POLICY_KEY_PREFIX);
+                    // Any request on a route not yet aliased to a confirmed policy is an exclusive
+                    // probe: limits received WITHOUT `X-Rate-Limit-Policy` still leave the shared
+                    // quota unknown.
+                    let probe = !key.starts_with(POLICY_KEY_PREFIX);
                     let unknown_policy_delay =
                         probe.then(|| self.registry.max_policy_delay()).flatten();
                     let probe_wait = (!probe
@@ -946,7 +955,7 @@ impl RateLimiter {
                         .max(probe_wait)
                     {
                         Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
-                        _ if probe && !self.registry.try_begin_probe() => {
+                        _ if probe && !self.registry.try_begin_probe(&key, st.in_flight) => {
                             (Some(PROBE_POLL), Some(bucket.released.notified()))
                         }
                         _ => {
@@ -1019,6 +1028,31 @@ impl RateLimiter {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// For requests still unanswered when shutdown cannot wait any longer: persist an API-wide
+    /// pause as long as the longest known window (at least `min`), since GGG may already have
+    /// counted them or sent a `Retry-After` that will never be read.
+    pub fn persist_unanswered_pause(&self, min: Duration) {
+        let longest_window = {
+            let buckets: Vec<Arc<Bucket>> =
+                self.registry.buckets.lock().unwrap().values().cloned().collect();
+            buckets
+                .iter()
+                .flat_map(|b| {
+                    let st = b.state.lock().unwrap();
+                    st.rules
+                        .iter()
+                        .map(|t| Duration::from_secs(t.rule.period_secs))
+                        .collect::<Vec<_>>()
+                })
+                .max()
+                .unwrap_or_default()
+        };
+        let pause = longest_window.max(min);
+        if let Some(p) = self.persister.as_ref() {
+            p.record_deadline(GLOBAL_BUCKET, "shutdown_unanswered", pause);
         }
     }
 
@@ -2224,33 +2258,64 @@ mod tests {
             );
             h
         };
-        // route_b is already aliased to the policy; route_a only knows its own rules.
+        // route_b is already aliased to the policy; route_a has never answered.
         rl.update_from_headers("route_b", &limit(true, "0:60:0"), 200);
-        rl.update_from_headers("route_a", &limit(false, "0:60:0"), 200);
 
-        let a1 = rl.acquire("route_a").await;
-        let a2 = rl.acquire("route_a").await;
+        let probe = rl.acquire("route_a").await;
         let waiter = {
             let rl = rl.clone();
             tokio::spawn(async move { rl.acquire("route_a").await })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "a second request on an unaliased route waits for the probe");
 
-        // route_b fills the shared policy bucket.
-        let b1 = rl.acquire("route_b").await;
-        let b2 = rl.acquire("route_b").await;
-
-        // route_a's responses report the policy; the second one (no reservation left) aliases it.
-        a1.finish_with_headers(&limit(true, "1:60:0"), 200);
-        a2.finish_with_headers(&limit(true, "0:60:0"), 200);
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !waiter.is_finished(),
-            "the parked waiter must move to the full policy bucket, not reserve from route_a's"
+        // The probe's response confirms the shared policy and aliases route_a.
+        probe.finish_with_headers(&limit(true, "1:60:0"), 200);
+        let moved = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("waiter proceeds after the probe settled")
+            .unwrap();
+        assert_eq!(
+            moved.bucket_name, "policy:trade-shared-policy",
+            "the parked waiter must reserve from the shared policy bucket"
         );
-        waiter.abort();
-        drop((b1, b2));
+
+        // 1 observed + the moved waiter in flight = 2/2: route_b must now wait.
+        let b = tokio::time::timeout(Duration::from_millis(150), rl.acquire("route_b")).await;
+        assert!(b.is_err(), "route_b must see the slot taken via route_a");
+        drop(moved);
+    }
+
+    #[tokio::test]
+    async fn route_with_limits_but_no_policy_header_stays_exclusive() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut shared = HeaderMap::new();
+        shared.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        shared.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        shared.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        rl.update_from_headers("route_search", &shared, 200);
+
+        let mut no_policy = shared.clone();
+        no_policy.remove("x-rate-limit-policy");
+        rl.update_from_headers("route_fetch", &no_policy, 200);
+
+        // route_fetch has rules but no confirmed policy: its request is still an exclusive probe.
+        let fetch = rl.acquire("route_fetch").await;
+        let search = tokio::time::timeout(Duration::from_millis(150), rl.acquire("route_search")).await;
+        assert!(
+            search.is_err(),
+            "search and fetch must not both take the last slot of a possibly shared quota"
+        );
+        drop(fetch);
     }
 
     #[tokio::test]
@@ -2384,6 +2449,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         permit.finish_with_headers(&HeaderMap::new(), 200);
         assert!(drainer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unanswered_requests_at_forced_shutdown_persist_a_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-shutdown-pause-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let rl = RateLimiter::load(dir.clone());
+            rl.update_from_headers("trade2_search", &ip_limit_headers("1:1:0"), 200);
+            rl.persist_unanswered_pause(Duration::from_secs(60));
+        }
+        let restarted = RateLimiter::load(dir.clone());
+        let status = restarted.status("trade2_search");
+        assert!(status.throttled && status.wait_secs > 50, "{status:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2637,6 +2721,10 @@ mod tests {
 
         let limit_2 = |state: &'static str| {
             let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static("trade-ab-policy"),
+            );
             h.insert(
                 HeaderName::from_static("x-rate-limit-ip"),
                 HeaderValue::from_static("2:60:60"),

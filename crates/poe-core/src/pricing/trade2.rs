@@ -88,17 +88,30 @@ impl Trade2Pricer {
         }
 
         let mut stats_degraded = false;
+        // Set when `/data/stats` failed for Rare/Magic gear: pricing may continue only if the
+        // query is still comparable without mods (DPS); otherwise this error is returned.
+        let mut stats_error: Option<anyhow::Error> = None;
         // Unidentified items are never priced (see `build_search_query`), so skip `/data/stats`
         // entirely: a visible implicit must not make the refusal wait on GGG rate limits.
         let stats_map = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
             && !item.unidentified
             && !item.mods.is_empty()
         {
-            // Propagate errors (instead of silently falling back to an empty index) so transient
-            // `/data/stats` timeouts or 429s are never cached as "No listings".
-            let (map, stale) = self.load_or_fetch_stats(cancel).await?;
-            stats_degraded = stale;
-            map
+            // Never silently fall back to an empty index for a cached "No listings": a failure
+            // either surfaces as an error or, for DPS-comparable weapons, prices uncached.
+            match self.load_or_fetch_stats(cancel).await {
+                Ok((map, stale)) => {
+                    stats_degraded = stale;
+                    map
+                }
+                Err(e) if e.is::<PricingError>() => return Err(e),
+                Err(e) => {
+                    warn!(error = %e, "trade2 stat index unavailable; trying a mod-less query");
+                    stats_degraded = true;
+                    stats_error = Some(e);
+                    HashMap::new()
+                }
+            }
         } else if item.rarity == ItemRarity::Unique
             && !item.unidentified
             && item.name.is_some()
@@ -128,6 +141,11 @@ impl Trade2Pricer {
         }
 
         let built = build_search_query(item, &stats_map, config, mode);
+        if let Some(e) = stats_error.take() {
+            if !built.has_comparability {
+                return Err(e).context("trade2 stat definitions unavailable");
+            }
+        }
         if !built.has_comparability {
             let note = if item.rarity == ItemRarity::Unique
                 && (item.unidentified || item.name.is_none())
@@ -183,6 +201,8 @@ impl Trade2Pricer {
             && !item.mods.is_empty()
         {
             Some("Base unique price (rolls not filtered)".into())
+        } else if stats_degraded && built.matched_mods == 0 && built.has_dps_filter {
+            Some("Mods not filtered (stat index unavailable); DPS only".into())
         } else {
             None
         };
@@ -1714,6 +1734,70 @@ Item Level: 80
         );
         let built = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
         assert!(built.has_comparability);
+    }
+
+    #[tokio::test]
+    async fn stats_outage_still_prices_dps_comparable_weapons_but_not_rings() {
+        let offline = || {
+            Client::builder()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+                .build()
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-stats-outage-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pricer = Trade2Pricer::new(
+            offline(),
+            Arc::new(RateLimiter::new()),
+            Arc::new(Trade2StatsStore::new(dir.clone())),
+            60,
+        );
+
+        let weapon = parse_item(
+            r#"Item Class: Quarterstaves
+Rarity: Rare
+Storm Pillar
+Striking Quarterstaff
+--------
+Physical Damage: 120-240
+Attacks per Second: 1.40
+--------
+Item Level: 82
+--------
++25 to Strength"#,
+        )
+        .unwrap();
+        let err = pricer
+            .price_item(&weapon, "Runes of Aldur", &Config::default(), SearchMode::Narrow, &RequestCancel::never())
+            .await
+            .unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("stat definitions unavailable"),
+            "a DPS-comparable weapon must get past the stats outage to the search: {err:#}"
+        );
+
+        let ring = parse_item(
+            r#"Item Class: Rings
+Rarity: Rare
+Doom Loop
+Gold Ring
+--------
+Item Level: 80
+--------
++30 to Spirit"#,
+        )
+        .unwrap();
+        let err = pricer
+            .price_item(&ring, "Runes of Aldur", &Config::default(), SearchMode::Narrow, &RequestCancel::never())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("stat definitions unavailable"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

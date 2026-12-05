@@ -39,8 +39,8 @@ const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// A client that stops reading must not pin an IPC slot; responses are also size-capped.
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
-/// Upper bound for letting dispatched GGG requests settle on Quit/SIGTERM.
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Minimum persisted API pause for GGG requests still unanswered when shutdown gives up.
+const SHUTDOWN_UNANSWERED_MIN_PAUSE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
@@ -281,9 +281,21 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
 
     // Refuse new GGG requests, then give already-dispatched ones a bounded chance to return so
     // their `Retry-After`/quota headers are applied and persisted before the process exits.
+    // Wait as long as a request can take (the HTTP timeout); anything still unanswered after
+    // that gets a conservative persisted pause instead of being forgotten.
     state.rate_limiter.begin_shutdown();
-    if !state.rate_limiter.drain_in_flight(SHUTDOWN_DRAIN_TIMEOUT).await {
-        warn!("shutting down with GGG requests still in flight; their headers are lost");
+    let http_timeout = Duration::from_secs(
+        state.runtime.read().await.config.pricing.http_timeout_secs,
+    );
+    if !state
+        .rate_limiter
+        .drain_in_flight(http_timeout + Duration::from_secs(1))
+        .await
+    {
+        warn!("GGG requests still unanswered at shutdown; persisting a conservative pause");
+        state
+            .rate_limiter
+            .persist_unanswered_pause(SHUTDOWN_UNANSWERED_MIN_PAUSE);
     }
     state.clipboard.disable().await;
     state.ui.shutdown().await;
@@ -930,12 +942,14 @@ async fn resolve_placement(
         cfg.overlay.offset_y,
         cfg.overlay.fallback_corner,
     )
+    // `hyprctl monitors` failed: let the UI anchor the configured corner on its chosen
+    // `GdkMonitor` from the measured card size.
     .unwrap_or(OverlayPlacement {
         monitor_name: String::new(),
         margin_left: 24,
         margin_top: 24,
         is_fallback: true,
-        anchor_corner: None,
+        anchor_corner: Some(cfg.overlay.fallback_corner),
     })
 }
 

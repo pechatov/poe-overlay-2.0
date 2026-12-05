@@ -528,7 +528,7 @@ impl Trade2Pricer {
             }
         }
 
-        let fetch_res = self.fetch_stats_remote(now, cancel).await;
+        let fetch_res = self.fetch_stats_remote(cancel).await;
         match fetch_res {
             Ok(entries) => Ok((entries, false)),
             Err(e) if e.is::<PricingError>() => Err(e),
@@ -548,7 +548,6 @@ impl Trade2Pricer {
 
     async fn fetch_stats_remote(
         &self,
-        now: u64,
         cancel: &RequestCancel,
     ) -> Result<HashMap<String, String>> {
         let Some(permit) = self
@@ -570,12 +569,15 @@ impl Trade2Pricer {
         }
         let body: TradeStatsResponse = resp.json().await?;
         let entries = parse_stats_response(body)?;
+        // Stamp TTL AFTER rate-limit wait, HTTP download, and parsing finish so a long backoff
+        // wait cannot make a freshly fetched stat index immediately expired.
+        let fetched_at_unix = now_unix();
 
         if let Some(parent) = self.stats_store.cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let disk = StatIndexDisk {
-            fetched_at_unix: now,
+            fetched_at_unix,
             entries: entries.clone(),
         };
         if let Ok(json_str) = serde_json::to_string(&disk) {
@@ -824,13 +826,13 @@ fn build_search_query(
                         first_val
                     };
                     let scaled = avg * factor;
-                    let integral_roll = m.values.iter().all(|v| v.fract() == 0.0);
-                    // Fractional rolls (e.g. +1.5 crit) keep two decimals at any magnitude:
-                    // flooring 1.275 to 1 would admit rolls a third lower than the original.
-                    let min_val = if integral_roll && scaled >= 1.0 {
-                        scaled.floor()
+                    // Never floor down below `avg * factor` (e.g. `+2 to Level of all Spell Skills`
+                    // * 0.85 = 1.7 must NOT floor to 1, which would admit +1 items at half the roll).
+                    // Strip IEEE-754 representation dust while guaranteeing `min_val >= scaled`.
+                    let min_val = if scaled.is_finite() && scaled > 0.0 {
+                        ((scaled * 10_000.0 - 1e-9).ceil() / 10_000.0).max(0.0)
                     } else {
-                        (scaled * 100.0).floor() / 100.0
+                        0.0
                     };
                     if min_val > 0.0 {
                         filter["value"] = json!({ "min": min_val });
@@ -914,7 +916,7 @@ fn build_search_query(
         };
         filters.insert(
             "equipment_filters".into(),
-            json!({ "filters": { "dps": { "min": (dps * factor).floor() } } }),
+            json!({ "filters": { "dps": { "min": (dps * factor).ceil() } } }),
         );
         has_dps_filter = true;
     }
@@ -1639,7 +1641,7 @@ Item Level: 81
         );
         assert_eq!(
             narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
-            62.0
+            62.9
         );
 
         let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
@@ -1671,7 +1673,7 @@ Item Level: 80
         );
 
         let narrow = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
-        // Fractional positive roll (0.5 * 0.85 = 0.425 -> 0.42) is preserved with a numeric min,
+        // Fractional positive roll (0.5 * 0.85 = 0.425) is preserved without rounding down,
         // while the negative/unbound roll is excluded rather than counted as filtered without min.
         assert_eq!(narrow.matched_mods, 1);
         assert_eq!(
@@ -1680,7 +1682,7 @@ Item Level: 80
         );
         assert_eq!(
             narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
-            0.42
+            0.425
         );
     }
 
@@ -1705,7 +1707,33 @@ Item Level: 80
         assert_eq!(narrow.matched_mods, 1);
         assert_eq!(
             narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
-            1.27
+            1.275
+        );
+    }
+
+    #[test]
+    fn narrow_stat_min_does_not_floor_low_integer_rolls() {
+        let raw = r#"Item Class: Wands
+Rarity: Rare
+Brimstone Spire
+Siphoning Wand
+--------
+Item Level: 80
+--------
++2 to Level of all Spell Skills"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "+# to level of all spell skills"),
+            "explicit.stat_spell_skills".into(),
+        );
+
+        let narrow = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        assert_eq!(narrow.matched_mods, 1);
+        // 2 * 0.85 = 1.7: must NOT floor to 1.0 (which would match +1 skill items).
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            1.7
         );
     }
 
@@ -2288,5 +2316,77 @@ Mirrored"#;
             "true"
         );
         assert_ne!(q_orig.payload, q_mirrored.payload);
+    }
+
+    #[tokio::test]
+    async fn stats_ttl_starts_after_rate_limit_wait_and_fetch() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            let body = r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_life","text":"+# to maximum Life","type":"explicit"}]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-stats-ttl-after-wait-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rl = Arc::new(RateLimiter::new());
+        // Pause `trade2_data` for 2s — LONGER than the 1s stats TTL below.
+        let mut pause_hdrs = HeaderMap::new();
+        pause_hdrs.insert(HeaderName::from_static("retry-after"), HeaderValue::from_static("2"));
+        rl.update_from_headers("trade2_data", &pause_hdrs, 429);
+
+        let store = Arc::new(Trade2StatsStore::new(dir.clone()));
+        let pricer = Trade2Pricer::new_with_base(
+            Client::new(),
+            rl,
+            store,
+            2, // 2s TTL: would already be expired if stamped before the 2s rate-limit wait!
+            format!("http://{addr}"),
+        );
+
+        let (entries1, stale1) = pricer
+            .load_or_fetch_stats(&RequestCancel::never())
+            .await
+            .unwrap();
+        assert!(!stale1);
+        assert_eq!(entries1.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Immediately checking again must hit the fresh cache instead of refetching `/data/stats`.
+        let (entries2, stale2) = pricer
+            .load_or_fetch_stats(&RequestCancel::never())
+            .await
+            .unwrap();
+        assert!(!stale2);
+        assert_eq!(entries2, entries1);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "freshly fetched stats must not immediately expire after a rate-limit wait"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

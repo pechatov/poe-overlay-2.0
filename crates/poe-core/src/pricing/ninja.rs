@@ -5,7 +5,7 @@ use anyhow::Result;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
@@ -53,12 +53,27 @@ impl CommodityPricer {
         league: &str,
         cancel: &RequestCancel,
     ) -> Result<Option<PriceResult>> {
+        Ok(self
+            .lookup_with_origin(item, league, cancel)
+            .await?
+            .map(|(res, _, _)| res))
+    }
+
+    /// Look up a commodity quote and return `(result, origin_unix, snapshot_ttl_secs)` so callers
+    /// can persist fresh poe.ninja quotes to `PriceCache` with their ORIGINAL fetch timestamp and
+    /// expiration (surviving offline daemon restarts without extending TTL).
+    pub async fn lookup_with_origin(
+        &self,
+        item: &ParsedItem,
+        league: &str,
+        cancel: &RequestCancel,
+    ) -> Result<Option<(PriceResult, u64, u64)>> {
         if cancel.is_cancelled() {
             return Err(PricingError::Cancelled.into());
         }
         let categories = overview_types_for_kind(item.kind);
         let key = item.base_type.to_ascii_lowercase();
-        let mut quote: Option<CommodityQuote> = None;
+        let mut matched: Option<(CommodityQuote, Instant)> = None;
 
         // Check each category incrementally: return immediately once a fresh quote is found
         // instead of waiting for unrelated fallback categories to finish fetching.
@@ -66,8 +81,8 @@ impl CommodityPricer {
             if cancel.is_cancelled() {
                 return Err(PricingError::Cancelled.into());
             }
-            if let Some(q) = self.fresh_quote_in_category(league, cat, &key).await {
-                quote = Some(q);
+            if let Some((q, fetched_at)) = self.fresh_quote_in_category(league, cat, &key).await {
+                matched = Some((q, fetched_at));
                 break;
             }
             if !self.is_category_fresh(league, cat).await {
@@ -83,17 +98,23 @@ impl CommodityPricer {
                     // Take the match from the response itself: the TTL governs only snapshot
                     // REUSE, so even `currency_ttl_secs = 0` still prices from a fresh fetch.
                     let fetched = items.get(&key).cloned();
-                    self.replace_category_snapshot(league, cat, items.into_iter().collect())
-                        .await;
+                    let fetched_at = Instant::now();
+                    self.replace_category_snapshot_at(
+                        league,
+                        cat,
+                        fetched_at,
+                        items.into_iter().collect(),
+                    )
+                    .await;
                     if let Some(q) = fetched {
-                        quote = Some(q);
+                        matched = Some((q, fetched_at));
                         break;
                     }
                 }
             }
         }
 
-        let Some(quote) = quote else {
+        let Some((quote, fetched_at)) = matched else {
             return Ok(None);
         };
 
@@ -124,26 +145,35 @@ impl CommodityPricer {
             .volume
             .map(|_| quote.primary_currency.clone());
 
-        Ok(Some(PriceResult {
-            source: quote.source,
-            currency,
-            min: unit_price,
-            median: unit_price,
-            mean: unit_price,
-            total_listings: None,
-            exchange_volume: quote.volume,
-            exchange_volume_currency,
-            listings: vec![],
-            stack_total: item.stack_size.map(|s| unit_price * (s as f64)),
-            trade_url: None,
-            mode_used: "commodity".into(),
-            cached: false,
-            unpriced: false,
-            skip_cache: true,
-            note,
-            league: Some(league.to_string()),
-            league_stale: false,
-        }))
+        let elapsed_secs = fetched_at.elapsed().as_secs();
+        let ttl_secs = self.snapshot_ttl.as_secs();
+        let origin_unix = now_unix().saturating_sub(elapsed_secs);
+        let can_cache = ttl_secs > 0 && elapsed_secs < ttl_secs;
+
+        Ok(Some((
+            PriceResult {
+                source: quote.source,
+                currency,
+                min: unit_price,
+                median: unit_price,
+                mean: unit_price,
+                total_listings: None,
+                exchange_volume: quote.volume,
+                exchange_volume_currency,
+                listings: vec![],
+                stack_total: item.stack_size.map(|s| unit_price * (s as f64)),
+                trade_url: None,
+                mode_used: "commodity".into(),
+                cached: false,
+                unpriced: false,
+                skip_cache: !can_cache,
+                note,
+                league: Some(league.to_string()),
+                league_stale: false,
+            },
+            origin_unix,
+            ttl_secs,
+        )))
     }
 
     async fn is_category_fresh(&self, league: &str, category: &str) -> bool {
@@ -158,19 +188,19 @@ impl CommodityPricer {
         league: &str,
         category: &str,
         key: &str,
-    ) -> Option<CommodityQuote> {
+    ) -> Option<(CommodityQuote, Instant)> {
         let guard = self.snapshots.read().await;
         guard
             .get(&(league.to_string(), category.to_string()))
             .filter(|snap| snap.fetched_at.elapsed() < self.snapshot_ttl)
-            .and_then(|snap| snap.quotes.get(key))
-            .cloned()
+            .and_then(|snap| snap.quotes.get(key).map(|q| (q.clone(), snap.fetched_at)))
     }
 
-    async fn replace_category_snapshot(
+    async fn replace_category_snapshot_at(
         &self,
         league: &str,
         category: &str,
+        fetched_at: Instant,
         items: Vec<(String, CommodityQuote)>,
     ) {
         let mut map = HashMap::with_capacity(items.len());
@@ -181,10 +211,49 @@ impl CommodityPricer {
         guard.insert(
             (league.to_string(), category.to_string()),
             CategorySnapshot {
-                fetched_at: Instant::now(),
+                fetched_at,
                 quotes: map,
             },
         );
+    }
+
+    #[cfg(test)]
+    async fn replace_category_snapshot(
+        &self,
+        league: &str,
+        category: &str,
+        items: Vec<(String, CommodityQuote)>,
+    ) {
+        self.replace_category_snapshot_at(league, category, Instant::now(), items)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_snapshot_for_test(
+        &self,
+        league: &str,
+        category: &str,
+        fetched_at: Instant,
+        item_key: &str,
+        exalted_value: f64,
+    ) {
+        self.replace_category_snapshot_at(
+            league,
+            category,
+            fetched_at,
+            vec![(
+                item_key.to_string(),
+                CommodityQuote {
+                    source: PriceSource::PoeNinja,
+                    primary_currency: "exalted".into(),
+                    primary_value: exalted_value,
+                    exalted_value: Some(exalted_value),
+                    volume: Some(100),
+                    change_7d: None,
+                },
+            )],
+        )
+        .await;
     }
 
     async fn fetch_poe_ninja_exchange(
@@ -422,6 +491,13 @@ struct PoeNinjaLine {
 struct PoeNinjaSparkline {
     #[serde(rename = "totalChange")]
     total_change: Option<f64>,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn url_encode(s: &str) -> String {

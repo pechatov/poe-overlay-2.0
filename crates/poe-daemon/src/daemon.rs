@@ -802,15 +802,14 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
     // so queued price checks never execute with mixed config/engine generations.
     // Carry over any previously confirmed auto-detected league when `(realm, league)` is unchanged
     // so fresh PriceCache entries stay readable offline after a non-league reload (e.g. renderer).
-    let new_renderer = {
+    let (new_renderer, creds_changed) = {
         let _cap = state.capture_lock.lock().await;
-        let prev_league = state
-            .runtime
-            .read()
-            .await
-            .pricing
-            .export_resolved_league()
-            .await;
+        let (prev_league, creds_changed) = {
+            let prev = state.runtime.read().await;
+            let changed = prev.config.poesessid != new_cfg.poesessid;
+            let league = prev.pricing.export_resolved_league().await;
+            (league, changed)
+        };
         new_engine.import_resolved_league(prev_league).await;
         let copy_mode = new_cfg.clipboard.copy_mode;
         let renderer = new_cfg.overlay.renderer.clone();
@@ -824,8 +823,16 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
             state.clipboard.disable().await;
             state.send_shortcut_guard.lock().unwrap().clear();
         }
-        renderer
+        (renderer, creds_changed)
     };
+    // When `POESESSID` changes or is removed on reload, immediately cancel any unsent requests
+    // still waiting on rate limits in the previous `PricingEngine` generation so the old cookie
+    // is never sent after `ipc reload` (already-dispatched requests still finish and record GGG
+    // rate-limit headers normally).
+    if creds_changed {
+        let cancel_gen = state.gen_coord.trigger_hide();
+        state.ui.hide(cancel_gen).await;
+    }
     state.ui.update_renderer(new_renderer).await;
 
     ClientResponse::Ok {

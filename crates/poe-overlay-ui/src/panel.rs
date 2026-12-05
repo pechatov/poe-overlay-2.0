@@ -428,9 +428,15 @@ impl PricePanel {
         }
         self.optional_rows.borrow_mut().clear();
         self.current_budget.set(budget);
-        // Hard upper bounds enforced by ScrolledWindow; card uses preferred width <= max_content_width.
-        self.scroller.set_min_content_width(budget.card_width);
-        self.scroller.set_max_content_width(budget.card_width);
+        // Hard upper bounds enforced by ScrolledWindow; GTK requires `min_content_width <=
+        // max_content_width` at every setter call, so raise max before min when widening and
+        // lower min before max when narrowing.
+        apply_width_bounds(
+            budget.card_width,
+            self.scroller.max_content_width(),
+            |w| self.scroller.set_min_content_width(w),
+            |w| self.scroller.set_max_content_width(w),
+        );
         self.scroller.set_max_content_height(budget.max_height);
         self.window.set_default_size(budget.card_width, -1);
         if budget.compact {
@@ -819,6 +825,24 @@ fn compact_indexed(raw: &str) -> &str {
     }
 }
 
+/// Update a `gtk4::ScrolledWindow`'s `(min_content_width, max_content_width)` pair without ever
+/// violating GTK's `min_content_width <= max_content_width` invariant when switching between
+/// narrow and wide outputs.
+fn apply_width_bounds(
+    new_width: i32,
+    current_max: i32,
+    set_min: impl FnOnce(i32),
+    set_max: impl FnOnce(i32),
+) {
+    if new_width >= current_max {
+        set_max(new_width);
+        set_min(new_width);
+    } else {
+        set_min(new_width);
+        set_max(new_width);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,5 +895,47 @@ mod tests {
         assert!(!ultrawide.compact);
         assert_eq!(ultrawide.max_listings, 5);
         assert_eq!(ultrawide.max_mods, 6);
+    }
+
+    #[test]
+    fn moving_panel_from_narrow_to_wide_monitor_never_violates_min_le_max() {
+        // Simulate GtkScrolledWindow enforcing `min <= max` on every individual setter call:
+        // GTK rejects `set_min(w)` if `w > current_max` (and warns/rejects `set_max(w)` if `w < current_min`).
+        let narrow = compute_card_budget(320, 400).card_width;
+        let wide = compute_card_budget(2560, 1440).card_width;
+        assert!(wide > narrow);
+
+        let min_w = Cell::new(narrow);
+        let max_w = Cell::new(narrow);
+
+        // Transition narrow -> wide: max MUST be raised before min.
+        apply_width_bounds(
+            wide,
+            max_w.get(),
+            |w| {
+                assert!(w <= max_w.get(), "GTK rejects min={w} > max={}", max_w.get());
+                min_w.set(w);
+            },
+            |w| {
+                assert!(w >= min_w.get(), "GTK rejects max={w} < min={}", min_w.get());
+                max_w.set(w);
+            },
+        );
+        assert_eq!((min_w.get(), max_w.get()), (wide, wide));
+
+        // Transition wide -> narrow: min MUST be lowered before max.
+        apply_width_bounds(
+            narrow,
+            max_w.get(),
+            |w| {
+                assert!(w <= max_w.get(), "GTK rejects min={w} > max={}", max_w.get());
+                min_w.set(w);
+            },
+            |w| {
+                assert!(w >= min_w.get(), "GTK rejects max={w} < min={}", min_w.get());
+                max_w.set(w);
+            },
+        );
+        assert_eq!((min_w.get(), max_w.get()), (narrow, narrow));
     }
 }

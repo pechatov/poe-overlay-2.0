@@ -1,6 +1,6 @@
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1615,6 +1615,11 @@ fn exhausted_rule_deadline(tracked: &TrackedRule, now: Instant) -> Option<(Strin
     Some((rule_scope_key(&tracked.rule), rem))
 }
 
+/// Conservative minimum API-wide pause applied on restart when `ratelimit_deadlines.json` still
+/// carries an unconfirmed in-flight reservation (crash or failed post-response disk write), so a
+/// lost `Retry-After` from that request cannot resume early.
+const UNCONFIRMED_RESTART_PAUSE_SECS: u64 = 60;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedDeadlinesFile {
     #[serde(default)]
@@ -1627,6 +1632,11 @@ struct PersistedDeadlinesFile {
     /// quota survives a restart instead of the bucket coming back cold.
     #[serde(default)]
     bucket_rules: HashMap<String, Vec<PersistedRule>>,
+    /// Set whenever a snapshot on disk still has an unanswered dispatched request whose response
+    /// (which may include a long `Retry-After`) was never successfully persisted. Cleared once
+    /// all dispatched requests settle and their final snapshot is written cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed_inflight_since_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1709,10 +1719,15 @@ struct BucketSnapshot<'a> {
 #[derive(Debug)]
 struct DeadlinePersister {
     path: PathBuf,
-    /// Lock order: `lock` before `route_policies` before `bucket_rules`.
+    /// Lock order: `lock` before `route_policies` before `bucket_rules` before `inflight_buckets`.
     lock: Mutex<HashMap<String, u64>>,
     route_policies: Mutex<HashMap<String, String>>,
     bucket_rules: Mutex<HashMap<String, Vec<PersistedRule>>>,
+    /// Buckets currently holding at least one dispatched request whose outcome has not yet settled.
+    inflight_buckets: Mutex<HashSet<String>>,
+    /// Set whenever a post-response disk write fails (e.g. ENOSPC), so `flush_if_dirty` /
+    /// `seal_persistence` retries persisting the latest in-memory deadlines (including `Retry-After`).
+    dirty: AtomicBool,
     /// Set to `true` (under `lock`) right before the daemon releases `daemon.lock` on shutdown,
     /// guaranteeing no lingering background task can overwrite `ratelimit_deadlines.json` after a
     /// successor daemon may have taken ownership of the file.
@@ -1720,7 +1735,7 @@ struct DeadlinePersister {
 }
 
 impl DeadlinePersister {
-    fn load(path: PathBuf) -> (Self, LoadedLimiterState) {
+    fn load(path: PathBuf, unconfirmed_restart_pause: Duration) -> (Self, LoadedLimiterState) {
         let now_ms = now_unix_ms();
         let mut active_ms = HashMap::new();
         let mut restored = HashMap::new();
@@ -1741,6 +1756,25 @@ impl DeadlinePersister {
                     );
                 }
             }
+            // If the previous process crashed or failed to persist a response (e.g. disk full on
+            // 429) while a dispatched request was still unconfirmed on disk, enforce a conservative
+            // API-wide pause so a lost `Retry-After` cannot be bypassed after restart.
+            if !unconfirmed_restart_pause.is_zero()
+                && let Some(since_ms) = parsed.unconfirmed_inflight_since_unix_ms
+            {
+                let pause_ms = (unconfirmed_restart_pause.as_millis() as u64)
+                    .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
+                let conservative_until = since_ms.saturating_add(pause_ms);
+                if conservative_until > now_ms {
+                    let rem_ms = conservative_until - now_ms;
+                    let key = format!("{GLOBAL_BUCKET}::unconfirmed_inflight");
+                    active_ms.insert(key.clone(), conservative_until);
+                    restored.insert(
+                        key,
+                        Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
+                    );
+                }
+            }
         }
         (
             Self {
@@ -1748,6 +1782,8 @@ impl DeadlinePersister {
                 lock: Mutex::new(active_ms),
                 route_policies: Mutex::new(route_policies.clone()),
                 bucket_rules: Mutex::new(bucket_rules.clone()),
+                inflight_buckets: Mutex::new(HashSet::new()),
+                dirty: AtomicBool::new(false),
                 sealed: AtomicBool::new(false),
             },
             LoadedLimiterState {
@@ -1758,8 +1794,19 @@ impl DeadlinePersister {
         )
     }
 
+    fn flush_if_dirty(&self) -> std::io::Result<()> {
+        if !self.dirty.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_snapshot(&guard)
+    }
+
     fn seal(&self) {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dirty.load(Ordering::SeqCst) {
+            let _ = self.write_snapshot(&guard);
+        }
         self.sealed.store(true, Ordering::SeqCst);
     }
 
@@ -1768,6 +1815,7 @@ impl DeadlinePersister {
         deadlines: &HashMap<String, u64>,
         route_policies: &HashMap<String, String>,
         bucket_rules: &HashMap<String, Vec<PersistedRule>>,
+        has_inflight: bool,
     ) -> std::io::Result<()> {
         if self.sealed.load(Ordering::SeqCst) {
             return Ok(());
@@ -1776,24 +1824,33 @@ impl DeadlinePersister {
             deadlines_unix_ms: deadlines.clone(),
             route_policies: route_policies.clone(),
             bucket_rules: bucket_rules.clone(),
+            unconfirmed_inflight_since_unix_ms: has_inflight.then(now_unix_ms),
         };
         if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
+            self.dirty.store(true, Ordering::SeqCst);
             warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
             return Err(e);
         }
+        self.dirty.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn write_snapshot(&self, deadlines: &HashMap<String, u64>) -> std::io::Result<()> {
         let route_policies = self.route_policies.lock().unwrap_or_else(|e| e.into_inner());
         let bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_snapshot_locked(deadlines, &route_policies, &bucket_rules)
+        let has_inflight = !self
+            .inflight_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        self.write_snapshot_locked(deadlines, &route_policies, &bucket_rules, has_inflight)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_bucket_to_maps(
         guard: &mut HashMap<String, u64>,
         bucket_rules: &mut HashMap<String, Vec<PersistedRule>>,
+        inflight_buckets: &mut HashSet<String>,
         now: Instant,
         now_ms: u64,
         key: &str,
@@ -1802,6 +1859,11 @@ impl DeadlinePersister {
         inflight_deadlines: &[(String, Option<Duration>)],
         cold_inflight_pause: Option<Duration>,
     ) {
+        if st.dispatched_in_flight > 0 {
+            inflight_buckets.insert(key.to_string());
+        } else {
+            inflight_buckets.remove(key);
+        }
         let pending_timeouts = st.pending_dispatched_timeouts(None);
         let captured: Vec<PersistedRule> = st
             .rules
@@ -1899,9 +1961,14 @@ impl DeadlinePersister {
         }
 
         let mut bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflight_buckets = self
+            .inflight_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         Self::apply_bucket_to_maps(
             &mut guard,
             &mut bucket_rules,
+            &mut inflight_buckets,
             now,
             now_ms,
             key,
@@ -1910,7 +1977,12 @@ impl DeadlinePersister {
             inflight_deadlines,
             cold_inflight_pause,
         );
-        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules)
+        self.write_snapshot_locked(
+            &guard,
+            &route_policies,
+            &bucket_rules,
+            !inflight_buckets.is_empty(),
+        )
     }
 
     /// Atomically persist a policy switch (`old_key -> new_key`) along with the updated
@@ -1999,10 +2071,15 @@ impl DeadlinePersister {
         }
 
         let mut bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflight_buckets = self
+            .inflight_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for snap in snapshots {
             Self::apply_bucket_to_maps(
                 &mut guard,
                 &mut bucket_rules,
+                &mut inflight_buckets,
                 now,
                 now_ms,
                 snap.key,
@@ -2012,7 +2089,12 @@ impl DeadlinePersister {
                 snap.cold_inflight_pause,
             );
         }
-        self.write_snapshot_locked(&guard, &route_policies, &bucket_rules)
+        self.write_snapshot_locked(
+            &guard,
+            &route_policies,
+            &bucket_rules,
+            !inflight_buckets.is_empty(),
+        )
     }
 
     /// Persist the current windows and usage of bucket `key` (called whenever its rules change).
@@ -2171,8 +2253,18 @@ impl RateLimiter {
     /// exhausted window deadlines (per bucket & scope) under `cache_dir/ratelimit_deadlines.json`
     /// and restores them before the first HTTP request.
     pub fn load(cache_dir: PathBuf) -> Self {
+        Self::load_with_unconfirmed_pause(
+            cache_dir,
+            Duration::from_secs(UNCONFIRMED_RESTART_PAUSE_SECS),
+        )
+    }
+
+    fn load_with_unconfirmed_pause(
+        cache_dir: PathBuf,
+        unconfirmed_restart_pause: Duration,
+    ) -> Self {
         let path = cache_dir.join("ratelimit_deadlines.json");
-        let (persister, loaded) = DeadlinePersister::load(path);
+        let (persister, loaded) = DeadlinePersister::load(path, unconfirmed_restart_pause);
         let LoadedLimiterState {
             deadlines: restored,
             route_policies,
@@ -2250,6 +2342,9 @@ impl RateLimiter {
         http_timeout: Duration,
         cancel: &RequestCancel,
     ) -> anyhow::Result<Option<RateLimitPermit>> {
+        // Retry any previously failed post-response write (e.g. transient ENOSPC on a 429)
+        // before attempting a new dispatch.
+        let _ = self.flush_dirty();
         let clamped_timeout = http_timeout.min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
         loop {
             let Some(mut permit) = self
@@ -2444,9 +2539,20 @@ impl RateLimiter {
         }
     }
 
-    /// Permanently prevent any further writes to `ratelimit_deadlines.json` (synchronizing with
-    /// any currently running disk write). Called on daemon shutdown before releasing `daemon.lock`
-    /// so no lingering task can overwrite a successor daemon's persisted quotas or `Retry-After`.
+    /// Retry persisting rate-limit state if an earlier post-response write failed (e.g. transient
+    /// ENOSPC during a 429). Also invoked automatically before `seal_persistence()`.
+    pub fn flush_dirty(&self) -> std::io::Result<()> {
+        if let Some(p) = self.persister.as_ref() {
+            p.flush_if_dirty()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Permanently prevent any further writes to `ratelimit_deadlines.json` (flushing any dirty
+    /// unsaved response state first and synchronizing with any currently running disk write).
+    /// Called on daemon shutdown before releasing `daemon.lock` so no lingering task can overwrite
+    /// a successor daemon's persisted quotas or `Retry-After`.
     pub fn seal_persistence(&self) {
         if let Some(p) = self.persister.as_ref() {
             p.seal();
@@ -4602,7 +4708,10 @@ mod tests {
             std::mem::forget(p);
         }
 
-        let rl2 = RateLimiter::load(dir.clone());
+        // Use zero unconfirmed-restart pause here to isolate and verify the per-window 5/5
+        // in-flight expiry recovery without sleeping 60s; the 60s unconfirmed-restart guard
+        // itself is verified in `failed_response_write_retries_on_flush_and_unconfirmed_snapshot_pauses_restart`.
+        let rl2 = RateLimiter::load_with_unconfirmed_pause(dir.clone(), Duration::ZERO);
         assert!(
             rl2.status("trade2_crash").throttled,
             "crash with the window-filling request in flight must keep 5/5 exhausted after restart"
@@ -4749,7 +4858,10 @@ mod tests {
             std::mem::forget(probe);
         }
 
-        let rl2 = RateLimiter::load(dir.clone());
+        // Isolate per-window 4/5 usage preservation across restart (the separate 60s global
+        // conservative pause on unconfirmed snapshots is tested in
+        // `failed_response_write_retries_on_flush_and_unconfirmed_snapshot_pauses_restart`).
+        let rl2 = RateLimiter::load_with_unconfirmed_pause(dir.clone(), Duration::ZERO);
         let st_before = rl2.status("trade2_search");
         assert!(
             !st_before.throttled,
@@ -4770,7 +4882,7 @@ mod tests {
         std::mem::forget(p5);
 
         // Restarting again after 5th request crashed must restore full exhaustion (5/5).
-        let rl3 = RateLimiter::load(dir.clone());
+        let rl3 = RateLimiter::load_with_unconfirmed_pause(dir.clone(), Duration::ZERO);
         assert!(
             rl3.status("trade2_search").throttled,
             "after 5th dispatched request crashed, restarted limiter must stay throttled"
@@ -5897,6 +6009,53 @@ mod tests {
             st.throttled && st.wait_secs >= 115,
             "sealed old limiter must not overwrite successor's 120s Retry-After: got {:?}",
             st
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_response_write_retries_on_flush_and_unconfirmed_snapshot_pauses_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-dirty-retry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rl = RateLimiter::load(dir.clone());
+        let mut p = rl.acquire("trade2_search").await;
+        assert!(p.mark_dispatched());
+
+        // Make cache_dir read-only between dispatch and 429 response (simulating disk full/EACCES).
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let mut h429 = HeaderMap::new();
+        h429.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("120"),
+        );
+        p.finish_with_headers(&h429, 429);
+
+        // Even BEFORE disk recovers, the on-disk snapshot still carries `unconfirmed_inflight_since_unix_ms`,
+        // so a restarted daemon enforces a conservative >= 55s pause instead of resuming early!
+        let restarted_before_flush = RateLimiter::load(dir.clone());
+        let st_unconfirmed = restarted_before_flush.status("trade2_search");
+        assert!(
+            st_unconfirmed.throttled && st_unconfirmed.wait_secs >= 55,
+            "unconfirmed pre-dispatch snapshot after failed 429 write must enforce conservative restart pause: got {:?}",
+            st_unconfirmed
+        );
+
+        // Once disk becomes writable again, `flush_dirty()` / `seal_persistence()` retries the
+        // failed 429 write and persists the full 120s Retry-After!
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        rl.flush_dirty().expect("dirty retry should succeed once dir is writable");
+        let restarted_after_flush = RateLimiter::load(dir.clone());
+        let st_flushed = restarted_after_flush.status("trade2_search");
+        assert!(
+            st_flushed.throttled && st_flushed.wait_secs >= 115,
+            "retried 429 snapshot must persist full 120s Retry-After: got {:?}",
+            st_flushed
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -420,9 +420,13 @@ impl PricingEngine {
             return Ok(hit);
         }
 
+        let mut cache_origin: Option<(u64, u64)> = None;
         let mut result = if item.kind.is_commodity() && ninja_supports_realm(&self.config.realm) {
-            match self.ninja.lookup(item, &league, cancel).await {
-                Ok(Some(res)) => res,
+            match self.ninja.lookup_with_origin(item, &league, cancel).await {
+                Ok(Some((res, origin_unix, snap_ttl))) => {
+                    cache_origin = Some((origin_unix, snap_ttl));
+                    res
+                }
                 Ok(None) => {
                     self.trade2
                         .price_item(item, &league, &self.config, mode, cancel)
@@ -452,7 +456,12 @@ impl PricingEngine {
 
         // Never cache unpriced or incomplete outcomes so transient issues don't poison the cache.
         if !result.unpriced && !result.skip_cache && ttl > 0 {
-            self.cache.insert(cache_key, result.clone(), ttl);
+            if let Some((origin_unix, snap_ttl)) = cache_origin {
+                self.cache
+                    .insert_with_origin(cache_key, result.clone(), origin_unix, snap_ttl.min(ttl));
+            } else {
+                self.cache.insert(cache_key, result.clone(), ttl);
+            }
         }
 
         Ok(result)
@@ -899,6 +908,85 @@ mod tests {
         assert!(
             res_restart.league_stale,
             "persisted league reused before refresh must be marked league_stale"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ninja_quote_persists_with_original_ttl_and_survives_offline_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-ninja-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.league = "Runes of Aldur".into();
+        cfg.realm = "poe2".into();
+        cfg.cache.currency_ttl_secs = 60;
+
+        let rl = Arc::new(RateLimiter::new());
+        let cache = Arc::new(PriceCache::load(dir.clone()));
+        let stats = Arc::new(trade2::Trade2StatsStore::new(dir.clone()));
+        let engine = PricingEngine::new_with_shared(cfg.clone(), rl.clone(), cache, stats).unwrap();
+
+        // Populate ninja's in-memory category snapshot with a quote fetched 20s ago.
+        engine
+            .ninja
+            .seed_snapshot_for_test(
+                "Runes of Aldur",
+                "Currency",
+                Instant::now() - Duration::from_secs(20),
+                "divine orb",
+                215.0,
+            )
+            .await;
+
+        let item = crate::item::parse_item(
+            "Item Class: Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20",
+        )
+        .unwrap();
+
+        let live = engine
+            .price_item(&item, None, &RequestCancel::never())
+            .await
+            .expect("live ninja snapshot lookup should succeed");
+        assert!(!live.cached);
+        assert!(!live.skip_cache, "fresh poe.ninja quote must be persisted to PriceCache");
+        assert!((live.median - 215.0).abs() < 1e-6);
+
+        // Simulate offline daemon restart: a fresh PricingEngine with unreachable HTTP clients
+        // must serve the persisted poe.ninja quote from disk!
+        let mut restarted = PricingEngine::new_with_shared(
+            cfg.clone(),
+            rl,
+            Arc::new(PriceCache::load(dir.clone())),
+            Arc::new(trade2::Trade2StatsStore::new(dir.clone())),
+        )
+        .unwrap();
+        let offline = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        restarted.public_http = offline.clone();
+        restarted.trade2_http = offline;
+
+        let after_restart = restarted
+            .price_item(&item, None, &RequestCancel::never())
+            .await
+            .expect("fresh poe.ninja quote must survive offline daemon restart");
+        assert!(after_restart.cached);
+        assert!((after_restart.median - 215.0).abs() < 1e-6);
+
+        // Because original fetch time (20s ago) was preserved, shrinking TTL to 15s immediately
+        // expires the entry (proving disk persistence did NOT extend the original TTL!).
+        let key = pricing_cache_key(&cfg, "Runes of Aldur", &item.hash, SearchMode::Narrow);
+        assert!(
+            restarted.cache.get_with_ttl(&key, 15).is_none(),
+            "persisting a 20s-old poe.ninja quote must not extend its TTL past original fetch time"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

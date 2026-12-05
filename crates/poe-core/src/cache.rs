@@ -120,15 +120,31 @@ impl PriceCache {
     }
 
     pub fn insert(&self, key: String, result: PriceResult, ttl_secs: u64) {
+        self.insert_with_origin(key, result, now_unix(), ttl_secs);
+    }
+
+    /// Insert a quote preserving its ORIGINAL upstream fetch timestamp (`origin_unix`) and TTL so
+    /// persisting an already-fetched snapshot quote (e.g. from poe.ninja) to disk never extends
+    /// its expiration beyond `origin_unix + ttl_secs`.
+    pub fn insert_with_origin(
+        &self,
+        key: String,
+        result: PriceResult,
+        origin_unix: u64,
+        ttl_secs: u64,
+    ) {
         let now = now_unix();
-        let expires_at_unix = now.saturating_add(ttl_secs);
+        let expires_at_unix = origin_unix.saturating_add(ttl_secs);
+        if ttl_secs == 0 || expires_at_unix <= now {
+            return;
+        }
         {
             let mut guard = self.entries.lock().unwrap();
             guard.insert(
                 key,
                 CacheEntry {
                     result,
-                    inserted_at_unix: now,
+                    inserted_at_unix: origin_unix,
                     expires_at_unix,
                 },
             );

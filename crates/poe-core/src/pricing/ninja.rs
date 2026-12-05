@@ -82,11 +82,9 @@ impl CommodityPricer {
                 if let Ok(items) = fetch_res {
                     // Take the match from the response itself: the TTL governs only snapshot
                     // REUSE, so even `currency_ttl_secs = 0` still prices from a fresh fetch.
-                    let fetched = items
-                        .iter()
-                        .find(|(name, _)| *name == key)
-                        .map(|(_, q)| q.clone());
-                    self.replace_category_snapshot(league, cat, items).await;
+                    let fetched = items.get(&key).cloned();
+                    self.replace_category_snapshot(league, cat, items.into_iter().collect())
+                        .await;
                     if let Some(q) = fetched {
                         quote = Some(q);
                         break;
@@ -193,7 +191,7 @@ impl CommodityPricer {
         &self,
         league: &str,
         overview_type: &str,
-    ) -> Result<Vec<(String, CommodityQuote)>> {
+    ) -> Result<HashMap<String, CommodityQuote>> {
         let url = format!(
             "https://poe.ninja/poe2/api/economy/exchange/current/overview?league={}&type={}",
             url_encode(league),
@@ -217,9 +215,12 @@ impl CommodityPricer {
     }
 }
 
+/// Returns one quote per item name. Synthetic core pairs (divine/exalted/chaos from
+/// `core.rates`) take priority over a duplicate `lines` entry because they define the
+/// conversion rates used for every other quote.
 fn parse_poe_ninja_response(
     body: PoeNinjaExchangeResponse,
-) -> Result<Vec<(String, CommodityQuote)>> {
+) -> Result<HashMap<String, CommodityQuote>> {
     let core = body
         .core
         .ok_or_else(|| anyhow::anyhow!("poe.ninja response missing core metadata"))?;
@@ -245,13 +246,13 @@ fn parse_poe_ninja_response(
             .or_insert_with(|| c_item.name.clone());
     }
 
-    let mut out = Vec::new();
+    let mut out: HashMap<String, CommodityQuote> = HashMap::new();
 
     // Synthesize core currency pairs ONLY when the required exchange rates are actually present.
     if primary == "divine"
         && let Some(ex_rate) = ex_per_primary
     {
-        out.push((
+        out.insert(
             "divine orb".to_string(),
             CommodityQuote {
                 primary_currency: "divine".into(),
@@ -261,8 +262,8 @@ fn parse_poe_ninja_response(
                 volume: None,
                 change_7d: None,
             },
-        ));
-        out.push((
+        );
+        out.insert(
             "exalted orb".to_string(),
             CommodityQuote {
                 primary_currency: "divine".into(),
@@ -272,12 +273,12 @@ fn parse_poe_ninja_response(
                 volume: None,
                 change_7d: None,
             },
-        ));
+        );
         if let Some(&chaos_per_div) = core.rates.get("chaos")
             && chaos_per_div.is_finite()
             && chaos_per_div > 0.0
         {
-            out.push((
+            out.insert(
                 "chaos orb".to_string(),
                 CommodityQuote {
                     primary_currency: "divine".into(),
@@ -287,7 +288,7 @@ fn parse_poe_ninja_response(
                     volume: None,
                     change_7d: None,
                 },
-            ));
+            );
         }
     }
 
@@ -301,17 +302,14 @@ fn parse_poe_ninja_response(
                 .volume_primary_value
                 .filter(|&v| v.is_finite() && v > 0.0)
                 .map(|v| v.round().max(1.0) as usize);
-            out.push((
-                name.to_ascii_lowercase(),
-                CommodityQuote {
-                    primary_currency: primary.clone(),
-                    primary_value: line.primary_value,
-                    exalted_value: ex_val,
-                    source: PriceSource::PoeNinja,
-                    volume,
-                    change_7d: line.sparkline.and_then(|s| s.total_change),
-                },
-            ));
+            out.entry(name.to_ascii_lowercase()).or_insert(CommodityQuote {
+                primary_currency: primary.clone(),
+                primary_value: line.primary_value,
+                exalted_value: ex_val,
+                source: PriceSource::PoeNinja,
+                volume,
+                change_7d: line.sparkline.and_then(|s| s.total_change),
+            });
         }
     }
 
@@ -574,6 +572,33 @@ mod tests {
         assert_eq!(res.exchange_volume_currency.as_deref(), Some("divine"));
     }
 
+    #[test]
+    fn duplicate_core_and_line_quotes_resolve_to_one_entry_with_core_priority() {
+        let mut rates = HashMap::new();
+        rates.insert("exalted".to_string(), 400.0);
+        let body = PoeNinjaExchangeResponse {
+            core: Some(PoeNinjaCore {
+                primary: "divine".into(),
+                rates,
+                items: vec![],
+            }),
+            items: vec![PoeNinjaItemMeta {
+                id: "exalted".into(),
+                name: "Exalted Orb".into(),
+            }],
+            lines: vec![PoeNinjaLine {
+                id: "exalted".into(),
+                primary_value: 0.003,
+                volume_primary_value: Some(900.0),
+                sparkline: None,
+            }],
+        };
+        let parsed = parse_poe_ninja_response(body).unwrap();
+        let ex = parsed.get("exalted orb").expect("exalted quote");
+        assert!((ex.primary_value - 1.0 / 400.0).abs() < 1e-12);
+        assert_eq!(ex.volume, None, "core rate wins over the duplicate line");
+    }
+
     #[tokio::test]
     async fn missing_exalted_rate_never_fabricates_one_to_one_quote() {
         let body = PoeNinjaExchangeResponse {
@@ -600,7 +625,7 @@ mod tests {
 
         let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         pricer
-            .replace_category_snapshot("Runes of Aldur", "Currency", parsed)
+            .replace_category_snapshot("Runes of Aldur", "Currency", parsed.into_iter().collect())
             .await;
 
         let raw = "Item Class: Stackable Currency\nRarity: Currency\nMirror of Kalandra\n--------\nStack Size: 1/10";

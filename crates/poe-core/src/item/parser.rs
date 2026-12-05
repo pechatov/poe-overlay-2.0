@@ -15,10 +15,13 @@ pub fn is_poe_item_text(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let mut lines = trimmed.lines().take(4);
-    let first = lines.next().unwrap_or_default().trim();
-    let second = lines.next().unwrap_or_default().trim();
-    first.starts_with("Item Class:") || first.starts_with("Rarity:") || second.starts_with("Rarity:")
+    // A real copy always has `Rarity:` with a known value on line 1 or 2 (after `Item Class:`);
+    // arbitrary text such as `Rarity: High` must never reach the trade2 query builder.
+    trimmed
+        .lines()
+        .take(2)
+        .filter_map(|l| l.trim().strip_prefix("Rarity:"))
+        .any(|r| parse_rarity(r.trim()) != ItemRarity::Unknown)
 }
 
 pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
@@ -59,6 +62,9 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
         }
     }
 
+    if rarity == ItemRarity::Unknown {
+        return Err(ParseError::NotAnItem);
+    }
     if title_lines.is_empty() {
         return Err(ParseError::IncompleteHeader);
     }
@@ -1027,5 +1033,16 @@ Item Level: 80
     fn non_item_text_rejected() {
         assert!(parse_item("hello world").is_err());
         assert!(!is_poe_item_text("just a random clipboard string"));
+    }
+
+    #[test]
+    fn unrecognized_rarity_header_is_not_an_item() {
+        let raw = "Rarity: High\nInternal notes";
+        assert!(!is_poe_item_text(raw));
+        assert!(matches!(parse_item(raw), Err(ParseError::NotAnItem)));
+
+        let with_class = "Item Class: Notes\nRarity: Secret\nQuarterly plan";
+        assert!(!is_poe_item_text(with_class));
+        assert!(parse_item(with_class).is_err());
     }
 }

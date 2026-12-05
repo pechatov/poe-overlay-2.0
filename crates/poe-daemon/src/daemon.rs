@@ -698,36 +698,44 @@ async fn handle_price_check(
 
             // Arm Wayland `offer.receive` strictly for this sendshortcut + wait window so
             // one-shot clipboards copied outside price-checks are never consumed.
+            //
+            // Separate display cancellation from capture completion: once Ctrl+C has been handed
+            // to `hyprctl`, hold `capture_lock` until either the game's selection arrives (and is
+            // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
+            // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let _capture_arm = state.clipboard.arm_capture();
+                let mut capture_arm = Some(state.clipboard.arm_capture());
                 let dispatch_start_mono_ms = now_monotonic_ms();
-                let capture = async {
-                    hypr::send_copy_shortcut_to_address(&target_address)
-                        .await
-                        .map_err(|e| format!("sendshortcut failed: {e}"))?;
-                    Ok::<_, String>(
-                        state
-                            .clipboard
-                            .wait_for_fresh_event(
-                                watch_epoch,
-                                seq_before,
-                                dispatch_start_mono_ms,
-                                Duration::from_millis(cfg.clipboard.copy_timeout_ms),
-                            )
-                            .await,
-                    )
-                };
-                // The whole armed section (slow `hyprctl` included) aborts on `Hide`/newer hotkey:
-                // this drops the capture arm, so no unrelated one-shot copy is read, and releases
-                // `capture_lock` for the next check.
-                let outcome = tokio::select! {
+                if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
+                    return ClientResponse::Error {
+                        message: format!("sendshortcut failed: {e}"),
+                    };
+                }
+                let copy_timeout = Duration::from_millis(cfg.clipboard.copy_timeout_ms);
+                let wait_started = Instant::now();
+                let mut wait_fut = std::pin::pin!(state.clipboard.wait_for_fresh_event(
+                    watch_epoch,
+                    seq_before,
+                    dispatch_start_mono_ms,
+                    copy_timeout,
+                ));
+                tokio::select! {
                     biased;
-                    _ = state.gen_coord.invalidated(check_token) => Ok(None),
-                    res = capture => res,
-                };
-                match outcome {
-                    Ok(ev) => ev,
-                    Err(message) => return ClientResponse::Error { message },
+                    ev = &mut wait_fut => ev,
+                    _ = state.gen_coord.invalidated(check_token) => {
+                        // Disarm payload transfer immediately so no unrelated paste-once is read,
+                        // then drain any in-flight Ctrl+C selection (or remaining timeout) before
+                        // releasing `capture_lock`.
+                        capture_arm.take();
+                        let remaining = copy_timeout.saturating_sub(wait_started.elapsed());
+                        if !remaining.is_zero() {
+                            let _ = state
+                                .clipboard
+                                .wait_for_any_selection_after(watch_epoch, seq_before, remaining)
+                                .await;
+                        }
+                        None
+                    }
                 }
             };
 

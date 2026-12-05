@@ -308,6 +308,44 @@ impl ClipboardWatcher {
         timeout(SYNC_BARRIER_TIMEOUT, rx).await.ok()?.ok()?
     }
 
+    /// Drain-wait until ANY post-barrier `selection` event arrives in `expected_epoch` (even when
+    /// unarmed so no payload transfer runs) or `max_wait` elapses. Used after an invalidated
+    /// `sendshortcut` so the game's delayed Ctrl+C selection is consumed before releasing
+    /// `capture_lock` to the next hotkey.
+    pub async fn wait_for_any_selection_after(
+        &self,
+        expected_epoch: u64,
+        since_seq: u64,
+        max_wait: Duration,
+    ) -> bool {
+        let mut rx = self.rx.clone();
+        {
+            let cur = rx.borrow_and_update().clone();
+            if !cur.ready || cur.epoch != expected_epoch {
+                return false;
+            }
+            if self.assigned_seq.load(Ordering::SeqCst) > since_seq {
+                return true;
+            }
+        }
+        let assigned = self.assigned_seq.clone();
+        let fut = async {
+            loop {
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+                let cur = rx.borrow().clone();
+                if !cur.ready || cur.epoch != expected_epoch {
+                    return false;
+                }
+                if assigned.load(Ordering::SeqCst) > since_seq {
+                    return true;
+                }
+            }
+        };
+        timeout(max_wait, fut).await.unwrap_or(false)
+    }
+
     /// Wait for a genuine post-barrier `selection` event with text in the SAME `expected_epoch`.
     /// Events without text (cleared selection, non-text offers) are skipped so a following text
     /// offer within `max_wait` is still captured.

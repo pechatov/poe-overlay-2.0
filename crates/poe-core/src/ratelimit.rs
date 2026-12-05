@@ -616,29 +616,79 @@ pub struct RateLimitPermit {
     probe: bool,
 }
 
+const COLD_DISPATCH_PAUSE: Duration = Duration::from_secs(2);
+
+/// Returns `true` when `st` still has capacity for the permit currently holding one of its
+/// `in_flight` slots (so `st.in_flight - 1` counts only OTHER in-flight permits).
+fn quota_allows_this_permit(st: &BucketState, now: Instant) -> bool {
+    if st.blocked_until.is_some_and(|u| u > now) {
+        return false;
+    }
+    let other_in_flight = st.in_flight.saturating_sub(1);
+    if (st.rules.is_empty() || st.recovering_from_backoff) && other_in_flight > 0 {
+        return false;
+    }
+    for tracked in &st.rules {
+        if tracked.rule.max_hits > 0
+            && effective_hits_for_rule(tracked, other_in_flight, now) >= tracked.rule.max_hits
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_inflight_deadlines(st: &BucketState, now: Instant) -> Vec<(String, Option<Duration>)> {
+    st.rules
+        .iter()
+        .map(|tracked| {
+            let key = format!("{}_inflight", rule_scope_key(&tracked.rule));
+            let rem = (st.in_flight > 0)
+                .then(|| {
+                    let mut projected = tracked.clone();
+                    let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                    projected
+                        .unconfirmed_expiries
+                        .extend(std::iter::repeat_n(exp, st.in_flight as usize));
+                    exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
+                })
+                .flatten();
+            (key, rem)
+        })
+        .collect()
+}
+
+fn cold_inflight_pause_for(st: &BucketState) -> Option<Duration> {
+    (st.rules.is_empty() && st.dispatched_in_flight > 0).then_some(COLD_DISPATCH_PAUSE)
+}
+
 impl RateLimitPermit {
     /// Mark that the HTTP request has been handed to the network layer. If the permit is
     /// later dropped without response headers (e.g. network timeout), the quota is accounted
     /// conservatively because GGG may already have counted the request.
     ///
-    /// If in-flight requests fill any tracked window, a conservative deadline is persisted BEFORE
-    /// dispatch so a daemon crash before the response cannot reopen the exhausted window.
+    /// Persists crash-recovery state (including a conservative pause marker for cold buckets
+    /// without rules yet) BEFORE returning `true`, and re-checks both the global pause and this
+    /// bucket's live rules under its lock right before handing off to the HTTP client.
     ///
-    /// Returns `false` (leaving the permit undispatched, so dropping it consumes no quota) when an
-    /// API-wide pause was published after this permit was issued: the global check runs last,
-    /// after the possibly slow disk write, right before the caller sends.
+    /// Returns `false` (leaving the permit undispatched, so dropping it consumes no quota) when
+    /// an API-wide pause, shutdown, or a concurrent response exhausting this bucket's quota
+    /// invalidated the reservation before dispatch.
     pub fn mark_dispatched(&mut self) -> bool {
-        if let Some(persister) = self.persister.as_ref() {
-            let st = self.state.lock().unwrap();
-            sync_inflight_deadlines(&st, &self.bucket_name, persister);
-        }
-        // Persist this request as pending BEFORE the final pause check, so the (slow) disk write
-        // never sits between that check and the send; a refused dispatch is rolled back below.
         {
             let mut st = self.state.lock().unwrap();
+            let now = Instant::now();
+            if self.registry.global_delay(now).is_some()
+                || self.registry.shutting_down.load(Ordering::SeqCst)
+                || !quota_allows_this_permit(&st, now)
+            {
+                return false;
+            }
             st.dispatched_in_flight += 1;
             if let Some(persister) = self.persister.as_ref() {
-                persister.record_bucket_rules(&self.bucket_name, &st);
+                let inflight = compute_inflight_deadlines(&st, now);
+                let cold = cold_inflight_pause_for(&st);
+                persister.commit_bucket_snapshot(&self.bucket_name, &st, 0, &[], &inflight, cold);
             }
         }
         if self.probe
@@ -647,20 +697,35 @@ impl RateLimitPermit {
             self.registry
                 .sync_probe_deadlines(&self.bucket_name, persister, true);
         }
-        if self.registry.global_delay(Instant::now()).is_some()
-            || self.registry.shutting_down.load(Ordering::SeqCst)
+        // Final re-check under the bucket lock AFTER disk writes (which may have yielded while
+        // another response arrived and exhausted a window on this policy).
         {
             let mut st = self.state.lock().unwrap();
-            st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-            if let Some(persister) = self.persister.as_ref() {
-                persister.record_bucket_rules(&self.bucket_name, &st);
-                drop(st);
-                if self.probe {
-                    self.registry
-                        .sync_probe_deadlines(&self.bucket_name, persister, false);
+            let now = Instant::now();
+            if self.registry.global_delay(now).is_some()
+                || self.registry.shutting_down.load(Ordering::SeqCst)
+                || !quota_allows_this_permit(&st, now)
+            {
+                st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                if let Some(persister) = self.persister.as_ref() {
+                    let inflight = compute_inflight_deadlines(&st, now);
+                    let cold = cold_inflight_pause_for(&st);
+                    persister.commit_bucket_snapshot(
+                        &self.bucket_name,
+                        &st,
+                        0,
+                        &[],
+                        &inflight,
+                        cold,
+                    );
+                    drop(st);
+                    if self.probe {
+                        self.registry
+                            .sync_probe_deadlines(&self.bucket_name, persister, false);
+                    }
                 }
+                return false;
             }
-            return false;
         }
         self.dispatched = true;
         true
@@ -678,11 +743,19 @@ impl RateLimitPermit {
             let server_deadlines =
                 apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
             if let Some(persister) = self.persister.as_ref() {
-                for (scope_key, rem) in server_deadlines {
-                    persister.record_deadline(&self.bucket_name, &scope_key, rem);
-                }
-                sync_inflight_deadlines(&st, &self.bucket_name, persister);
-                persister.record_bucket_rules(&self.bucket_name, &st);
+                let now = Instant::now();
+                let inflight = compute_inflight_deadlines(&st, now);
+                let cold = cold_inflight_pause_for(&st);
+                // Atomically clear any cold-dispatch marker and publish the newly learned rules
+                // and deadlines in a single disk snapshot.
+                persister.commit_bucket_snapshot(
+                    &self.bucket_name,
+                    &st,
+                    0,
+                    &server_deadlines,
+                    &inflight,
+                    cold,
+                );
             }
         }
         after_response(
@@ -707,27 +780,6 @@ impl RateLimitPermit {
         }
         self.settled = true;
         self.released.notify_waiters();
-    }
-}
-
-/// Persist (or clear) one conservative deadline per tracked window that accounts for EVERY request
-/// still in flight, recomputed under the bucket lock on each dispatch/settle. A settled permit can
-/// therefore never erase crash protection that another in-flight request still needs.
-fn sync_inflight_deadlines(st: &BucketState, bucket: &str, persister: &DeadlinePersister) {
-    let now = Instant::now();
-    for tracked in &st.rules {
-        let key = format!("{}_inflight", rule_scope_key(&tracked.rule));
-        let rem = (st.in_flight > 0)
-            .then(|| {
-                let mut projected = tracked.clone();
-                let exp = now + Duration::from_secs(tracked.rule.period_secs);
-                projected
-                    .unconfirmed_expiries
-                    .extend(std::iter::repeat_n(exp, st.in_flight as usize));
-                exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
-            })
-            .flatten();
-        persister.replace_deadline(bucket, &key, rem);
     }
 }
 
@@ -780,11 +832,17 @@ impl Drop for RateLimitPermit {
                     }
                 }
                 if let Some(persister) = self.persister.as_ref() {
-                    for (scope_key, rem) in persisted_deadlines {
-                        persister.record_deadline(&self.bucket_name, &scope_key, rem);
-                    }
-                    sync_inflight_deadlines(&st, &self.bucket_name, persister);
-                    persister.record_bucket_rules(&self.bucket_name, &st);
+                    let now = Instant::now();
+                    let inflight = compute_inflight_deadlines(&st, now);
+                    let cold = cold_inflight_pause_for(&st);
+                    persister.commit_bucket_snapshot(
+                        &self.bucket_name,
+                        &st,
+                        0,
+                        &persisted_deadlines,
+                        &inflight,
+                        cold,
+                    );
                 }
             }
             propagate_unconfirmed(
@@ -991,6 +1049,73 @@ impl DeadlinePersister {
         if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
             warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
         }
+    }
+
+    /// Atomically publish bucket rules, server-confirmed deadlines, recomputed in-flight
+    /// projections, and the cold-bucket dispatch marker in a single disk snapshot.
+    fn commit_bucket_snapshot(
+        &self,
+        key: &str,
+        st: &BucketState,
+        extra_pending: u32,
+        server_deadlines: &[(String, Duration)],
+        inflight_deadlines: &[(String, Option<Duration>)],
+        cold_inflight_pause: Option<Duration>,
+    ) {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let pending = st.dispatched_in_flight + extra_pending;
+        let captured: Vec<PersistedRule> = st
+            .rules
+            .iter()
+            .map(|t| {
+                let mut r = PersistedRule::capture(t, now, now_ms);
+                let until = now_ms + t.rule.period_secs.saturating_mul(1000);
+                r.unconfirmed_until_unix_ms
+                    .extend(std::iter::repeat_n(until, pending as usize));
+                r
+            })
+            .collect();
+
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now_ms);
+
+        for (scope_key, rem) in server_deadlines {
+            if !rem.is_zero() {
+                let dkey = format!("{key}::{scope_key}");
+                let deadline_ms = now_ms.saturating_add(rem.as_millis() as u64);
+                let entry = guard.entry(dkey).or_insert(0);
+                if deadline_ms > *entry {
+                    *entry = deadline_ms;
+                }
+            }
+        }
+        for (scope_key, rem_opt) in inflight_deadlines {
+            let dkey = format!("{key}::{scope_key}");
+            match rem_opt.filter(|d| !d.is_zero()) {
+                Some(rem) => {
+                    guard.insert(dkey, now_ms.saturating_add(rem.as_millis() as u64));
+                }
+                None => {
+                    guard.remove(&dkey);
+                }
+            }
+        }
+        let cold_key = format!("{key}::cold_inflight");
+        match cold_inflight_pause.filter(|d| !d.is_zero()) {
+            Some(rem) => {
+                guard.insert(cold_key, now_ms.saturating_add(rem.as_millis() as u64));
+            }
+            None => {
+                guard.remove(&cold_key);
+            }
+        }
+
+        self.bucket_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), captured);
+        self.write_snapshot(&guard);
     }
 
     /// Persist the current windows and usage of bucket `key` (called whenever its rules change).
@@ -3439,5 +3564,101 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mark_dispatched_rechecks_bucket_quota_after_concurrent_response_exhausts_window() {
+        let rl = RateLimiter::new();
+        let make_hdrs = |hits: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static("trade-search-request-limit"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:1:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(hits),
+            );
+            h
+        };
+
+        // Prime bucket with 0/2 used so two concurrent permits can be issued.
+        rl.update_from_headers("trade2_search", &make_hdrs("0:1:0"), 200);
+        let p1 = rl.acquire("trade2_search").await;
+        let mut p2 = rl.acquire("trade2_search").await;
+
+        // Before p2 calls mark_dispatched(), p1 finishes with HTTP 200 reporting 2/2 (e.g. browser
+        // used the other slot on the same IP) with NO Retry-After and NO penalty.
+        p1.finish_with_headers(&make_hdrs("2:1:0"), 200);
+
+        // p2 must be refused before handing off to HTTP rather than exceeding GGG's 2/2 quota!
+        assert!(
+            !p2.mark_dispatched(),
+            "mark_dispatched must re-check live bucket rules and refuse when quota is exhausted"
+        );
+        drop(p2);
+        assert!(rl.status("trade2_search").throttled);
+    }
+
+    #[tokio::test]
+    async fn crash_during_first_cold_request_without_rules_restores_conservative_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-cold-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            // Completely cold limiter: zero known rules yet.
+            let rl1 = RateLimiter::load(dir.clone());
+            let mut p1 = rl1.acquire("trade2_cold_first").await;
+            assert!(p1.mark_dispatched());
+            // Hard crash (SIGKILL): Drop never runs.
+            std::mem::forget(p1);
+        }
+
+        // Brand-new limiter after restart must restore the conservative pause from the cold marker!
+        let rl2 = RateLimiter::load(dir.clone());
+        assert!(
+            rl2.status("trade2_cold_first").throttled,
+            "cold first request in flight across SIGKILL must restore a conservative pause"
+        );
+
+        // Once a real response with rules arrives, the cold marker is cleared atomically alongside
+        // the received rules (verified by loading a 3rd limiter with a non-exhausted 1/5 window).
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:60:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        let rl3_dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-cold-clear-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&rl3_dir);
+        fs::create_dir_all(&rl3_dir).unwrap();
+        {
+            let rl_a = RateLimiter::load(rl3_dir.clone());
+            let mut p = rl_a.acquire("trade2_cold_clear").await;
+            assert!(p.mark_dispatched());
+            p.finish_with_headers(&h, 200);
+        }
+        let rl_b = RateLimiter::load(rl3_dir.clone());
+        assert!(
+            !rl_b.status("trade2_cold_clear").throttled,
+            "cold_inflight marker must be cleared atomically when first response rules are saved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&rl3_dir);
     }
 }

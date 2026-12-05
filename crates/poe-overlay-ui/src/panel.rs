@@ -113,10 +113,11 @@ impl PricePanel {
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("poe-card");
 
-        // Wrap card in a non-interactive ScrolledWindow with hard max_content_width/height so
-        // GTK4 strictly bounds the surface within the target monitor even on long unbroken URLs.
+        // Wrap card in a non-interactive ScrolledWindow with `PolicyType::External` on BOTH axes
+        // so GTK4 decouples window minimum width/height from children and strictly enforces
+        // `max_content_width`/`max_content_height` even under large fonts on narrow monitors.
         let scroller = ScrolledWindow::builder()
-            .hscrollbar_policy(PolicyType::Never)
+            .hscrollbar_policy(PolicyType::External)
             .vscrollbar_policy(PolicyType::External)
             .propagate_natural_width(true)
             .propagate_natural_height(true)
@@ -216,11 +217,13 @@ impl PricePanel {
         price_row.append(&main_lbl);
 
         let src_badge = Label::new(Some(price.source.label()));
+        src_badge.set_ellipsize(pango::EllipsizeMode::End);
         src_badge.add_css_class("poe-badge");
         price_row.append(&src_badge);
 
         if price.cached {
             let cached_badge = Label::new(Some("cached"));
+            cached_badge.set_ellipsize(pango::EllipsizeMode::End);
             cached_badge.add_css_class("poe-badge");
             cached_badge.add_css_class("poe-badge-cached");
             price_row.append(&cached_badge);
@@ -281,6 +284,9 @@ impl PricePanel {
                 );
                 let lbl = Label::new(Some(&text));
                 lbl.set_xalign(0.0);
+                lbl.set_ellipsize(pango::EllipsizeMode::End);
+                lbl.set_width_chars(1);
+                lbl.set_max_width_chars(budget.max_width_chars);
                 lbl.add_css_class("poe-listing-row");
                 self.append_optional(&lbl);
             }

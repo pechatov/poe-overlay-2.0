@@ -248,25 +248,6 @@ impl ClipboardWatcher {
         Some((guard, seq_before_dispatch))
     }
 
-    /// Synchronously advance the armed capture window's minimum sequence boundary to the latest
-    /// `assigned_seq` already observed by the Wayland subscriber thread (zero `.await`, zero
-    /// compositor roundtrip).
-    ///
-    /// Called right after the final post-arm focus verification and immediately before
-    /// `sendshortcut`, so any unrelated selection that arrived during that focus check is excluded
-    /// from `wait_for_fresh_event`. Returns `None` if the subscriber reconnected or the arm was
-    /// superseded.
-    pub fn advance_arm_min_seq(&self, guard: &CaptureArmGuard) -> Option<u64> {
-        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let (armed_id, armed_epoch, min_seq) = g.armed?;
-        if armed_id != guard.arm_id || armed_epoch != g.epoch {
-            return None;
-        }
-        let next_seq = g.assigned_seq.max(min_seq);
-        g.armed = Some((armed_id, armed_epoch, next_seq));
-        Some(next_seq)
-    }
-
     /// Start the native Wayland clipboard subscriber and wait briefly for its initial
     /// `wl_display::sync` handshake to complete.
     pub async fn enable(&self) {
@@ -845,7 +826,7 @@ fn arm_after_draining_socket(
     active_arm_id: &AtomicU64,
 ) -> Result<Option<u64>> {
     const MAX_ARM_DRAIN_ROUNDS: usize = 16;
-    const MAX_ARM_DRAIN_DURATION: Duration = Duration::from_millis(40);
+    const MAX_ARM_DRAIN_DURATION: Duration = Duration::from_millis(5);
     gate.lock().unwrap_or_else(|e| e.into_inner()).armed = None;
     let drain_deadline = Instant::now() + MAX_ARM_DRAIN_DURATION;
 
@@ -2495,22 +2476,26 @@ mod tests {
                 }
             }
 
-            // Send INITIAL_DEV_SYNC_ID done + FIRST HALF of `selection(old_offer)` while DISARMED!
-            let _ = conn.write_all(&build_wl_msg(
+            // Send INITIAL_DEV_SYNC_ID done + FIRST HALF of `selection(old_offer)` in ONE atomic
+            // write so the client MUST read the partial 6 bytes while DISARMED before sending
+            // `wl_display::sync(cb_id)`.
+            let mut mime_payload = Vec::new();
+            encode_wl_str(&mut mime_payload, "text/plain;charset=utf-8");
+            let old_sel_bytes = build_wl_msg(DATA_CONTROL_DEV_ID, 1, &old_offer.to_ne_bytes());
+            let mut pre_arm = Vec::new();
+            pre_arm.extend_from_slice(&build_wl_msg(
                 INITIAL_DEV_SYNC_ID,
                 0,
                 &0u32.to_ne_bytes(),
             ));
-            let _ = conn.write_all(&build_wl_msg(
+            pre_arm.extend_from_slice(&build_wl_msg(
                 DATA_CONTROL_DEV_ID,
                 0,
                 &old_offer.to_ne_bytes(),
             ));
-            let mut mime_payload = Vec::new();
-            encode_wl_str(&mut mime_payload, "text/plain;charset=utf-8");
-            let _ = conn.write_all(&build_wl_msg(old_offer, 0, &mime_payload));
-            let old_sel_bytes = build_wl_msg(DATA_CONTROL_DEV_ID, 1, &old_offer.to_ne_bytes());
-            let _ = conn.write_all(&old_sel_bytes[..6]);
+            pre_arm.extend_from_slice(&build_wl_msg(old_offer, 0, &mime_payload));
+            pre_arm.extend_from_slice(&old_sel_bytes[..6]);
+            let _ = conn.write_all(&pre_arm);
             let _ = conn.flush();
 
             // Wait for client's `wl_display::sync` (which proves client read the first 6 bytes
@@ -2732,29 +2717,5 @@ mod tests {
             vec![(offer_1, 1), (offer_2, 1)],
             "both pre-arm offers must ONLY be destroyed (opcode 1), never received (opcode 0)"
         );
-
-        // Verify `advance_arm_min_seq` advances min_seq synchronously and rejects epoch mismatch.
-        let watcher = ClipboardWatcher {
-            tx: state_tx.clone(),
-            rx: state_tx.subscribe(),
-            gate: gate.clone(),
-            latest_text_offer: latest_text_offer.clone(),
-            active_arm_id: Arc::new(AtomicU64::new(77)),
-            next_arm_id: Arc::new(AtomicU64::new(77)),
-            control: Arc::new(Mutex::new(None)),
-        };
-        let guard = CaptureArmGuard {
-            gate: gate.clone(),
-            active_arm_id: watcher.active_arm_id.clone(),
-            arm_id: 77,
-        };
-        gate.lock().unwrap().assigned_seq = 5;
-        assert_eq!(watcher.advance_arm_min_seq(&guard), Some(5));
-        assert_eq!(gate.lock().unwrap().armed, Some((77, 1, 5)));
-
-        // Reconnect (epoch change) invalidates `advance_arm_min_seq`.
-        gate.lock().unwrap().epoch = 2;
-        assert_eq!(watcher.advance_arm_min_seq(&guard), None);
-        drop(guard);
     }
 }

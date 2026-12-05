@@ -134,7 +134,7 @@ const UI_COMMAND_QUEUE: usize = 64;
 
 fn parent_still_alive(expected_parent_pid: Option<u32>) -> bool {
     match expected_parent_pid {
-        Some(expected) => std::os::unix::process::parent_id() == expected,
+        Some(expected) => unsafe { libc::getppid() as u32 == expected },
         None => true,
     }
 }

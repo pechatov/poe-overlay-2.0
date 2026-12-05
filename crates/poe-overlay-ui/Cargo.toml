@@ -13,6 +13,7 @@ anyhow.workspace = true
 clap.workspace = true
 gtk4 = { version = "0.11", features = ["v4_14"] }
 gtk4-layer-shell = "0.9"
+libc = "0.2"
 poe-core = { path = "../poe-core" }
 serde.workspace = true
 serde_json.workspace = true

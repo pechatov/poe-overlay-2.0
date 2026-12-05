@@ -2,7 +2,8 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1768,39 +1769,77 @@ impl DeadlinePersister {
         let mut restored = HashMap::new();
         let mut route_policies = HashMap::new();
         let mut bucket_rules = HashMap::new();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<PersistedDeadlinesFile>(&raw)
-        {
-            route_policies = parsed.route_policies;
-            bucket_rules = parsed.bucket_rules;
-            for (bucket, deadline_ms) in parsed.deadlines_unix_ms {
-                if deadline_ms > now_ms {
-                    let rem_ms = deadline_ms - now_ms;
-                    active_ms.insert(bucket.clone(), deadline_ms);
-                    restored.insert(
-                        bucket,
-                        Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
-                    );
-                }
-            }
-            // If the previous process crashed or failed to persist a response (e.g. disk full on
-            // 429) while a dispatched request was still unconfirmed on disk, enforce a conservative
-            // API-wide pause so a lost `Retry-After` cannot be bypassed after restart.
-            if !unconfirmed_restart_pause.is_zero()
-                && let Some(since_ms) = parsed.unconfirmed_inflight_since_unix_ms
-            {
-                let pause_ms = (unconfirmed_restart_pause.as_millis() as u64)
-                    .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
-                let conservative_until = since_ms.saturating_add(pause_ms);
-                if conservative_until > now_ms {
-                    let rem_ms = conservative_until - now_ms;
-                    let key = format!("{GLOBAL_BUCKET}::unconfirmed_inflight");
+        let mut dirty_on_load = false;
+        let apply_conservative_pause =
+            |active_ms: &mut HashMap<String, u64>,
+             restored: &mut HashMap<String, Duration>,
+             reason_key: &str| {
+                if !unconfirmed_restart_pause.is_zero() {
+                    let pause_ms = (unconfirmed_restart_pause.as_millis() as u64)
+                        .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
+                    let conservative_until = now_ms.saturating_add(pause_ms);
+                    let key = format!("{GLOBAL_BUCKET}::{reason_key}");
                     active_ms.insert(key.clone(), conservative_until);
-                    restored.insert(
-                        key,
-                        Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
-                    );
+                    restored.insert(key, Duration::from_millis(pause_ms));
                 }
+            };
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<PersistedDeadlinesFile>(&raw) {
+                Ok(parsed) => {
+                    route_policies = parsed.route_policies;
+                    bucket_rules = parsed.bucket_rules;
+                    for (bucket, deadline_ms) in parsed.deadlines_unix_ms {
+                        if deadline_ms > now_ms {
+                            let rem_ms = deadline_ms - now_ms;
+                            active_ms.insert(bucket.clone(), deadline_ms);
+                            restored.insert(
+                                bucket,
+                                Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
+                            );
+                        }
+                    }
+                    // If the previous process crashed or failed to persist a response (e.g. disk
+                    // full on 429) while a dispatched request was still unconfirmed on disk,
+                    // enforce a conservative API-wide pause so a lost `Retry-After` cannot be
+                    // bypassed after restart.
+                    if !unconfirmed_restart_pause.is_zero()
+                        && let Some(since_ms) = parsed.unconfirmed_inflight_since_unix_ms
+                    {
+                        let pause_ms = (unconfirmed_restart_pause.as_millis() as u64)
+                            .min(MAX_SERVER_DURATION_SECS.saturating_mul(1000));
+                        let conservative_until = since_ms.saturating_add(pause_ms);
+                        if conservative_until > now_ms {
+                            let rem_ms = conservative_until - now_ms;
+                            let key = format!("{GLOBAL_BUCKET}::unconfirmed_inflight");
+                            active_ms.insert(key.clone(), conservative_until);
+                            restored.insert(
+                                key,
+                                Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "corrupt persisted rate-limit state; enforcing conservative startup pause"
+                    );
+                    apply_conservative_pause(&mut active_ms, &mut restored, "corrupt_state");
+                    dirty_on_load = true;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Clean first start: no persisted deadlines yet.
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "failed to read persisted rate-limit state; enforcing conservative startup pause"
+                );
+                apply_conservative_pause(&mut active_ms, &mut restored, "unreadable_state");
+                dirty_on_load = true;
             }
         }
         (
@@ -1810,7 +1849,7 @@ impl DeadlinePersister {
                 route_policies: Mutex::new(route_policies.clone()),
                 bucket_rules: Mutex::new(bucket_rules.clone()),
                 inflight_buckets: Mutex::new(HashSet::new()),
-                dirty: AtomicBool::new(false),
+                dirty: AtomicBool::new(dirty_on_load),
                 sealed: AtomicBool::new(false),
             },
             LoadedLimiterState {
@@ -2231,9 +2270,26 @@ fn write_deadlines_atomic(path: &Path, data: &PersistedDeadlinesFile) -> std::io
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec(data)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, bytes)?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        let dir = fs::File::open(parent)?;
+        if let Err(e) = dir.sync_all()
+            && e.raw_os_error() != Some(libc::EINVAL)
+        {
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -5585,7 +5641,7 @@ mod tests {
         let _ = fs::remove_file(&blocking_file);
         fs::write(&blocking_file, b"not a directory").unwrap();
 
-        let rl = RateLimiter::load(blocking_file.clone());
+        let rl = RateLimiter::load_with_unconfirmed_pause(blocking_file.clone(), Duration::ZERO);
         let res = rl
             .acquire_dispatch("trade2_search", &RequestCancel::never())
             .await;
@@ -6158,5 +6214,46 @@ mod tests {
         // Dropping an undispatched cancelled permit must not consume quota or pause the bucket.
         drop(permit);
         assert!(!rl.status("trade2_search").throttled);
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_ratelimits_file_enforces_conservative_startup_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-corrupt-rl-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean first start (no file yet): starts unthrottled.
+        let clean = RateLimiter::load(dir.clone());
+        assert!(
+            !clean.status("trade2_search").throttled,
+            "missing deadlines file on first run must not throttle"
+        );
+
+        // 2. Corrupt/truncated JSON on disk (e.g. power loss): must enforce conservative pause.
+        let file_path = dir.join("ratelimit_deadlines.json");
+        fs::write(&file_path, "{corrupt json").unwrap();
+        let after_corrupt = RateLimiter::load(dir.clone());
+        let st = after_corrupt.status("trade2_search");
+        assert!(
+            st.throttled && st.wait_secs >= 55,
+            "corrupt ratelimit_deadlines.json must enforce conservative startup pause: got {:?}",
+            st
+        );
+
+        // 3. Unreadable existing path (e.g. directory / I/O error): must also pause conservatively.
+        fs::remove_file(&file_path).unwrap();
+        fs::create_dir(&file_path).unwrap();
+        let after_unreadable = RateLimiter::load(dir.clone());
+        let st2 = after_unreadable.status("trade2_search");
+        assert!(
+            st2.throttled && st2.wait_secs >= 55,
+            "unreadable ratelimit_deadlines.json must enforce conservative startup pause: got {:?}",
+            st2
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

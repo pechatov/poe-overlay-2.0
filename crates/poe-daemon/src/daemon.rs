@@ -156,16 +156,16 @@ struct RuntimeConfigSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnconfirmedSend {
-    target_address: String,
     watch_epoch: u64,
     seq_before: u64,
 }
 
 /// Guards opt-in `send_shortcut` captures against stale-copy spoofing after a timeout:
-/// once a dispatched `Ctrl+C` finishes without observing a post-barrier text selection offer,
-/// no new synthetic `Ctrl+C` may be sent to that same window until either a genuine text offer
-/// arrives strictly AFTER the Wayland `wl_display::sync` barrier (same epoch & `seq > seq_before`,
-/// or post-reconnect newer epoch) or the target window changes.
+/// because Wayland clipboard selection is global across all windows, once a dispatched `Ctrl+C`
+/// finishes without observing a post-barrier text selection offer, no new synthetic `Ctrl+C` may
+/// be sent (even after switching to another window) until a genuine text offer arrives strictly
+/// AFTER the Wayland `wl_display::sync` barrier (same epoch & `seq > seq_before`, or a newer
+/// watcher epoch).
 #[derive(Debug, Default)]
 struct SendShortcutGuard {
     unconfirmed: Option<UnconfirmedSend>,
@@ -190,7 +190,6 @@ fn offer_confirms_dispatch(
 impl SendShortcutGuard {
     fn check_and_clear_for_dispatch(
         &mut self,
-        target_address: &str,
         latest_offer: Option<TextOfferStamp>,
     ) -> std::result::Result<(), ()> {
         if let Some(ref pending) = self.unconfirmed {
@@ -200,7 +199,7 @@ impl SendShortcutGuard {
                 pending.seq_before,
                 true,
             );
-            if pending.target_address == target_address && !confirmed {
+            if !confirmed {
                 return Err(());
             }
             self.unconfirmed = None;
@@ -210,7 +209,6 @@ impl SendShortcutGuard {
 
     fn record_outcome(
         &mut self,
-        target_address: String,
         watch_epoch: u64,
         seq_before: u64,
         latest_offer: Option<TextOfferStamp>,
@@ -220,7 +218,6 @@ impl SendShortcutGuard {
             self.unconfirmed = None;
         } else {
             self.unconfirmed = Some(UnconfirmedSend {
-                target_address,
                 watch_epoch,
                 seq_before,
             });
@@ -1062,13 +1059,14 @@ async fn handle_price_check(
                 };
             };
 
-            // 2. If an earlier `send_shortcut` to this same window timed out without any
-            //    subsequent post-dispatch text offer, refuse auto-copy and prompt manual Ctrl+C.
+            // 2. If an earlier `send_shortcut` timed out without any subsequent post-dispatch text
+            //    offer, refuse auto-copy across ALL windows (since Wayland clipboard is global)
+            //    and prompt manual Ctrl+C.
             if state
                 .send_shortcut_guard
                 .lock()
                 .unwrap()
-                .check_and_clear_for_dispatch(&target_address, state.clipboard.latest_text_offer())
+                .check_and_clear_for_dispatch(state.clipboard.latest_text_offer())
                 .is_err()
             {
                 warn!(
@@ -1121,18 +1119,20 @@ async fn handle_price_check(
                 };
             }
 
-            // 4. Wake the local Wayland subscriber thread to drain any events already buffered in
-            //    the kernel Wayland socket (`MSG_DONTWAIT`, zero compositor roundtrip) while still
-            //    disarmed, then arm capture RIGHT before `sendshortcut`.
+            // 4. After async focus verification has finished while STILL disarmed (so
+            //    `offer.receive` can never consume a one-shot clipboard while `hyprctl` runs),
+            //    wake the local Wayland subscriber thread to drain any buffered events via
+            //    `MSG_DONTWAIT` (tight 10ms cap, ~20µs typical) and arm capture RIGHT before
+            //    `sendshortcut`.
             //
             // Separate display cancellation from capture completion: once Ctrl+C has been handed
             // to `hyprctl`, hold `capture_lock` until either the game's selection arrives (and is
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let Some((capture_arm, _seq_at_arm)) = state
+                let Some((capture_arm, seq_before_dispatch)) = state
                     .clipboard
-                    .arm_capture_at_dispatch(watch_epoch, Duration::from_millis(50))
+                    .arm_capture_at_dispatch(watch_epoch, Duration::from_millis(10))
                     .await
                 else {
                     warn!("clipboard subscriber reconnected or busy before dispatch; skipping sendshortcut");
@@ -1144,54 +1144,18 @@ async fn handle_price_check(
                     };
                 };
                 let mut capture_arm = Some(capture_arm);
-                // Re-verify focus AFTER `arm_capture_at_dispatch` so a focus change during the
-                // arm wait cannot still inject Ctrl+C; immediately drop `capture_arm` on any
-                // focus change, error, or check invalidation.
-                if !cfg.ignore_focus_guard {
-                    match verify_focus_unchanged(&target_address).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            capture_arm.take();
-                            return ClientResponse::Ok {
-                                message: Some("cancelled (focus changed)".into()),
-                            };
-                        }
-                        Err(e) => {
-                            capture_arm.take();
-                            return ClientResponse::Error {
-                                message: format!("pre-dispatch focus verification failed: {e}"),
-                            };
-                        }
-                    }
-                }
                 if !state.gen_coord.is_check_still_valid(check_token) {
                     capture_arm.take();
                     return ClientResponse::Ok {
                         message: Some("cancelled".into()),
                     };
                 }
-                // Synchronously advance `seq_before_dispatch` right after the final focus check
-                // (zero `.await` before `sendshortcut`) so any unrelated selection that arrived
-                // during the focus check is also excluded from `wait_for_fresh_event`.
-                let Some(seq_before_dispatch) = capture_arm
-                    .as_ref()
-                    .and_then(|arm| state.clipboard.advance_arm_min_seq(arm))
-                else {
-                    capture_arm.take();
-                    return ClientResponse::Ok {
-                        message: Some(
-                            "clipboard subscriber unavailable or reconnected; try again or press Ctrl+C manually"
-                                .into(),
-                        ),
-                    };
-                };
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.
                     // Only transport/timeout failures (`Uncertain`) leave a potentially pending Ctrl+C.
                     if matches!(e, hypr::SendShortcutError::Uncertain(_)) {
                         state.send_shortcut_guard.lock().unwrap().record_outcome(
-                            target_address.clone(),
                             watch_epoch,
                             seq_before_dispatch,
                             state.clipboard.latest_text_offer(),
@@ -1226,7 +1190,6 @@ async fn handle_price_check(
                     }
                 };
                 state.send_shortcut_guard.lock().unwrap().record_outcome(
-                    target_address.clone(),
                     watch_epoch,
                     seq_before_dispatch,
                     state.clipboard.latest_text_offer(),
@@ -2365,42 +2328,38 @@ mod tests {
     }
 
     #[test]
-    fn send_shortcut_guard_blocks_after_timeout_until_post_dispatch_text_offer_or_window_change() {
+    fn send_shortcut_guard_blocks_after_timeout_even_across_window_switch_until_post_dispatch_text_offer() {
         let mut guard = SendShortcutGuard::default();
-        assert!(guard.check_and_clear_for_dispatch("0x1234", None).is_ok());
+        assert!(guard.check_and_clear_for_dispatch(None).is_ok());
 
-        // A text selection at or before the Wayland sync barrier (`seq <= seq_before`) must NOT
-        // falsely confirm the timed-out Ctrl+C!
+        // Window A times out without a post-dispatch text offer: a pre-barrier text selection
+        // (`seq <= seq_before`) must NOT clear protection.
         let pre_barrier_offer = Some(TextOfferStamp { epoch: 1, seq: 5 });
-        guard.record_outcome("0x1234".into(), 1, 5, pre_barrier_offer, false);
+        guard.record_outcome(1, 5, pre_barrier_offer, false);
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", pre_barrier_offer)
+                .check_and_clear_for_dispatch(pre_barrier_offer)
                 .is_err(),
             "pre-barrier text offer must not clear protection after timeout"
         );
 
-        // Once a genuine post-barrier text offer arrives (same epoch, seq > seq_before),
-        // ambiguity is resolved and auto-copy unblocks.
-        let post_barrier_offer = Some(TextOfferStamp { epoch: 1, seq: 6 });
+        // Switching to a different window (window B) MUST STILL stay blocked because Wayland
+        // clipboard is global and a delayed selection from window A could spoof window B's check.
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", post_barrier_offer)
-                .is_ok(),
-            "post-barrier text offer must clear ambiguity and allow auto-copy again"
+                .check_and_clear_for_dispatch(pre_barrier_offer)
+                .is_err(),
+            "switching windows must not clear protection while delayed selection from window A may still arrive"
         );
 
-        // Timeout again, then target window changes -> unblocks for the new window instance.
-        guard.record_outcome("0x1234".into(), 1, 6, post_barrier_offer, false);
+        // Once the delayed selection from window A (or a manual Ctrl+C) produces a genuine
+        // post-dispatch text offer (`seq > seq_before`), ambiguity is resolved and auto-copy unblocks.
+        let delayed_offer_from_a = Some(TextOfferStamp { epoch: 1, seq: 6 });
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", post_barrier_offer)
-                .is_err()
-        );
-        assert!(
-            guard
-                .check_and_clear_for_dispatch("0x9999", post_barrier_offer)
-                .is_ok()
+                .check_and_clear_for_dispatch(delayed_offer_from_a)
+                .is_ok(),
+            "delayed post-dispatch text offer from window A must resolve ambiguity and unblock auto-copy"
         );
     }
 

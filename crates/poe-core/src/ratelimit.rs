@@ -172,37 +172,31 @@ impl Registry {
             .map(|until| until - now)
     }
 
-    /// Alias `route` to the bucket of `policy`, carrying over the route bucket's unconfirmed hits
-    /// and pauses. Deferred while the route bucket still has reservations in flight, because
-    /// those permits settle against the route bucket. Returns true when the alias was created.
+    /// Alias `route` to the bucket of `policy`, carrying over the route bucket's hits and pauses.
+    /// Deferred while the route bucket still has reservations in flight, because those permits
+    /// settle against the route bucket. Returns true when the alias was created.
     ///
-    /// The alias is inserted while holding the route bucket's state lock, the same lock under
-    /// which `acquire_cancellable` re-resolves the route before reserving: a reservation either
-    /// lands before the alias (deferring it) or sees the alias and moves to the policy bucket.
+    /// Snapshot, merge and alias insertion all happen under ONE continuous hold of the route
+    /// bucket's state lock: that is the lock under which `acquire_cancellable` re-resolves the
+    /// route before reserving and under which permits settle, so no reservation or headerless
+    /// completion can land in the route bucket after its state was copied. Lock order is always
+    /// route state -> policy state -> `route_policy`; nothing locks a policy bucket then a route.
     fn alias_route(&self, route: &str, policy: &str, persister: Option<&DeadlinePersister>) -> bool {
-        if self.route_policy.lock().unwrap().contains_key(route) {
-            return false;
-        }
         let route_bucket = self.bucket_by_key(route);
-        let (rules, blocked_until) = {
-            let st = route_bucket.state.lock().unwrap();
-            if st.in_flight > 0 {
-                return false;
-            }
-            (st.rules.clone(), st.blocked_until)
-        };
-        // Merge first so the policy bucket already accounts for this route's usage when the first
-        // reservation resolves to it (an aborted alias only leaves extra, conservative hits).
         let policy_bucket = self.bucket_by_key(&format!("{POLICY_KEY_PREFIX}{policy}"));
         {
+            let route_st = route_bucket.state.lock().unwrap();
+            if route_st.in_flight > 0 || self.route_policy.lock().unwrap().contains_key(route) {
+                return false;
+            }
             let mut st = policy_bucket.state.lock().unwrap();
             st.policy = Some(policy.to_string());
-            if let Some(until) = blocked_until
+            if let Some(until) = route_st.blocked_until
                 && st.blocked_until.is_none_or(|prev| prev < until)
             {
                 st.blocked_until = Some(until);
             }
-            for rule in rules {
+            for rule in &route_st.rules {
                 match st.rules.iter_mut().find(|t| {
                     t.rule.scope == rule.rule.scope
                         && t.rule.max_hits == rule.rule.max_hits
@@ -214,14 +208,8 @@ impl Registry {
                             .extend(rule.unconfirmed_expiries.iter().copied());
                         existing.observations.extend(rule.observations.iter().cloned());
                     }
-                    None => st.rules.push(rule),
+                    None => st.rules.push(rule.clone()),
                 }
-            }
-        }
-        {
-            let st = route_bucket.state.lock().unwrap();
-            if st.in_flight > 0 {
-                return false;
             }
             self.route_policy
                 .lock()
@@ -252,12 +240,41 @@ fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| parse_retry_after(s, SystemTime::now()));
-    match retry {
-        Some(d) if !d.is_zero() => Some(d),
-        Some(_) => None,
-        None if status_code == 429 => Some(Duration::from_secs(10)),
-        None => None,
+    if let Some(d) = retry {
+        return (!d.is_zero()).then_some(d);
     }
+    // Without `Retry-After`, honor the longest active penalty from `*-State` (its policy is not
+    // known for certain, so it pauses the whole API) and never less than 10s for a bare 429.
+    let penalty = state_header_penalties(headers)
+        .into_iter()
+        .map(|(_, d)| d)
+        .max();
+    let bare_429 = (status_code == 429).then(|| Duration::from_secs(10));
+    penalty.max(bare_429)
+}
+
+/// Active penalties from `X-Rate-Limit-{Ip,Account}-State` (`hits:period:active_penalty`), parsed
+/// independently of the matching limit-definition header, which GGG may omit.
+fn state_header_penalties(headers: &HeaderMap) -> Vec<(&'static str, Duration)> {
+    let mut out = Vec::new();
+    for (label, state_key) in [
+        ("ip", "x-rate-limit-ip-state"),
+        ("account", "x-rate-limit-account-state"),
+    ] {
+        let Some(state_hdr) = headers.get(state_key).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        let max_penalty = state_hdr
+            .split(',')
+            .filter_map(|entry| entry.trim().split(':').nth(2)?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .min(MAX_SERVER_DURATION_SECS);
+        if max_penalty > 0 {
+            out.push((label, Duration::from_secs(max_penalty)));
+        }
+    }
+    out
 }
 
 fn header_policy(headers: &HeaderMap) -> Option<String> {
@@ -947,6 +964,14 @@ fn apply_headers_to_state(
         ) {
             parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
         }
+    }
+    for (scope_label, dur) in state_header_penalties(headers) {
+        let until = now + dur;
+        if state.blocked_until.is_none_or(|prev| prev < until) {
+            state.blocked_until = Some(until);
+        }
+        state.recovering_from_backoff = true;
+        persisted_deadlines.push((format!("{scope_label}_penalty"), dur));
     }
 
     let mut next_rules = Vec::new();
@@ -2036,6 +2061,62 @@ mod tests {
         );
         waiter.abort();
         drop((b1, b2));
+    }
+
+    #[tokio::test]
+    async fn headerless_hit_recorded_before_alias_is_carried_into_policy_bucket() {
+        let rl = RateLimiter::new();
+        let mut plain = HeaderMap::new();
+        plain.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        plain.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        rl.update_from_headers("route_x", &plain, 200);
+        {
+            // Times out without headers: an unconfirmed hit lands in the route bucket.
+            let mut p = rl.acquire("route_x").await;
+            p.mark_dispatched();
+        }
+        let mut with_policy = plain.clone();
+        with_policy.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        with_policy.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:60:0"),
+        );
+        rl.update_from_headers("route_x", &with_policy, 200);
+        assert_eq!(
+            rl.registry.key_for_route("route_x"),
+            "policy:trade-shared-policy"
+        );
+        let status = rl.status("route_x");
+        assert!(
+            status.throttled,
+            "the earlier 1/2 observation plus the headerless hit must exhaust the policy bucket: {status:?}"
+        );
+    }
+
+    #[test]
+    fn active_penalty_in_state_header_applies_without_limit_header() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-account-state"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        rl.update_from_headers("trade2_penalty", &h, 429);
+        let status = rl.status("trade2_penalty");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "a 60s active penalty must not shrink to the bare-429 10s pause: {status:?}"
+        );
+        assert!(rl.status("trade2_other_route").wait_secs > 50);
     }
 
     #[tokio::test]

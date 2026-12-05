@@ -26,6 +26,11 @@ use tracing::{debug, error, info, warn};
 /// the subscriber is unhealthy, so skip injecting Ctrl+C rather than act on a stale state.
 const MAX_PRE_DISPATCH_BARRIER: Duration = Duration::from_millis(100);
 
+const UI_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const UI_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reply line the UI writes from its GTK main loop for every `Ping`.
+const UI_PONG: &str = "pong";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
     hide_gen: u64,
@@ -44,6 +49,8 @@ struct GenInner {
 struct GenerationCoordinator {
     inner: std::sync::Mutex<GenInner>,
     gen_tx: Arc<watch::Sender<u64>>,
+    /// Fired on every `Hide` and every new hotkey so in-progress captures abort immediately.
+    invalidations: tokio::sync::Notify,
 }
 
 impl GenerationCoordinator {
@@ -56,15 +63,31 @@ impl GenerationCoordinator {
                 latest_ticket: 0,
             }),
             gen_tx,
+            invalidations: tokio::sync::Notify::new(),
         }
     }
 
     fn begin_check(&self) -> CheckToken {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.latest_ticket = g.latest_ticket.saturating_add(1);
-        CheckToken {
-            hide_gen: g.hide_gen,
-            ticket: g.latest_ticket,
+        let token = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.latest_ticket = g.latest_ticket.saturating_add(1);
+            CheckToken {
+                hide_gen: g.hide_gen,
+                ticket: g.latest_ticket,
+            }
+        };
+        self.invalidations.notify_waiters();
+        token
+    }
+
+    /// Resolves as soon as `token` is no longer valid (`Hide` or a newer hotkey).
+    async fn invalidated(&self, token: CheckToken) {
+        loop {
+            let notified = self.invalidations.notified();
+            if !self.is_check_still_valid(token) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -90,6 +113,8 @@ impl GenerationCoordinator {
         g.active_gen = g.active_gen.saturating_add(1);
         let hide_id = g.active_gen;
         let _ = self.gen_tx.send(hide_id);
+        drop(g);
+        self.invalidations.notify_waiters();
         hide_id
     }
 
@@ -590,15 +615,18 @@ async fn handle_price_check(
                     };
                 }
 
-                state
-                    .clipboard
-                    .wait_for_fresh_event(
+                // Abort on `Hide`/newer hotkey right away: this drops the capture arm (no unrelated
+                // one-shot copy gets read) and releases `capture_lock` for the next check.
+                tokio::select! {
+                    biased;
+                    _ = state.gen_coord.invalidated(check_token) => None,
+                    ev = state.clipboard.wait_for_fresh_event(
                         watch_epoch,
                         seq_before,
                         dispatch_start_mono_ms,
                         Duration::from_millis(cfg.clipboard.copy_timeout_ms),
-                    )
-                    .await
+                    ) => ev,
+                }
             };
 
             if !state.gen_coord.is_check_still_valid(check_token) {
@@ -1029,6 +1057,18 @@ impl UiSupervisor {
 
                         tokio::spawn(async move {
                             let mut read_lines = BufReader::new(reader).lines();
+                            // The UI answers `Ping` from its GTK main loop, so a live socket with a
+                            // hung main loop is detected and the child restarted.
+                            let mut heartbeat = tokio::time::interval(UI_HEARTBEAT_INTERVAL);
+                            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            let mut last_pong = Instant::now();
+                            let mut unresponsive = false;
+                            let ping_line = serde_json::to_string(&UiCommand::Ping)
+                                .map(|mut l| {
+                                    l.push('\n');
+                                    l
+                                })
+                                .unwrap_or_default();
                             loop {
                                 tokio::select! {
                                     maybe_cmd = cmd_rx.recv() => {
@@ -1040,16 +1080,43 @@ impl UiSupervisor {
                                     }
                                     read_res = read_lines.next_line() => {
                                         match read_res {
+                                            Ok(Some(msg)) if msg.trim() == UI_PONG => {
+                                                last_pong = Instant::now();
+                                            }
                                             Ok(Some(msg)) => debug!(conn_id, msg = %msg, "message from UI"),
                                             Ok(None) | Err(_) => break,
+                                        }
+                                    }
+                                    _ = heartbeat.tick() => {
+                                        if last_pong.elapsed() > UI_HEARTBEAT_TIMEOUT {
+                                            warn!(conn_id, "poe-overlay-ui main loop unresponsive; restarting UI");
+                                            unresponsive = true;
+                                            break;
+                                        }
+                                        let write = tokio::time::timeout(
+                                            UI_HEARTBEAT_INTERVAL,
+                                            writer.write_all(ping_line.as_bytes()),
+                                        )
+                                        .await;
+                                        if !matches!(write, Ok(Ok(()))) {
+                                            warn!(conn_id, "failed writing heartbeat to poe-overlay-ui");
+                                            unresponsive = true;
+                                            break;
                                         }
                                     }
                                 }
                             }
                             info!(conn_id, "poe-overlay-ui disconnected");
-                            let mut st = sup_cleanup.state.lock().await;
-                            if st.conn.as_ref().is_some_and(|c| c.id == conn_id) {
-                                st.conn = None;
+                            {
+                                let mut st = sup_cleanup.state.lock().await;
+                                if st.conn.as_ref().is_some_and(|c| c.id == conn_id) {
+                                    st.conn = None;
+                                }
+                            }
+                            if unresponsive {
+                                // Kills the hung child (Quit is not processed by a stuck main loop)
+                                // and respawns; the live card is replayed on reconnect.
+                                sup_cleanup.restart_child().await;
                             }
                         });
                     }
@@ -1366,6 +1433,37 @@ mod tests {
         assert!(second.is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalidated_resolves_promptly_on_hide_and_on_newer_hotkey() {
+        let (tx, _rx) = watch::channel(1u64);
+        let coord = Arc::new(GenerationCoordinator::new(Arc::new(tx)));
+
+        let tok = coord.begin_check();
+        let waiter = {
+            let coord = coord.clone();
+            tokio::spawn(async move { coord.invalidated(tok).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        coord.trigger_hide();
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("Hide must abort the capture wait immediately")
+            .unwrap();
+
+        let tok = coord.begin_check();
+        let waiter = {
+            let coord = coord.clone();
+            tokio::spawn(async move { coord.invalidated(tok).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        coord.begin_check();
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("a newer hotkey must abort the older capture wait")
+            .unwrap();
     }
 
     #[test]

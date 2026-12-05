@@ -13,10 +13,11 @@ use poe_core::item::parse_item;
 use poe_core::pricing::{Listing, PriceResult, PriceSource};
 use poe_core::ratelimit::RateLimitStatus;
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -127,6 +128,9 @@ fn load_css() {
 }
 
 const MAX_INITIAL_CONNECT_ATTEMPTS: u32 = 20;
+/// Bounded so a stalled GTK main loop backs up into the socket instead of growing memory; the
+/// daemon then sees missing heartbeat replies and restarts the UI.
+const UI_COMMAND_QUEUE: usize = 64;
 
 fn parent_still_alive(expected_parent_pid: Option<u32>) -> bool {
     match expected_parent_pid {
@@ -142,7 +146,10 @@ fn spawn_socket_reader(
     app: Application,
     hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel::<UiCommand>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<UiCommand>(UI_COMMAND_QUEUE);
+    // Write half shared with the GTK main loop, which answers heartbeats itself.
+    let pong_writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let pong_writer_loop = pong_writer.clone();
 
     // Poll channel cleanly on the GTK main loop without pulling in extra async crates.
     let panel_ref = panel.clone();
@@ -205,7 +212,13 @@ fn spawn_socket_reader(
                     );
                 }
                 UiCommand::Hide { up_to_request_id } => panel_ref.hide(up_to_request_id),
-                UiCommand::Ping => {}
+                UiCommand::Ping => {
+                    if let Some(w) = pong_writer_loop.lock().unwrap().as_mut()
+                        && let Err(e) = w.write_all(b"pong\n")
+                    {
+                        warn!(error = %e, "failed to answer daemon heartbeat");
+                    }
+                }
                 UiCommand::Quit => {
                     info!("received Quit from daemon; exiting poe-overlay-ui");
                     panel_ref.hide(u64::MAX);
@@ -229,6 +242,13 @@ fn spawn_socket_reader(
             match UnixStream::connect(&socket_path) {
                 Ok(stream) => {
                     info!(socket = %socket_path.display(), "connected to poe-overlay daemon");
+                    match stream.try_clone() {
+                        Ok(w) => {
+                            let _ = w.set_write_timeout(Some(Duration::from_millis(500)));
+                            *pong_writer.lock().unwrap() = Some(w);
+                        }
+                        Err(e) => warn!(error = %e, "cannot clone UI socket for heartbeat replies"),
+                    }
                     let reader = BufReader::new(stream);
                     for line in reader.lines() {
                         match line {

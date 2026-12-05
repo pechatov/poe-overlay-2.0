@@ -751,6 +751,8 @@ fn build_search_query(
     }
 
     let mut stat_filters: Vec<Value> = Vec::new();
+    // Matched non-implicit affixes; an implicit is shared by every item of the base.
+    let mut matched_affixes = 0usize;
     let should_match_stats = match item.rarity {
         ItemRarity::Rare | ItemRarity::Magic => !stats_map.is_empty(),
         ItemRarity::Unique => mode == SearchMode::Narrow && !stats_map.is_empty(),
@@ -806,6 +808,9 @@ fn build_search_query(
                 // For Uniques, only count/include a roll filter when an actual numeric bound exists.
                 if item.rarity == ItemRarity::Unique && !has_numeric_bound {
                     continue;
+                }
+                if m.kind != ModKind::Implicit {
+                    matched_affixes += 1;
                 }
                 stat_filters.push(filter);
             }
@@ -891,8 +896,10 @@ fn build_search_query(
         // Affixes of unidentified equipment are unknown: base DPS alone would match identified
         // listings and report their median as this item's price.
         ItemRarity::Rare | ItemRarity::Magic if item.unidentified => false,
+        // A matched base implicit alone would return arbitrary items of that base, so require a
+        // matched affix or a DPS filter.
         ItemRarity::Rare | ItemRarity::Magic if item.kind != ItemKind::Waystone => {
-            has_slot_constraint && (matched_mods > 0 || has_dps_filter)
+            has_slot_constraint && (matched_affixes > 0 || has_dps_filter)
         }
         ItemRarity::Rare | ItemRarity::Magic => item.waystone_tier.is_some() || has_base_or_name,
         _ => has_base_or_name,
@@ -1036,6 +1043,23 @@ fn parse_fractional_note_ratio(note: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// Parse a whole-number-or-decimal note price such as `~b/o 50 exalted` (no `a/b` ratio).
+fn parse_plain_note_amount(note: &str) -> Option<f64> {
+    let mut tokens = note.split_whitespace();
+    let kind = tokens.next()?;
+    if kind != "~b/o" && kind != "~price" {
+        return None;
+    }
+    let amount_tok = tokens.next()?;
+    if amount_tok.contains('/') {
+        return None;
+    }
+    amount_tok
+        .parse::<f64>()
+        .ok()
+        .filter(|a| a.is_finite() && *a > 0.0)
+}
+
 /// Compare usable priced listings against the requested fetch sample size.
 /// When fewer than half of the expected sample (for samples >= 3) survived fetch/filtering,
 /// mark the estimate `skip_cache` and disclose the exact usable sample size.
@@ -1089,8 +1113,13 @@ fn extract_listings_from_fetch(parsed: TradeFetchResponse, is_stackable: bool) -
             } else if stack == 1 {
                 price.amount
             } else {
-                match price.price_type.as_deref() {
-                    Some("~b/o" | "~price") => price.amount / (stack as f64),
+                // `~b/o`/`~price` only names the price type; the amount is a whole-lot price only
+                // when the item's own note confirms that exact amount. A tab-name price (no
+                // note) or a mismatching note leaves the unit unknown, so exclude the listing.
+                match note.and_then(parse_plain_note_amount) {
+                    Some(lot) if (price.amount - lot).abs() <= (lot * 0.01).max(1e-4) => {
+                        price.amount / (stack as f64)
+                    }
                     _ => continue,
                 }
             }
@@ -1150,8 +1179,6 @@ struct TradeAccountRaw {
 
 #[derive(Debug, Deserialize)]
 struct TradePriceRaw {
-    #[serde(rename = "type", default)]
-    price_type: Option<String>,
     amount: f64,
     currency: String,
 }
@@ -1582,6 +1609,40 @@ Unidentified"#;
         );
     }
 
+    #[test]
+    fn rare_matching_only_a_base_implicit_is_not_comparable() {
+        let raw = r#"Item Class: Rings
+Rarity: Rare
+Doom Loop
+Gold Ring
+--------
+Item Level: 80
+--------
+12% increased Rarity of Items found (implicit)
+--------
++30 to Spirit"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("implicit", "#% increased rarity of items found"),
+            "implicit.stat_rarity".into(),
+        );
+        // The explicit `+30 to Spirit` is NOT in the index, so only the implicit matches.
+        let built = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        assert_eq!(built.matched_mods, 1, "fixture must match the implicit");
+        assert!(
+            !built.has_comparability,
+            "a lone base implicit must not price arbitrary rares of that base"
+        );
+
+        stats.insert(
+            stat_lookup_key("explicit", "+# to spirit"),
+            "explicit.stat_spirit".into(),
+        );
+        let built = build_search_query(&item, &stats, &Config::default(), SearchMode::Narrow);
+        assert!(built.has_comparability);
+    }
+
     #[tokio::test]
     async fn unidentified_item_with_implicit_refuses_without_loading_stats() {
         let raw = r#"Item Class: Rings
@@ -1826,7 +1887,15 @@ Item Level: 82
                         "account": { "name": "stack10" },
                         "price": { "type": "~b/o", "amount": 50.0, "currency": "exalted" }
                     },
-                    "item": { "stackSize": 10 }
+                    "item": { "stackSize": 10, "note": "~b/o 50 exalted" }
+                },
+                {
+                    "listing": {
+                        "indexed": "2026-12-04T20:01:30Z",
+                        "account": { "name": "tab_priced_stack" },
+                        "price": { "type": "~price", "amount": 5.0, "currency": "exalted" }
+                    },
+                    "item": { "stackSize": 20 }
                 },
                 {
                     "listing": {

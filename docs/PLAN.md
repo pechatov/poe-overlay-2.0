@@ -15,6 +15,11 @@
    `sendshortcut`, layer-shell, special workspace, IPC), а не эмулируем Windows.
 2. ToS-safe. Только clipboard, `Client.txt`, публичные API. Ноль чтения памяти,
    ноль автоматизации геймплея, один запрос на нажатие.
+   **Принятое решение:** `sendshortcut CTRL, C` по хоткею (`copy_mode = "send_shortcut"`)
+   разрешён — это копирование описания предмета, а не игровое действие (как в Awakened
+   PoE Trade / Exiled Exchange 2). Режим opt-in. Известное ограничение: Wayland не сообщает
+   источник selection, поэтому менеджер буфера, переопубликовавший старый предмет в окне
+   ожидания, может подменить результат; строгий вариант — `copy_mode = "manual"`.
 3. Offline-first. Справочник (моды, базы, уники, маршрут кампании) — локально.
    Сеть — только цены и листинги, с кэшем и rate limiter'ом.
 4. Модульный core. Парсер, pricing, log tailer, Hyprland-интеграция — библиотека

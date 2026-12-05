@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use poe_core::cache::PriceCache;
-use poe_core::clipboard::{ClipboardWatcher, TextOfferStamp, now_monotonic_ms, read_clipboard_text};
+use poe_core::clipboard::{ClipboardWatcher, TextOfferStamp, read_clipboard_text};
 use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
 use poe_core::ipc::{ClientRequest, ClientResponse, DaemonStatus, UiCommand};
@@ -8,6 +8,7 @@ use poe_core::item::{is_poe_item_text, parse_item};
 use poe_core::pricing::trade2::Trade2StatsStore;
 use poe_core::pricing::{PricingEngine, PricingError};
 use poe_core::ratelimit::{RateLimiter, RequestCancel};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -42,6 +43,9 @@ const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 /// Minimum persisted API pause for GGG requests still unanswered when shutdown gives up.
 const SHUTDOWN_UNANSWERED_MIN_PAUSE: Duration = Duration::from_secs(60);
+/// Hard upper bound on how long a restarted Hyprland session's daemon will wait for an exiting
+/// previous session's daemon to finish draining, even if lock metadata requests longer.
+const MAX_HANDOFF_WAIT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
@@ -152,14 +156,14 @@ struct UnconfirmedSend {
     target_address: String,
     watch_epoch: u64,
     seq_before: u64,
-    dispatch_start_mono_ms: u64,
+    dispatch_start_mono_ns: u64,
 }
 
 /// Guards opt-in `send_shortcut` captures against stale-copy spoofing after a timeout:
 /// once a dispatched `Ctrl+C` finishes without observing a post-dispatch text selection offer,
 /// no new synthetic `Ctrl+C` may be sent to that same window until either a genuine text offer
 /// arrives strictly AFTER the dispatch boundary (same epoch & `seq > seq_before`, or post-reconnect
-/// newer epoch, and `triggered_mono_ms >= dispatch_start_mono_ms`) or the target window changes.
+/// newer epoch, and `triggered_mono_ns >= dispatch_start_mono_ns`) or the target window changes.
 #[derive(Debug, Default)]
 struct SendShortcutGuard {
     unconfirmed: Option<UnconfirmedSend>,
@@ -169,13 +173,13 @@ fn offer_confirms_dispatch(
     offer: Option<TextOfferStamp>,
     watch_epoch: u64,
     seq_before: u64,
-    dispatch_start_mono_ms: u64,
+    dispatch_start_mono_ns: u64,
     allow_newer_epoch: bool,
 ) -> bool {
     let Some(s) = offer else {
         return false;
     };
-    if s.triggered_mono_ms < dispatch_start_mono_ms {
+    if s.triggered_mono_ns < dispatch_start_mono_ns {
         return false;
     }
     if s.epoch == watch_epoch {
@@ -196,7 +200,7 @@ impl SendShortcutGuard {
                 latest_offer,
                 pending.watch_epoch,
                 pending.seq_before,
-                pending.dispatch_start_mono_ms,
+                pending.dispatch_start_mono_ns,
                 true,
             );
             if pending.target_address == target_address && !confirmed {
@@ -212,7 +216,7 @@ impl SendShortcutGuard {
         target_address: String,
         watch_epoch: u64,
         seq_before: u64,
-        dispatch_start_mono_ms: u64,
+        dispatch_start_mono_ns: u64,
         latest_offer: Option<TextOfferStamp>,
         got_event: bool,
     ) {
@@ -221,7 +225,7 @@ impl SendShortcutGuard {
                 latest_offer,
                 watch_epoch,
                 seq_before,
-                dispatch_start_mono_ms,
+                dispatch_start_mono_ns,
                 false,
             )
         {
@@ -231,7 +235,7 @@ impl SendShortcutGuard {
                 target_address,
                 watch_epoch,
                 seq_before,
-                dispatch_start_mono_ms,
+                dispatch_start_mono_ns,
             });
         }
     }
@@ -268,11 +272,13 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
 
     let _runtime_dir = Config::ensure_secure_runtime_dir()?;
     let lock_path = Config::daemon_lock_path()?;
+    let xdg_runtime_dir = current_xdg_runtime_dir();
     let own_hypr_sig = current_hyprland_signature();
     let handoff_timeout =
         Duration::from_secs(config.pricing.http_timeout_secs.saturating_add(5).max(15));
-    let _daemon_lock = acquire_exclusive_daemon_lock_with_handoff(
+    let mut daemon_lock = acquire_exclusive_daemon_lock_with_handoff(
         &lock_path,
+        xdg_runtime_dir.as_deref(),
         own_hypr_sig.as_deref(),
         handoff_timeout,
     )
@@ -407,11 +413,23 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         .rate_limiter
         .max_active_http_timeout()
         .map_or(configured_timeout, |active| active.max(configured_timeout));
-    if !state
-        .rate_limiter
-        .drain_in_flight(http_timeout + Duration::from_secs(1))
-        .await
-    {
+    let drain_budget = http_timeout + Duration::from_secs(1);
+    // Publish our actual drain deadline into `daemon.lock` so a restarted Hyprland session's new
+    // daemon waits long enough even if config `http_timeout_secs` was lowered after these requests
+    // were dispatched.
+    let drain_until_unix_ms = now_unix_ms().saturating_add(
+        (drain_budget + Duration::from_secs(4))
+            .as_millis()
+            .min(u64::MAX as u128) as u64,
+    );
+    write_lock_metadata(
+        &mut daemon_lock,
+        &DaemonLockMetadata {
+            hypr_sig: own_hypr_sig.clone(),
+            drain_until_unix_ms: Some(drain_until_unix_ms),
+        },
+    );
+    if !state.rate_limiter.drain_in_flight(drain_budget).await {
         warn!("GGG requests still unanswered at shutdown; persisting a conservative pause");
         state
             .rate_limiter
@@ -433,22 +451,31 @@ fn current_hyprland_signature() -> Option<String> {
     Some(sig.to_string())
 }
 
-fn hyprland_event_socket_for_sig(sig: &str) -> Option<PathBuf> {
-    if sig.is_empty() || sig.contains('/') || sig.contains("..") {
-        return None;
-    }
+fn current_xdg_runtime_dir() -> Option<PathBuf> {
     let xdg = std::env::var("XDG_RUNTIME_DIR").ok()?;
     let xdg = xdg.trim();
     if xdg.is_empty() || !Path::new(xdg).is_absolute() {
         return None;
     }
-    Some(PathBuf::from(xdg).join("hypr").join(sig).join(".socket2.sock"))
+    Some(PathBuf::from(xdg))
+}
+
+fn hyprland_event_socket_for_sig(xdg_runtime_dir: &Path, sig: &str) -> Option<PathBuf> {
+    if sig.is_empty()
+        || sig.contains('/')
+        || sig.contains("..")
+        || !xdg_runtime_dir.is_absolute()
+    {
+        return None;
+    }
+    Some(xdg_runtime_dir.join("hypr").join(sig).join(".socket2.sock"))
 }
 
 /// Resolve Hyprland's per-instance event socket (`$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`).
 fn hyprland_event_socket_path() -> Option<PathBuf> {
+    let xdg = current_xdg_runtime_dir()?;
     let sig = current_hyprland_signature()?;
-    hyprland_event_socket_for_sig(&sig)
+    hyprland_event_socket_for_sig(&xdg, &sig)
 }
 
 /// Drain Hyprland's `.socket2.sock` until EOF or error, then trigger graceful daemon shutdown so
@@ -492,40 +519,72 @@ async fn watch_hyprland_socket2_until_exit(
     let _ = shutdown_tx.send(());
 }
 
-/// Record the lock holder's Hyprland signature (if any) in the locked `daemon.lock` file so a
-/// newly restarted Hyprland session can tell whether the holder belongs to a dead compositor
-/// instance that is still gracefully draining GGG requests.
-fn write_lock_holder_sig(file: &mut File, hypr_sig: Option<&str>) {
-    let _ = file.set_len(0);
-    let _ = file.seek(SeekFrom::Start(0));
-    if let Some(sig) = hypr_sig {
-        let _ = file.write_all(sig.as_bytes());
-    }
-    let _ = file.flush();
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DaemonLockMetadata {
+    #[serde(default)]
+    hypr_sig: Option<String>,
+    /// Unix timestamp (ms) until which an exiting daemon may hold `daemon.lock` while draining
+    /// active in-flight GGG requests; a restarted session's daemon extends its handoff wait to
+    /// cover this deadline (capped at `MAX_HANDOFF_WAIT`).
+    #[serde(default)]
+    drain_until_unix_ms: Option<u64>,
 }
 
-fn read_lock_holder_sig(file: &mut File) -> Option<String> {
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Record lock-holder metadata in the locked `daemon.lock` file so a newly restarted Hyprland
+/// session can tell whether the holder belongs to a dead compositor instance and how long that
+/// instance's active GGG drain may take. Writes from offset 0 before truncating so concurrent
+/// readers never see a zero-length file.
+fn write_lock_metadata(file: &mut File, meta: &DaemonLockMetadata) {
+    let Ok(bytes) = serde_json::to_vec(meta) else {
+        return;
+    };
+    let _ = file.seek(SeekFrom::Start(0));
+    if file.write_all(&bytes).is_ok() {
+        let _ = file.set_len(bytes.len() as u64);
+        let _ = file.flush();
+    }
+}
+
+fn read_lock_metadata(file: &mut File) -> Option<DaemonLockMetadata> {
     let _ = file.seek(SeekFrom::Start(0));
     let mut raw = String::new();
-    let _ = file.take(256).read_to_string(&mut raw);
+    let _ = file.take(1024).read_to_string(&mut raw);
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(meta) = serde_json::from_str::<DaemonLockMetadata>(trimmed) {
+        return Some(meta);
+    }
+    // Backward compatibility with legacy plain-text signature lockfiles.
+    (!trimmed.starts_with('{')).then(|| DaemonLockMetadata {
+        hypr_sig: Some(trimmed.to_string()),
+        drain_until_unix_ms: None,
+    })
 }
 
 /// Returns `true` when `holder_sig` belongs to a different Hyprland instance whose `.socket2.sock`
 /// is already gone (meaning the previous Hyprland session exited/restarted and its daemon is only
 /// finishing graceful shutdown drain before releasing `daemon.lock`).
 async fn is_exiting_previous_hyprland_session(
+    xdg_runtime_dir: Option<&Path>,
     holder_sig: Option<&str>,
     own_hypr_sig: Option<&str>,
 ) -> bool {
-    let (Some(holder), Some(own)) = (holder_sig, own_hypr_sig) else {
+    let (Some(xdg), Some(holder), Some(own)) = (xdg_runtime_dir, holder_sig, own_hypr_sig) else {
         return false;
     };
     if holder == own {
         return false;
     }
-    let Some(old_sock2) = hyprland_event_socket_for_sig(holder) else {
+    let Some(old_sock2) = hyprland_event_socket_for_sig(xdg, holder) else {
         return false;
     };
     UnixStream::connect(&old_sock2).await.is_err()
@@ -536,9 +595,11 @@ async fn is_exiting_previous_hyprland_session(
 ///   fail immediately so two `RateLimiter` instances can never run concurrently.
 /// - If the lock is held by a daemon from a DIFFERENT, ALREADY-EXITED Hyprland instance (e.g.
 ///   during a Hyprland restart while the old daemon drains in-flight GGG requests), wait cleanly
-///   up to `handoff_timeout` for the old daemon to persist deadlines and release `daemon.lock`.
+///   up to `max(handoff_timeout, holder.drain_until_unix_ms)` (capped at `MAX_HANDOFF_WAIT`) for
+///   the old daemon to persist deadlines and release `daemon.lock`.
 async fn acquire_exclusive_daemon_lock_with_handoff(
     lock_path: &Path,
+    xdg_runtime_dir: Option<&Path>,
     own_hypr_sig: Option<&str>,
     handoff_timeout: Duration,
 ) -> Result<File> {
@@ -550,23 +611,47 @@ async fn acquire_exclusive_daemon_lock_with_handoff(
         .open(lock_path)
         .with_context(|| format!("failed to open lockfile {}", lock_path.display()))?;
 
-    let deadline = Instant::now() + handoff_timeout;
+    let started = Instant::now();
+    let max_deadline = started + MAX_HANDOFF_WAIT;
+    let base_deadline = (started + handoff_timeout).min(max_deadline);
+    let mut effective_deadline = base_deadline;
+    let mut last_meta = DaemonLockMetadata::default();
     let mut logged_handoff = false;
     loop {
         match file.try_lock() {
             Ok(()) => {
-                write_lock_holder_sig(&mut file, own_hypr_sig);
+                write_lock_metadata(
+                    &mut file,
+                    &DaemonLockMetadata {
+                        hypr_sig: own_hypr_sig.map(str::to_string),
+                        drain_until_unix_ms: None,
+                    },
+                );
                 return Ok(file);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                let holder_sig = read_lock_holder_sig(&mut file);
-                if Instant::now() < deadline
-                    && is_exiting_previous_hyprland_session(holder_sig.as_deref(), own_hypr_sig)
-                        .await
+                if let Some(meta) = read_lock_metadata(&mut file) {
+                    if let Some(drain_until_ms) = meta.drain_until_unix_ms {
+                        let rem_ms = drain_until_ms.saturating_sub(now_unix_ms());
+                        let published_deadline =
+                            (Instant::now() + Duration::from_millis(rem_ms)).min(max_deadline);
+                        if published_deadline > effective_deadline {
+                            effective_deadline = published_deadline;
+                        }
+                    }
+                    last_meta = meta;
+                }
+                if Instant::now() < effective_deadline
+                    && is_exiting_previous_hyprland_session(
+                        xdg_runtime_dir,
+                        last_meta.hypr_sig.as_deref(),
+                        own_hypr_sig,
+                    )
+                    .await
                 {
                     if !logged_handoff {
                         info!(
-                            prev_session = holder_sig.as_deref().unwrap_or(""),
+                            prev_session = last_meta.hypr_sig.as_deref().unwrap_or(""),
                             "waiting for previous Hyprland session's daemon to finish draining and release daemon.lock"
                         );
                         logged_handoff = true;
@@ -674,11 +759,13 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()
         }
     };
 
-    // Always flush the response to the CLI BEFORE signalling the main loop to shut down.
-    write_response(&mut writer, &resp).await?;
+    // Always attempt to flush the response to the CLI BEFORE signalling the main loop to shut
+    // down, but still trigger shutdown even if the client closed its socket right after Quit.
+    let write_res = write_response(&mut writer, &resp).await;
     if trigger_shutdown {
         let _ = state.shutdown_tx.send(());
     }
+    write_res?;
     Ok(())
 }
 
@@ -947,8 +1034,9 @@ async fn handle_price_check(
             // captured selection came from the game. `copy_mode = "manual"` is the strict mode.
             //
             // Every selection flushed before the `wl_display::sync` barrier has `seq <= seq_before`;
-            // any later one read before `dispatch_start_mono_ms` (e.g. during the focus re-check
-            // below) is rejected by its read timestamp, so the focus check can sit right at dispatch.
+            // any later one read before `dispatch_start_mono_ns` (e.g. during the focus re-check
+            // below) is rejected by its nanosecond read timestamp, so the focus check can sit right
+            // at dispatch.
             let barrier_started = Instant::now();
             let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
                 warn!("clipboard subscriber sync failed; skipping sendshortcut");
@@ -1033,8 +1121,9 @@ async fn handle_price_check(
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let mut capture_arm = Some(state.clipboard.arm_capture());
-                let dispatch_start_mono_ms = now_monotonic_ms();
+                let capture_arm = state.clipboard.arm_capture();
+                let dispatch_start_mono_ns = capture_arm.start_mono_ns();
+                let mut capture_arm = Some(capture_arm);
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.
@@ -1044,7 +1133,7 @@ async fn handle_price_check(
                             target_address.clone(),
                             watch_epoch,
                             seq_before,
-                            dispatch_start_mono_ms,
+                            dispatch_start_mono_ns,
                             state.clipboard.latest_text_offer(),
                             false,
                         );
@@ -1058,7 +1147,7 @@ async fn handle_price_check(
                 let mut wait_fut = std::pin::pin!(state.clipboard.wait_for_fresh_event(
                     watch_epoch,
                     seq_before,
-                    dispatch_start_mono_ms,
+                    dispatch_start_mono_ns,
                     copy_timeout,
                 ));
                 let result = tokio::select! {
@@ -1081,7 +1170,7 @@ async fn handle_price_check(
                     target_address.clone(),
                     watch_epoch,
                     seq_before,
-                    dispatch_start_mono_ms,
+                    dispatch_start_mono_ns,
                     state.clipboard.latest_text_offer(),
                     result.is_some(),
                 );
@@ -2222,14 +2311,21 @@ mod tests {
         let mut guard = SendShortcutGuard::default();
         assert!(guard.check_and_clear_for_dispatch("0x1234", None).is_ok());
 
-        // A text selection arriving BEFORE `dispatch_start_mono_ms` (e.g. during pre-dispatch
-        // focus verification) must NOT falsely confirm the timed-out Ctrl+C!
+        // A text selection arriving BEFORE `dispatch_start_mono_ns` (even 1ns earlier in the same
+        // millisecond) must NOT falsely confirm the timed-out Ctrl+C!
         let pre_dispatch_offer = Some(TextOfferStamp {
             epoch: 1,
             seq: 6,
-            triggered_mono_ms: 995,
+            triggered_mono_ns: 1_000_000_999,
         });
-        guard.record_outcome("0x1234".into(), 1, 5, 1000, pre_dispatch_offer, false);
+        guard.record_outcome(
+            "0x1234".into(),
+            1,
+            5,
+            1_000_001_000,
+            pre_dispatch_offer,
+            false,
+        );
         assert!(
             guard
                 .check_and_clear_for_dispatch("0x1234", pre_dispatch_offer)
@@ -2241,7 +2337,7 @@ mod tests {
         let wrong_epoch_old = Some(TextOfferStamp {
             epoch: 2,
             seq: 1,
-            triggered_mono_ms: 999,
+            triggered_mono_ns: 1_000_000_999,
         });
         assert!(
             guard
@@ -2250,11 +2346,11 @@ mod tests {
         );
 
         // Once a genuine post-dispatch text offer arrives (same epoch, seq > seq_before,
-        // triggered_mono_ms >= dispatch_start_mono_ms), ambiguity is resolved and auto-copy unblocks.
+        // triggered_mono_ns >= dispatch_start_mono_ns), ambiguity is resolved and auto-copy unblocks.
         let post_dispatch_offer = Some(TextOfferStamp {
             epoch: 1,
             seq: 7,
-            triggered_mono_ms: 1050,
+            triggered_mono_ns: 1_050_000_000,
         });
         assert!(
             guard
@@ -2264,7 +2360,14 @@ mod tests {
         );
 
         // Timeout again, then target window changes -> unblocks for the new window instance.
-        guard.record_outcome("0x1234".into(), 1, 7, 2000, post_dispatch_offer, false);
+        guard.record_outcome(
+            "0x1234".into(),
+            1,
+            7,
+            2_000_000_000,
+            post_dispatch_offer,
+            false,
+        );
         assert!(
             guard
                 .check_and_clear_for_dispatch("0x1234", post_dispatch_offer)
@@ -2313,17 +2416,21 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_lock_waits_for_exiting_previous_hyprland_session_handoff() {
-        let lock_path = std::env::temp_dir().join(format!(
-            "poe-overlay-handoff-lock-test-{}.lock",
+        let base_dir = std::env::temp_dir().join(format!(
+            "poe-overlay-handoff-lock-test-{}",
             std::process::id()
         ));
-        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+        let lock_path = base_dir.join("daemon.lock");
 
         // First daemon acquires lock under an old (already-exited: no live socket2) Hyprland sig.
+        // Pass an explicit temp `xdg_runtime_dir` so this test never depends on CI env vars.
         let old_sig = format!("dead_hypr_sig_{}", std::process::id());
         let new_sig = format!("new_hypr_sig_{}", std::process::id());
-        let first = acquire_exclusive_daemon_lock_with_handoff(
+        let mut first = acquire_exclusive_daemon_lock_with_handoff(
             &lock_path,
+            Some(&base_dir),
             Some(&old_sig),
             Duration::from_millis(500),
         )
@@ -2333,6 +2440,7 @@ mod tests {
         // Duplicate start in the SAME Hyprland session must still fail immediately!
         let same_session = acquire_exclusive_daemon_lock_with_handoff(
             &lock_path,
+            Some(&base_dir),
             Some(&old_sig),
             Duration::from_millis(500),
         )
@@ -2342,21 +2450,109 @@ mod tests {
             "duplicate daemon in the same Hyprland session must fail immediately"
         );
 
-        // Release old lock after 120ms (simulating graceful GGG drain completion).
+        // Publish a shutdown drain deadline (600ms from now) exceeding the new daemon's short
+        // base `handoff_timeout` (40ms), simulating an old daemon draining a long-timeout request
+        // after config `http_timeout_secs` was lowered.
+        write_lock_metadata(
+            &mut first,
+            &DaemonLockMetadata {
+                hypr_sig: Some(old_sig.clone()),
+                drain_until_unix_ms: Some(now_unix_ms().saturating_add(600)),
+            },
+        );
+
+        // Release old lock after 150ms (well past the new daemon's 40ms base timeout).
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             drop(first);
         });
 
-        // New Hyprland session must wait for handoff and cleanly acquire `daemon.lock`.
+        // New Hyprland session must honor the old daemon's published drain deadline and acquire.
         let second = acquire_exclusive_daemon_lock_with_handoff(
             &lock_path,
+            Some(&base_dir),
             Some(&new_sig),
-            Duration::from_secs(2),
+            Duration::from_millis(40),
         )
         .await
-        .expect("new Hyprland session must acquire lock after exiting previous daemon releases it");
+        .expect("new Hyprland session must extend handoff wait to cover old daemon's drain deadline");
+
+        // Meanwhile, a STILL-LIVE Hyprland session (live `.socket2.sock`) must fail immediately!
+        let live_hypr_dir = base_dir.join("hypr").join(&new_sig);
+        fs::create_dir_all(&live_hypr_dir).unwrap();
+        let _live_sock2 = UnixListener::bind(live_hypr_dir.join(".socket2.sock")).unwrap();
+        let third = acquire_exclusive_daemon_lock_with_handoff(
+            &lock_path,
+            Some(&base_dir),
+            Some("third_hypr_sig"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            third.is_err(),
+            "daemon held by a still-live Hyprland session must fail immediately"
+        );
+
         drop(second);
-        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_quit_triggers_shutdown_even_if_client_disconnects_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-ipc-quit-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = Config::default();
+        let rate_limiter = Arc::new(RateLimiter::new());
+        let cache = Arc::new(PriceCache::load(dir.clone()));
+        let stats_store = Arc::new(Trade2StatsStore::new(dir.clone()));
+        let pricing = Arc::new(
+            PricingEngine::new_with_shared(
+                cfg.clone(),
+                rate_limiter.clone(),
+                cache.clone(),
+                stats_store.clone(),
+            )
+            .unwrap(),
+        );
+        let (gen_tx, _gen_rx) = watch::channel(0u64);
+        let gen_tx = Arc::new(gen_tx);
+        let ui = UiSupervisor::new(dir.join("ui.sock"), "cairo".into(), gen_tx.clone());
+        let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(DaemonState {
+            runtime: RwLock::new(RuntimeConfigSnapshot {
+                config: cfg,
+                pricing,
+            }),
+            reload_lock: Mutex::new(()),
+            rate_limiter,
+            cache,
+            stats_store,
+            clipboard: ClipboardWatcher::new(),
+            ui,
+            gen_coord: GenerationCoordinator::new(gen_tx),
+            capture_lock: Mutex::new(()),
+            send_shortcut_guard: std::sync::Mutex::new(SendShortcutGuard::default()),
+            last_trigger: Mutex::new(None),
+            shutdown_tx,
+        });
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut line = serde_json::to_string(&ClientRequest::Quit).unwrap();
+        line.push('\n');
+        client.write_all(line.as_bytes()).await.unwrap();
+        // Close client immediately without waiting for daemon's response (forces write_response error).
+        drop(client);
+
+        let _ = handle_client(server, state).await;
+        assert!(
+            shutdown_rx.try_recv().is_ok(),
+            "Quit must still trigger daemon shutdown even if client closed the IPC socket early"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

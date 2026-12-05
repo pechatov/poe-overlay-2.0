@@ -884,6 +884,7 @@ async fn resolve_placement(
         margin_left: 24,
         margin_top: 24,
         is_fallback: true,
+        anchor_corner: None,
     })
 }
 
@@ -1289,6 +1290,26 @@ impl UiSupervisor {
             cmd.env("GSK_RENDERER", &renderer);
         }
 
+        // Tie the UI's lifetime to the daemon at the OS level: SIGKILL also ends a UI whose GTK
+        // main loop is hung (the compositor then drops its layer surface). It is armed in the
+        // child before exec, then the parent is re-checked, so there is no window in which the
+        // daemon can die unobserved. PDEATHSIG fires when the spawning thread exits; spawns run
+        // on tokio worker threads, which live as long as the runtime.
+        let daemon_pid = std::process::id() as libc::pid_t;
+        // SAFETY: the closure runs between fork and exec and only calls async-signal-safe
+        // functions (`prctl`, `getppid`, `_exit`).
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != daemon_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1611,6 +1632,7 @@ mod tests {
                     margin_left: 10,
                     margin_top: 10,
                     is_fallback: false,
+                    anchor_corner: None,
                 },
                 opacity: 0.9,
                 auto_hide_secs: 15,
@@ -1630,6 +1652,7 @@ mod tests {
                     margin_left: 10,
                     margin_top: 10,
                     is_fallback: false,
+                    anchor_corner: None,
                 },
                 opacity: 0.9,
                 auto_hide_secs: 15,
@@ -1665,6 +1688,7 @@ mod tests {
                         margin_left: 10,
                         margin_top: 10,
                         is_fallback: false,
+                        anchor_corner: None,
                     },
                     opacity: 0.9,
                     auto_hide_secs: 15,

@@ -91,6 +91,11 @@ pub struct OverlayPlacement {
     pub margin_top: i32,
     /// True if placed via fallback corner rather than cursor position.
     pub is_fallback: bool,
+    /// Corner a fallback card must hug. The margins above are computed from the configured
+    /// panel size estimate; the UI re-derives them from the measured card so a smaller card
+    /// still touches the bottom/right edge.
+    #[serde(default)]
+    pub anchor_corner: Option<Corner>,
 }
 
 pub fn is_game_focused(active: &ActiveWindow, allowed_classes: &[String]) -> bool {
@@ -148,6 +153,7 @@ pub fn compute_placement(
             margin_left: left,
             margin_top: top,
             is_fallback: false,
+            anchor_corner: None,
         });
     }
 
@@ -173,6 +179,7 @@ pub fn compute_placement(
         margin_left: left,
         margin_top: top,
         is_fallback: true,
+        anchor_corner: Some(fallback_corner),
     })
 }
 

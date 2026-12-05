@@ -376,6 +376,7 @@ Adds 24 to 48 Physical Damage
         margin_left: left,
         margin_top: top,
         is_fallback: monitor.is_empty(),
+        anchor_corner: None,
     };
     let rl = RateLimitStatus {
         wait_secs: 0,

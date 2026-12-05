@@ -683,63 +683,62 @@ fn run_wayland_session(
                         }
 
                         if let Some(mime) = select_best_text_mime(&mimes) {
-                            let mut fds = [0i32; 2];
-                            let prc = unsafe {
-                                libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK)
-                            };
-                            if prc == 0 {
-                                let read_fd = fds[0];
-                                let write_fd = fds[1];
-                                let send_res =
-                                    send_offer_receive(sock_fd, offer_id, mime, write_fd);
-                                unsafe {
-                                    libc::close(write_fd);
-                                }
-                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]); // destroy offer
-                                if send_res.is_ok() {
-                                    let st_tx = state_tx.clone();
-                                    let seq_ref = assigned_seq.clone();
-                                    let ep_ref = current_epoch.clone();
-                                    let _ = std::thread::Builder::new()
-                                        .name("poe-wl-offer-read".into())
-                                        .spawn(move || {
-                                            let text = read_fd_with_deadline(
-                                                read_fd,
-                                                selection_mono_ms,
-                                                OFFER_RECEIVE_TIMEOUT_MS,
-                                            );
-                                            unsafe {
-                                                libc::close(read_fd);
-                                            }
-                                            if let Some(text) = text
-                                                && ep_ref.load(Ordering::SeqCst) == epoch
-                                                && seq_ref.load(Ordering::SeqCst) == this_seq
-                                            {
-                                                st_tx.send_modify(|s| {
-                                                    if s.epoch == epoch {
-                                                        s.event = ClipboardEvent {
-                                                            epoch,
-                                                            seq: this_seq,
-                                                            triggered_mono_ms: selection_mono_ms,
-                                                            text,
-                                                        };
-                                                    }
-                                                });
-                                                debug!(
-                                                    epoch,
-                                                    seq = this_seq,
-                                                    triggered_mono_ms = selection_mono_ms,
-                                                    "Wayland selection payload captured"
+                            match new_offer_pipe() {
+                                Ok((read_end, write_end)) => {
+                                    let send_res = send_offer_receive(
+                                        sock_fd,
+                                        offer_id,
+                                        mime,
+                                        write_end.as_raw_fd(),
+                                    );
+                                    drop(write_end);
+                                    let _ = write_wl_msg(&mut stream, offer_id, 1, &[]); // destroy offer
+                                    if send_res.is_ok() {
+                                        let st_tx = state_tx.clone();
+                                        let seq_ref = assigned_seq.clone();
+                                        let ep_ref = current_epoch.clone();
+                                        // `read_end` is owned by the closure: it is closed when the
+                                        // reader finishes, or when `spawn` fails and drops it.
+                                        let spawned = std::thread::Builder::new()
+                                            .name("poe-wl-offer-read".into())
+                                            .spawn(move || {
+                                                let text = read_fd_with_deadline(
+                                                    read_end.as_raw_fd(),
+                                                    selection_mono_ms,
+                                                    OFFER_RECEIVE_TIMEOUT_MS,
                                                 );
-                                            }
-                                        });
-                                } else {
-                                    unsafe {
-                                        libc::close(read_fd);
+                                                drop(read_end);
+                                                if let Some(text) = text
+                                                    && ep_ref.load(Ordering::SeqCst) == epoch
+                                                    && seq_ref.load(Ordering::SeqCst) == this_seq
+                                                {
+                                                    st_tx.send_modify(|s| {
+                                                        if s.epoch == epoch {
+                                                            s.event = ClipboardEvent {
+                                                                epoch,
+                                                                seq: this_seq,
+                                                                triggered_mono_ms: selection_mono_ms,
+                                                                text,
+                                                            };
+                                                        }
+                                                    });
+                                                    debug!(
+                                                        epoch,
+                                                        seq = this_seq,
+                                                        triggered_mono_ms = selection_mono_ms,
+                                                        "Wayland selection payload captured"
+                                                    );
+                                                }
+                                            });
+                                        if let Err(e) = spawned {
+                                            warn!(error = %e, "failed to spawn clipboard payload reader");
+                                        }
                                     }
                                 }
-                            } else {
-                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                                Err(e) => {
+                                    warn!(error = %e, "failed to create clipboard payload pipe");
+                                    let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                                }
                             }
                         } else {
                             // Non-text selection (e.g. image): destroy offer and advance seq.
@@ -1100,6 +1099,25 @@ fn parse_display_error(payload: &[u8]) -> String {
     format!("object={obj} code={code}: {msg}")
 }
 
+/// Pipe for one `offer.receive`: only OUR read end is non-blocking (polled with a deadline); the
+/// write end handed to the clipboard owner via `SCM_RIGHTS` stays blocking, as sources expect,
+/// so large payloads are never cut short by `EAGAIN`.
+fn new_offer_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` just returned both descriptors; nothing else owns them.
+    let (read_end, write_end) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let flags = unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((read_end, write_end))
+}
+
 fn read_fd_with_deadline(fd: RawFd, start_mono_ms: u64, timeout_ms: u64) -> Option<String> {
     let deadline = start_mono_ms.saturating_add(timeout_ms);
     let mut out = Vec::new();
@@ -1345,6 +1363,17 @@ mod tests {
             libc::close(pipe_fds[1]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offer_pipe_write_end_stays_blocking_for_the_clipboard_source() {
+        let (read_end, write_end) = new_offer_pipe().unwrap();
+        let read_flags = unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFL) };
+        let write_flags = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(read_flags & libc::O_NONBLOCK, 0, "our read end is polled with a deadline");
+        assert_eq!(write_flags & libc::O_NONBLOCK, 0, "the source's write end must block");
+        let cloexec = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(cloexec & libc::FD_CLOEXEC, 0);
     }
 
     #[test]

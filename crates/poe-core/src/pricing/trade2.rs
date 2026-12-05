@@ -49,6 +49,7 @@ impl Trade2StatsStore {
 struct BuiltQuery {
     payload: Value,
     matched_mods: usize,
+    has_dps_filter: bool,
     has_comparability: bool,
 }
 
@@ -187,7 +188,7 @@ impl Trade2Pricer {
         };
 
         if !cancel.is_cancelled()
-            && should_auto_widen(item, mode, search.result.len(), built.matched_mods, config)
+            && should_auto_widen(item, mode, search.result.len(), &built, config)
         {
             let wide = build_search_query(item, &stats_map, config, SearchMode::Wide);
             if wide.has_comparability {
@@ -911,6 +912,7 @@ fn build_search_query(
     BuiltQuery {
         payload,
         matched_mods,
+        has_dps_filter,
         has_comparability,
     }
 }
@@ -1042,13 +1044,13 @@ fn parse_fractional_note_ratio(note: &str) -> Option<(f64, f64)> {
 }
 
 /// Auto-widen a Narrow search that returned fewer than `min_listings_before_widen` results for
-/// a Rare, Magic or rolled Unique item whose query matched at least one mod (the Wide query is
-/// still checked for comparability before it is sent).
+/// a Rare, Magic or rolled Unique item whose query had something to relax: a matched mod or a
+/// DPS filter (the Wide query is still checked for comparability before it is sent).
 fn should_auto_widen(
     item: &ParsedItem,
     mode: SearchMode,
     narrow_results: usize,
-    matched_mods: usize,
+    narrow: &BuiltQuery,
     config: &Config,
 ) -> bool {
     mode == SearchMode::Narrow
@@ -1057,7 +1059,7 @@ fn should_auto_widen(
             ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Unique
         )
         && narrow_results < config.pricing.min_listings_before_widen
-        && matched_mods > 0
+        && (narrow.matched_mods > 0 || narrow.has_dps_filter)
 }
 
 /// Parse a whole-number-or-decimal note price such as `~b/o 50 exalted` (no `a/b` ratio).
@@ -1524,18 +1526,41 @@ Item Level: 80
         );
         let cfg = Config::default();
         let narrow = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
-        assert!(should_auto_widen(&item, SearchMode::Narrow, 0, narrow.matched_mods, &cfg));
+        assert!(should_auto_widen(&item, SearchMode::Narrow, 0, &narrow, &cfg));
         let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
         assert!(wide.has_comparability, "Magic tablet must have a sendable Wide query");
 
-        assert!(!should_auto_widen(&item, SearchMode::Wide, 0, narrow.matched_mods, &cfg));
+        assert!(!should_auto_widen(&item, SearchMode::Wide, 0, &narrow, &cfg));
         assert!(!should_auto_widen(
             &item,
             SearchMode::Narrow,
             cfg.pricing.min_listings_before_widen,
-            narrow.matched_mods,
+            &narrow,
             &cfg
         ));
+    }
+
+    #[test]
+    fn empty_narrow_dps_only_weapon_search_auto_widens() {
+        let raw = r#"Item Class: Quarterstaves
+Rarity: Rare
+Storm Pillar
+Striking Quarterstaff
+--------
+Physical Damage: 120-240
+Attacks per Second: 1.40
+--------
+Item Level: 82
+--------
++25 to Strength"#;
+        let item = parse_item(raw).unwrap();
+        let cfg = Config::default();
+        // No stat index: comparability comes from the DPS filter alone.
+        let narrow = build_search_query(&item, &HashMap::new(), &cfg, SearchMode::Narrow);
+        assert!(narrow.has_dps_filter && narrow.matched_mods == 0 && narrow.has_comparability);
+        assert!(should_auto_widen(&item, SearchMode::Narrow, 0, &narrow, &cfg));
+        let wide = build_search_query(&item, &HashMap::new(), &cfg, SearchMode::Wide);
+        assert!(wide.has_comparability);
     }
 
     #[test]

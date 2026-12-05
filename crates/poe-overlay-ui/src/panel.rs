@@ -8,6 +8,7 @@ use gtk4::{
     Separator,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use poe_core::config::Corner;
 use poe_core::hypr::OverlayPlacement;
 use poe_core::item::{ItemRarity, ModKind, ParsedItem};
 use poe_core::pricing::PriceResult;
@@ -607,10 +608,7 @@ impl PricePanel {
             }
             *self.current_monitor.borrow_mut() = resolved_mon;
 
-            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(
-                placement.margin_left,
-                placement.margin_top,
-            );
+            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(placement);
             self.window.set_margin(Edge::Left, clamped_left);
             self.window.set_margin(Edge::Top, clamped_top);
             self.window.present();
@@ -624,10 +622,7 @@ impl PricePanel {
         } else {
             // Card content grew (e.g. ShowLoading -> ShowPrice): re-clamp margins against the
             // monitor's logical bounds using the actual measured card size without calling set_monitor().
-            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(
-                placement.margin_left,
-                placement.margin_top,
-            );
+            let (clamped_left, clamped_top) = self.clamp_margins_to_actual_card(placement);
             self.window.set_margin(Edge::Left, clamped_left);
             self.window.set_margin(Edge::Top, clamped_top);
             apply_empty_input_region(&self.window);
@@ -656,7 +651,8 @@ impl PricePanel {
         }
     }
 
-    fn clamp_margins_to_actual_card(&self, req_left: i32, req_top: i32) -> (i32, i32) {
+    fn clamp_margins_to_actual_card(&self, placement: &OverlayPlacement) -> (i32, i32) {
+        let (req_left, req_top) = (placement.margin_left, placement.margin_top);
         let budget = self.current_budget.get();
         let (_, nat_w, _, _) = self.scroller.measure(Orientation::Horizontal, -1);
         let width = nat_w.clamp(budget.card_width.min(160), budget.card_width);
@@ -675,12 +671,35 @@ impl PricePanel {
             return (req_left.max(EDGE_PAD), req_top.max(EDGE_PAD));
         };
         let geom = mon.geometry();
-        let max_left = (geom.width() - width - EDGE_PAD).max(EDGE_PAD);
-        let max_top = (geom.height() - height - EDGE_PAD).max(EDGE_PAD);
-        (
-            req_left.clamp(EDGE_PAD, max_left),
-            req_top.clamp(EDGE_PAD, max_top),
+        card_margins(
+            placement.anchor_corner,
+            (req_left, req_top),
+            (geom.width(), geom.height()),
+            (width, height),
         )
+    }
+}
+
+/// Final top/left margins for a card of measured `card` size on a `monitor`-sized output. A
+/// fallback card hugs its corner using the MEASURED size (the daemon only had an estimate);
+/// a cursor-placed card keeps its requested margins, clamped on-screen.
+fn card_margins(
+    anchor: Option<Corner>,
+    requested: (i32, i32),
+    monitor: (i32, i32),
+    card: (i32, i32),
+) -> (i32, i32) {
+    let max_left = (monitor.0 - card.0 - EDGE_PAD).max(EDGE_PAD);
+    let max_top = (monitor.1 - card.1 - EDGE_PAD).max(EDGE_PAD);
+    match anchor {
+        Some(Corner::TopLeft) => (EDGE_PAD, EDGE_PAD),
+        Some(Corner::TopRight) => (max_left, EDGE_PAD),
+        Some(Corner::BottomLeft) => (EDGE_PAD, max_top),
+        Some(Corner::BottomRight) => (max_left, max_top),
+        None => (
+            requested.0.clamp(EDGE_PAD, max_left),
+            requested.1.clamp(EDGE_PAD, max_top),
+        ),
     }
 }
 
@@ -804,6 +823,21 @@ mod tests {
         assert_eq!(format_num(1.0), "1");
         assert_eq!(format_num(3.5), "3.50");
         assert_eq!(format_num(557.6), "557.6");
+    }
+
+    #[test]
+    fn fallback_corner_uses_measured_card_size() {
+        // Daemon estimated 460px height; the real card is 200px tall on a 1080p output.
+        let (left, top) = card_margins(
+            Some(Corner::BottomRight),
+            (1920 - 420 - EDGE_PAD, 1080 - 460 - EDGE_PAD),
+            (1920, 1080),
+            (360, 200),
+        );
+        assert_eq!((left, top), (1920 - 360 - EDGE_PAD, 1080 - 200 - EDGE_PAD));
+
+        let cursor = card_margins(None, (5000, 40), (1920, 1080), (360, 200));
+        assert_eq!(cursor, (1920 - 360 - EDGE_PAD, 40));
     }
 
     #[test]

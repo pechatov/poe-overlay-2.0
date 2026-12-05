@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -145,7 +146,14 @@ struct Registry {
     buckets: Mutex<HashMap<String, Arc<Bucket>>>,
     route_policy: Mutex<HashMap<String, String>>,
     global_blocked_until: Mutex<Option<Instant>>,
+    /// Set while the first request of a route with unknown policy is in flight. That probe may
+    /// share any known policy's quota, so it runs exclusively: it starts only when no policy
+    /// bucket has requests in flight, and every other reservation waits until it settles.
+    probe_active: AtomicBool,
 }
+
+/// Poll interval for reservations waiting on an exclusive probe (or for policy requests to drain).
+const PROBE_POLL: Duration = Duration::from_millis(25);
 
 impl Registry {
     fn bucket_by_key(&self, key: &str) -> Arc<Bucket> {
@@ -180,6 +188,46 @@ impl Registry {
             .iter()
             .filter_map(|b| compute_delay(&b.state.lock().unwrap()))
             .max()
+    }
+
+    fn policy_in_flight(&self) -> bool {
+        let policy_buckets: Vec<Arc<Bucket>> = {
+            let guard = self.buckets.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
+        policy_buckets
+            .iter()
+            .any(|b| b.state.lock().unwrap().in_flight > 0)
+    }
+
+    /// Claim the exclusive probe slot. The flag is raised BEFORE inspecting policy buckets, and
+    /// policy reservations read it under their own lock, so either a policy reservation is seen
+    /// in flight here (the probe backs off) or it sees the flag and waits.
+    fn try_begin_probe(&self) -> bool {
+        if self
+            .probe_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if self.policy_in_flight() {
+            self.probe_active.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    fn end_probe(&self) {
+        self.probe_active.store(false, Ordering::SeqCst);
+        let buckets: Vec<Arc<Bucket>> = self.buckets.lock().unwrap().values().cloned().collect();
+        for b in buckets {
+            b.released.notify_waiters();
+        }
     }
 
     fn global_delay(&self, now: Instant) -> Option<Duration> {
@@ -411,6 +459,8 @@ pub struct RateLimitPermit {
     registry: Arc<Registry>,
     dispatched: bool,
     settled: bool,
+    /// Holds the registry's exclusive probe slot until this permit settles (after aliasing).
+    probe: bool,
 }
 
 impl RateLimitPermit {
@@ -459,6 +509,9 @@ impl RateLimitPermit {
             headers,
             status_code,
         );
+        if self.probe {
+            self.registry.end_probe();
+        }
         self.settled = true;
         self.released.notify_waiters();
     }
@@ -540,6 +593,9 @@ impl Drop for RateLimitPermit {
                 }
             }
             propagate_unconfirmed(&self.registry, &self.bucket_name, unconfirmed_policy);
+            if self.probe {
+                self.registry.end_probe();
+            }
             self.released.notify_waiters();
         }
     }
@@ -817,6 +873,7 @@ impl RateLimiter {
                 if cancel.is_cancelled() {
                     return None;
                 }
+                let mut reserved_probe = false;
                 let (delay, notified) = {
                     let mut st = bucket.state.lock().unwrap();
                     // Re-resolve under this bucket's state lock (the lock `alias_route` holds while
@@ -830,18 +887,26 @@ impl RateLimiter {
                     // lock; it is published before any disk write or bucket visit), so no route
                     // can slip a request through after a `Retry-After` was received.
                     let now = Instant::now();
-                    let unknown_policy_delay = (st.rules.is_empty()
-                        && !key.starts_with(POLICY_KEY_PREFIX))
-                    .then(|| self.registry.max_policy_delay())
-                    .flatten();
+                    // First request of a route whose policy is unknown = exclusive probe.
+                    let probe = st.rules.is_empty() && !key.starts_with(POLICY_KEY_PREFIX);
+                    let unknown_policy_delay =
+                        probe.then(|| self.registry.max_policy_delay()).flatten();
+                    let probe_wait = (!probe
+                        && self.registry.probe_active.load(Ordering::SeqCst))
+                    .then_some(PROBE_POLL);
                     match compute_delay(&st)
                         .max(self.registry.global_delay(now))
                         .max(unknown_policy_delay)
+                        .max(probe_wait)
                     {
                         Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
+                        _ if probe && !self.registry.try_begin_probe() => {
+                            (Some(PROBE_POLL), Some(bucket.released.notified()))
+                        }
                         _ => {
                             st.in_flight = st.in_flight.saturating_add(1);
                             st.last_acquired = Some(Instant::now());
+                            reserved_probe = probe;
                             (None, None)
                         }
                     }
@@ -872,6 +937,7 @@ impl RateLimiter {
                             registry: self.registry.clone(),
                             dispatched: false,
                             settled: false,
+                            probe: reserved_probe,
                         });
                     }
                 }
@@ -2172,6 +2238,53 @@ mod tests {
         )
         .await;
         assert!(blocked.is_err(), "acquire_dispatch must wait out the pause");
+    }
+
+    #[tokio::test]
+    async fn unknown_policy_probe_is_exclusive_with_known_policy_requests() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        rl.update_from_headers("route_known", &h, 200);
+
+        // The new route's first request takes the exclusive probe slot.
+        let probe = rl.acquire("route_new").await;
+        let known = {
+            let rl = rl.clone();
+            tokio::spawn(async move { rl.acquire("route_known").await })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !known.is_finished(),
+            "the known route must not take the last shared slot while the probe is in flight"
+        );
+
+        // Probe answers for a DIFFERENT policy: the known route may proceed afterwards.
+        let mut other = h.clone();
+        other.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("other-policy"),
+        );
+        other.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        probe.finish_with_headers(&other, 200);
+        tokio::time::timeout(Duration::from_millis(500), known)
+            .await
+            .expect("known route proceeds once the probe settled")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -105,8 +105,29 @@ pub struct RateLimitStatus {
 
 #[derive(Debug)]
 struct LiveBucketTarget {
-    key: String,
-    bucket: Arc<Bucket>,
+    /// All buckets currently holding an `in_flight` / `dispatched_in_flight` / `active_dispatched`
+    /// reservation for this permit, kept sorted by bucket key (no duplicates). Starts with 1
+    /// bucket; on a policy switch (`P -> Q`), `policy:Q` is ADDED while keeping `policy:P` until
+    /// this permit settles or times out so neither policy can exceed its quota prematurely.
+    buckets: Vec<(String, Arc<Bucket>)>,
+}
+
+impl LiveBucketTarget {
+    fn new(key: String, bucket: Arc<Bucket>) -> Self {
+        Self {
+            buckets: vec![(key, bucket)],
+        }
+    }
+
+    fn add_bucket(&mut self, key: String, bucket: Arc<Bucket>) -> bool {
+        match self.buckets.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(_) => false,
+            Err(pos) => {
+                self.buckets.insert(pos, (key, bucket));
+                true
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -131,10 +152,10 @@ struct BucketState {
     /// before their responses cannot free their slots after a restart.
     dispatched_in_flight: u32,
     /// Live handles and per-request HTTP timeouts for every dispatched permit currently accounted
-    /// in this bucket, keyed by monotonic permit ID. On a policy switch (`P -> Q`), all active
-    /// dispatched permits of the switching route are migrated directly to `policy:Q` so their
-    /// `in_flight` / `dispatched_in_flight` reservations, per-permit HTTP timeout deadlines, and
-    /// `Drop` timeout accounting stay on `policy:Q` until they actually settle.
+    /// in this bucket, keyed by monotonic permit ID. On a policy switch (`P -> Q`), every active
+    /// committed dispatched permit of the switching route stays accounted in `policy:P` AND is
+    /// also added to `policy:Q` until its response headers identify which policy GGG charged it
+    /// to (or until a timeout `Drop` records a conservative unconfirmed hit in both buckets).
     active_dispatched: HashMap<u64, ActiveDispatched>,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
     last_acquired: Option<Instant>,
@@ -631,14 +652,12 @@ impl Registry {
     }
 
     /// Atomically rebind an already-aliased `route` from `old_key` (`policy:P`) to `new_policy`
-    /// (`policy:Q`), migrating ALL remaining already-dispatched permits of `route` from `policy:P`
-    /// into `policy:Q`'s live `in_flight` / `dispatched_in_flight` accounting so `policy:Q` holds
-    /// their slots (both in memory and on disk) until those permits actually finish or time out.
+    /// (`policy:Q`), keeping ALL remaining committed dispatched permits of `route` accounted in
+    /// `policy:P` AND ALSO reserving their slots in `policy:Q` (both in memory and on disk) until
+    /// each permit settles with response headers or times out.
     ///
     /// Both `policy:*` state locks are acquired in strict lexicographical key order to prevent
     /// AB-BA deadlocks (and nothing holding a `policy:*` lock ever locks an unaliased route lock).
-    /// Returns `None` if `finishing_permit` was concurrently migrated away from `old_key` before
-    /// the dual lock was acquired (caller re-reads its live target and retries).
     #[allow(clippy::too_many_arguments)]
     fn rebind_and_apply_policy(
         &self,
@@ -648,7 +667,6 @@ impl Registry {
         headers: &HeaderMap,
         status_code: u16,
         was_dispatched: bool,
-        finishing_permit: Option<(u64, bool, u64, u64, &Arc<Mutex<LiveBucketTarget>>)>,
         global_backoff: Option<Duration>,
         persister: Option<&DeadlinePersister>,
     ) -> Option<String> {
@@ -656,9 +674,8 @@ impl Registry {
         debug_assert_ne!(old_key, new_key);
         let old_bucket = self.bucket_by_key(old_key);
         let new_bucket = self.bucket_by_key(&new_key);
-        let dispatch_state_gen = finishing_permit.map(|(_, _, _, state_gen, _)| state_gen);
         {
-            let (mut old_st, mut new_st) = if old_key < new_key.as_str() {
+            let (old_st, mut new_st) = if old_key < new_key.as_str() {
                 let a = old_bucket.state.lock().unwrap();
                 let b = new_bucket.state.lock().unwrap();
                 (a, b)
@@ -668,128 +685,79 @@ impl Registry {
                 (a, b)
             };
 
-            let mut stale_response = false;
             let current_gen = self.route_binding_gen(route);
-            if let Some((permit_id, permit_dispatched, dispatch_gen, _, live)) = finishing_permit {
-                if live.lock().unwrap().key != old_key {
-                    return None;
-                }
-                old_st.in_flight = old_st.in_flight.saturating_sub(1);
-                if permit_dispatched {
-                    old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
-                    old_st.active_dispatched.remove(&permit_id);
-                }
-                // A newer response already switched `route`'s policy after this permit was
-                // dispatched: record this late response's headers in `new_key` (the policy it
-                // actually hit) and release its in-flight slot from `old_key`, but DO NOT revert
-                // `route`'s newer policy binding or migrate other permits backwards.
-                if dispatch_gen < current_gen {
-                    stale_response = true;
+            // Keep every remaining committed dispatched permit of `route` on `old_key` (`policy:P`)
+            // AND add it to `new_key` (`policy:Q`), since in-flight requests may have already been
+            // counted against `policy:P` or may land on `policy:Q`.
+            let shared_permits: Vec<(u64, String, Duration, Arc<Mutex<LiveBucketTarget>>)> = old_st
+                .active_dispatched
+                .iter()
+                .filter(|(_, a)| a.committed && a.route == route)
+                .map(|(&id, a)| (id, a.route.clone(), a.http_timeout, a.live.clone()))
+                .collect();
+            for (id, permit_route, http_timeout, live) in shared_permits {
+                if !new_st.active_dispatched.contains_key(&id) {
+                    live.lock()
+                        .unwrap()
+                        .add_bucket(new_key.clone(), new_bucket.clone());
+                    new_st.in_flight = new_st.in_flight.saturating_add(1);
+                    new_st.dispatched_in_flight = new_st.dispatched_in_flight.saturating_add(1);
+                    new_st.active_dispatched.insert(
+                        id,
+                        ActiveDispatched {
+                            route: permit_route,
+                            http_timeout,
+                            live,
+                            committed: true,
+                        },
+                    );
                 }
             }
 
-            if stale_response {
-                new_st.policy = Some(new_policy.to_string());
-                let new_deadlines = apply_headers_to_state(
-                    self,
-                    &mut new_st,
-                    headers,
-                    status_code,
-                    was_dispatched,
-                    dispatch_state_gen,
+            let old_blocked_until = old_st.blocked_until;
+            new_st.policy = Some(new_policy.to_string());
+            if let Some(until) = old_blocked_until
+                && new_st.blocked_until.is_none_or(|prev| prev < until)
+            {
+                new_st.blocked_until = Some(until);
+            }
+            let new_deadlines = apply_headers_to_state(
+                self,
+                &mut new_st,
+                headers,
+                status_code,
+                was_dispatched,
+                None,
+            );
+
+            // Publish the new `route -> policy` mapping with an incremented binding generation
+            // ONLY AFTER `policy:Q` has the new quota and dual-accounted in-flight reservations.
+            let next_gen = current_gen.saturating_add(1);
+            self.route_policy
+                .lock()
+                .unwrap()
+                .insert(route.to_string(), (new_policy.to_string(), next_gen));
+
+            if let Some(p) = persister {
+                let now = Instant::now();
+                let old_inflight = compute_inflight_deadlines(&old_st, now);
+                let old_cold = old_st.cold_inflight_pause();
+                let new_inflight = compute_inflight_deadlines(&new_st, now);
+                let new_cold = new_st.cold_inflight_pause();
+                let _ = p.commit_policy_switch_snapshot(
+                    old_key,
+                    &old_st,
+                    &old_inflight,
+                    old_cold,
+                    &new_key,
+                    &new_st,
+                    &new_deadlines,
+                    &new_inflight,
+                    new_cold,
+                    route,
+                    new_policy,
+                    global_backoff,
                 );
-                if let Some(p) = persister {
-                    let now = Instant::now();
-                    let old_inflight = compute_inflight_deadlines(&old_st, now);
-                    let old_cold = old_st.cold_inflight_pause();
-                    let new_inflight = compute_inflight_deadlines(&new_st, now);
-                    let new_cold = new_st.cold_inflight_pause();
-                    let _ = p.commit_two_buckets_snapshot(
-                        old_key,
-                        &old_st,
-                        &old_inflight,
-                        old_cold,
-                        &new_key,
-                        &new_st,
-                        &new_deadlines,
-                        &new_inflight,
-                        new_cold,
-                        None,
-                        global_backoff,
-                    );
-                }
-            } else {
-                // Migrate every remaining committed dispatched permit of `route` from `old_key` to
-                // `new_key` so its in-flight reservation, per-permit HTTP timeout crash-protection,
-                // and timeout `Drop` accounting all stay on `policy:Q` until it settles.
-                // Uncommitted permits mid-`mark_dispatched_checked` stay on `old_key` and will
-                // observe the new route binding in their lock-2 check, rolling back cleanly.
-                let migrated_ids: Vec<u64> = old_st
-                    .active_dispatched
-                    .iter()
-                    .filter(|(_, a)| a.committed && a.route == route)
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in migrated_ids {
-                    if let Some(active) = old_st.active_dispatched.remove(&id) {
-                        old_st.in_flight = old_st.in_flight.saturating_sub(1);
-                        old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
-                        {
-                            let mut target = active.live.lock().unwrap();
-                            target.key = new_key.clone();
-                            target.bucket = new_bucket.clone();
-                        }
-                        new_st.in_flight = new_st.in_flight.saturating_add(1);
-                        new_st.dispatched_in_flight = new_st.dispatched_in_flight.saturating_add(1);
-                        new_st.active_dispatched.insert(id, active);
-                    }
-                }
-
-                let old_blocked_until = old_st.blocked_until;
-                new_st.policy = Some(new_policy.to_string());
-                if let Some(until) = old_blocked_until
-                    && new_st.blocked_until.is_none_or(|prev| prev < until)
-                {
-                    new_st.blocked_until = Some(until);
-                }
-                let new_deadlines = apply_headers_to_state(
-                    self,
-                    &mut new_st,
-                    headers,
-                    status_code,
-                    was_dispatched,
-                    dispatch_state_gen,
-                );
-
-                // Publish the new `route -> policy` mapping with an incremented binding generation
-                // ONLY AFTER `policy:Q` has the new quota and migrated in-flight reservations.
-                let next_gen = current_gen.saturating_add(1);
-                self.route_policy
-                    .lock()
-                    .unwrap()
-                    .insert(route.to_string(), (new_policy.to_string(), next_gen));
-
-                if let Some(p) = persister {
-                    let now = Instant::now();
-                    let old_inflight = compute_inflight_deadlines(&old_st, now);
-                    let old_cold = old_st.cold_inflight_pause();
-                    let new_inflight = compute_inflight_deadlines(&new_st, now);
-                    let new_cold = new_st.cold_inflight_pause();
-                    let _ = p.commit_policy_switch_snapshot(
-                        old_key,
-                        &old_st,
-                        &old_inflight,
-                        old_cold,
-                        &new_key,
-                        &new_st,
-                        &new_deadlines,
-                        &new_inflight,
-                        new_cold,
-                        route,
-                        new_policy,
-                        global_backoff,
-                    );
-                }
             }
         }
         old_bucket.released.notify_waiters();
@@ -1028,13 +996,27 @@ pub struct RateLimitPermit {
 }
 
 impl RateLimitPermit {
-    fn current_bucket(&self) -> (String, Arc<Bucket>) {
-        let guard = self.live.lock().unwrap();
-        (guard.key.clone(), guard.bucket.clone())
+    fn current_buckets(&self) -> Vec<(String, Arc<Bucket>)> {
+        self.live.lock().unwrap().buckets.clone()
     }
 
+    fn current_keys(&self) -> Vec<String> {
+        self.live
+            .lock()
+            .unwrap()
+            .buckets
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn current_bucket(&self) -> (String, Arc<Bucket>) {
+        self.live.lock().unwrap().buckets[0].clone()
+    }
+
+    #[cfg(test)]
     fn current_key(&self) -> String {
-        self.live.lock().unwrap().key.clone()
+        self.live.lock().unwrap().buckets[0].0.clone()
     }
 }
 
@@ -1229,91 +1211,225 @@ impl RateLimitPermit {
         matches!(self.mark_dispatched_checked(), DispatchStatus::Ready)
     }
 
-    /// Update bucket rules from HTTP response headers and release the in-flight reservation.
+    /// Update bucket rules from HTTP response headers and release the in-flight reservation
+    /// across every bucket currently accounting for this permit (including both old and new
+    /// policies if `route` switched policy while this permit was in flight).
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
         let global_backoff = response_backoff(headers, status_code);
         publish_global_backoff(&self.registry, global_backoff);
         let resp_policy = header_policy(headers);
 
         let dispatch_state_gen = self.dispatched.then_some(self.dispatch_state_gen);
-        let (origin_key, already_applied, notify_bucket) = loop {
-            let (cur_key, cur_bucket) = self.current_bucket();
-            if let Some(ref policy) = resp_policy {
-                let target_key = format!("{POLICY_KEY_PREFIX}{policy}");
-                if cur_key != target_key {
-                    if cur_key == self.route {
-                        let applied = self.registry.alias_route_and_apply(
-                            &self.route,
-                            policy,
-                            headers,
-                            status_code,
-                            self.dispatched,
-                            Some((self.id, self.dispatched, self.dispatch_state_gen)),
-                            global_backoff,
-                            self.persister.as_deref(),
-                        );
-                        break (cur_key, Some(applied), cur_bucket);
-                    } else {
-                        match self.registry.rebind_and_apply_policy(
-                            &self.route,
-                            &cur_key,
-                            policy,
-                            headers,
-                            status_code,
-                            self.dispatched,
-                            Some((
-                                self.id,
-                                self.dispatched,
-                                self.dispatch_policy_gen,
-                                self.dispatch_state_gen,
-                                &self.live,
-                            )),
-                            global_backoff,
-                            self.persister.as_deref(),
-                        ) {
-                            Some(new_key) => break (cur_key, Some(new_key), cur_bucket),
-                            None => continue,
-                        }
+        let (origin_key, already_applied, notify_buckets) = loop {
+            let held = self.current_buckets();
+            let held_keys: Vec<String> = held.iter().map(|(k, _)| k.clone()).collect();
+
+            // First-time aliasing of an unaliased exclusive route probe.
+            if held.len() == 1
+                && held[0].0 == self.route
+                && let Some(ref policy) = resp_policy
+            {
+                let applied = self.registry.alias_route_and_apply(
+                    &self.route,
+                    policy,
+                    headers,
+                    status_code,
+                    self.dispatched,
+                    Some((self.id, self.dispatched, self.dispatch_state_gen)),
+                    global_backoff,
+                    self.persister.as_deref(),
+                );
+                break (held[0].0.clone(), Some(applied), vec![held[0].1.clone()]);
+            }
+
+            let route_key_before = self.registry.key_for_route(&self.route);
+            let target_key = if let Some(ref policy) = resp_policy {
+                format!("{POLICY_KEY_PREFIX}{policy}")
+            } else if route_key_before.starts_with(POLICY_KEY_PREFIX)
+                && held_keys.binary_search(&route_key_before).is_ok()
+            {
+                route_key_before.clone()
+            } else {
+                held[0].0.clone()
+            };
+
+            // Collect every bucket we will read or mutate and lock ALL of them in strict
+            // lexicographical key order to guarantee deadlock freedom.
+            let mut locked_buckets: Vec<(String, Arc<Bucket>)> = held.clone();
+            if locked_buckets.iter().all(|(k, _)| k != &target_key) {
+                locked_buckets.push((target_key.clone(), self.registry.bucket_by_key(&target_key)));
+            }
+            if resp_policy.is_some()
+                && route_key_before.starts_with(POLICY_KEY_PREFIX)
+                && locked_buckets.iter().all(|(k, _)| k != &route_key_before)
+            {
+                locked_buckets.push((
+                    route_key_before.clone(),
+                    self.registry.bucket_by_key(&route_key_before),
+                ));
+            }
+            locked_buckets.sort_by(|a, b| a.0.cmp(&b.0));
+            locked_buckets.dedup_by(|a, b| a.0 == b.0);
+
+            let mut states: Vec<std::sync::MutexGuard<'_, BucketState>> = locked_buckets
+                .iter()
+                .map(|(_, b)| b.state.lock().unwrap())
+                .collect();
+
+            if self.current_keys() != held_keys
+                || (resp_policy.is_some()
+                    && self.registry.key_for_route(&self.route) != route_key_before)
+            {
+                drop(states);
+                continue;
+            }
+
+            // Release this permit's reservation from EVERY bucket currently holding it.
+            for (idx, (k, _)) in locked_buckets.iter().enumerate() {
+                if held_keys.binary_search(k).is_ok() {
+                    let st = &mut states[idx];
+                    st.in_flight = st.in_flight.saturating_sub(1);
+                    if self.dispatched {
+                        st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                        st.active_dispatched.remove(&self.id);
                     }
                 }
             }
 
-            let mut st = cur_bucket.state.lock().unwrap();
-            if self.current_key() != cur_key {
-                drop(st);
-                continue;
-            }
-            st.in_flight = st.in_flight.saturating_sub(1);
-            if self.dispatched {
-                st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-                st.active_dispatched.remove(&self.id);
-            }
-            let server_deadlines = apply_headers_to_state(
-                &self.registry,
-                &mut st,
-                headers,
-                status_code,
-                self.dispatched,
-                dispatch_state_gen,
-            );
-            if let Some(persister) = self.persister.as_ref() {
-                let now = Instant::now();
-                let inflight = compute_inflight_deadlines(&st, now);
-                let cold = st.cold_inflight_pause();
-                // Atomically clear any cold-dispatch marker and publish newly learned rules,
-                // deadlines, and any global Retry-After pause in a single disk snapshot.
-                let _ = persister.commit_bucket_snapshot(
-                    &cur_key,
-                    &st,
-                    &server_deadlines,
-                    &inflight,
-                    cold,
-                    global_backoff,
-                    None,
+            let target_idx = locked_buckets
+                .iter()
+                .position(|(k, _)| k == &target_key)
+                .expect("target_key included in locked_buckets");
+
+            let current_gen = self.registry.route_binding_gen(&self.route);
+            let stale_policy_response = self.dispatched && self.dispatch_policy_gen < current_gen;
+            let switch_policy = resp_policy.as_ref().filter(|_| {
+                route_key_before.starts_with(POLICY_KEY_PREFIX)
+                    && route_key_before != target_key
+                    && !stale_policy_response
+            });
+
+            let mut per_bucket_deadlines: Vec<Vec<(String, Duration)>> =
+                vec![Vec::new(); locked_buckets.len()];
+            let mut updated_route_policy: Option<(&str, &str)> = None;
+
+            if let Some(new_policy) = switch_policy {
+                let old_idx = locked_buckets
+                    .iter()
+                    .position(|(k, _)| k == &route_key_before)
+                    .expect("route_key_before included in locked_buckets");
+                // Keep every remaining committed dispatched permit of `self.route` accounted in
+                // `old_st` (`policy:P`) AND also reserve it in `new_st` (`policy:Q`) so neither
+                // policy can exceed its GGG quota while those requests are still in flight.
+                let shared_permits: Vec<(u64, String, Duration, Arc<Mutex<LiveBucketTarget>>)> =
+                    states[old_idx]
+                        .active_dispatched
+                        .iter()
+                        .filter(|(_, a)| a.committed && a.route == self.route)
+                        .map(|(&id, a)| (id, a.route.clone(), a.http_timeout, a.live.clone()))
+                        .collect();
+                let old_blocked_until = states[old_idx].blocked_until;
+                let target_bucket_arc = locked_buckets[target_idx].1.clone();
+                let new_st = &mut states[target_idx];
+                for (id, permit_route, http_timeout, live) in shared_permits {
+                    if !new_st.active_dispatched.contains_key(&id) {
+                        live.lock()
+                            .unwrap()
+                            .add_bucket(target_key.clone(), target_bucket_arc.clone());
+                        new_st.in_flight = new_st.in_flight.saturating_add(1);
+                        new_st.dispatched_in_flight = new_st.dispatched_in_flight.saturating_add(1);
+                        new_st.active_dispatched.insert(
+                            id,
+                            ActiveDispatched {
+                                route: permit_route,
+                                http_timeout,
+                                live,
+                                committed: true,
+                            },
+                        );
+                    }
+                }
+                new_st.policy = Some(new_policy.clone());
+                if let Some(until) = old_blocked_until
+                    && new_st.blocked_until.is_none_or(|prev| prev < until)
+                {
+                    new_st.blocked_until = Some(until);
+                }
+                per_bucket_deadlines[target_idx] = apply_headers_to_state(
+                    &self.registry,
+                    new_st,
+                    headers,
+                    status_code,
+                    self.dispatched,
+                    dispatch_state_gen,
+                );
+                let next_gen = current_gen.saturating_add(1);
+                self.registry
+                    .route_policy
+                    .lock()
+                    .unwrap()
+                    .insert(self.route.clone(), (new_policy.clone(), next_gen));
+                updated_route_policy = Some((self.route.as_str(), new_policy.as_str()));
+            } else if resp_policy.is_none() && held_keys.len() > 1 {
+                // Headerless response (e.g. 503) for a dual-accounted permit: we still do not know
+                // which policy GGG counted it against, so apply conservatively to EVERY held bucket.
+                for (idx, (k, _)) in locked_buckets.iter().enumerate() {
+                    if held_keys.binary_search(k).is_ok() {
+                        per_bucket_deadlines[idx] = apply_headers_to_state(
+                            &self.registry,
+                            &mut states[idx],
+                            headers,
+                            status_code,
+                            self.dispatched,
+                            dispatch_state_gen,
+                        );
+                    }
+                }
+            } else {
+                if let Some(ref policy) = resp_policy {
+                    states[target_idx].policy = Some(policy.clone());
+                }
+                per_bucket_deadlines[target_idx] = apply_headers_to_state(
+                    &self.registry,
+                    &mut states[target_idx],
+                    headers,
+                    status_code,
+                    self.dispatched,
+                    dispatch_state_gen,
                 );
             }
-            drop(st);
-            break (cur_key, None, cur_bucket);
+
+            if let Some(persister) = self.persister.as_ref() {
+                let now = Instant::now();
+                let inflights: Vec<Vec<(String, Option<Duration>)>> = states
+                    .iter()
+                    .map(|st| compute_inflight_deadlines(st, now))
+                    .collect();
+                let colds: Vec<Option<Duration>> =
+                    states.iter().map(|st| st.cold_inflight_pause()).collect();
+                let snaps: Vec<BucketSnapshot<'_>> = locked_buckets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (k, _))| BucketSnapshot {
+                        key: k.as_str(),
+                        st: &states[idx],
+                        server_deadlines: &per_bucket_deadlines[idx],
+                        inflight_deadlines: &inflights[idx],
+                        cold_inflight_pause: colds[idx],
+                    })
+                    .collect();
+                let _ = persister.commit_multi_buckets_snapshot(
+                    &snaps,
+                    updated_route_policy,
+                    global_backoff,
+                );
+            }
+
+            drop(states);
+            let notify_buckets: Vec<Arc<Bucket>> =
+                locked_buckets.into_iter().map(|(_, b)| b).collect();
+            let applied = (target_key != held_keys[0]).then(|| target_key.clone());
+            break (target_key, applied, notify_buckets);
         };
 
         propagate_response(
@@ -1340,7 +1456,9 @@ impl RateLimitPermit {
             self.registry.end_probe();
         }
         self.settled = true;
-        notify_bucket.released.notify_waiters();
+        for b in notify_buckets {
+            b.released.notify_waiters();
+        }
     }
 }
 
@@ -1355,83 +1473,108 @@ fn rule_scope_key(rule: &RateLimitRule) -> String {
 impl Drop for RateLimitPermit {
     fn drop(&mut self) {
         if !self.settled {
-            let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
-            let mut unconfirmed_policy = None;
-            let (cur_key, cur_bucket) = loop {
-                let (key, bucket) = self.current_bucket();
-                let mut st = bucket.state.lock().unwrap();
-                if self.current_key() != key {
-                    drop(st);
+            let mut unconfirmed_policies: Vec<(String, Option<String>)> = Vec::new();
+            let held = loop {
+                let held = self.current_buckets();
+                let held_keys: Vec<String> = held.iter().map(|(k, _)| k.clone()).collect();
+                // `held` is already sorted in strict lexicographical key order.
+                let mut states: Vec<std::sync::MutexGuard<'_, BucketState>> =
+                    held.iter().map(|(_, b)| b.state.lock().unwrap()).collect();
+                if self.current_keys() != held_keys {
+                    drop(states);
                     continue;
                 }
-                if self.dispatched {
-                    unconfirmed_policy = st.policy.clone();
-                    st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-                    st.active_dispatched.remove(&self.id);
-                }
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if self.dispatched {
-                    // Request reached the network but no response headers arrived (timeout/reset):
-                    // record an unconfirmed hit with its OWN expiration `now + period_secs` in every
-                    // tracked rule so it is NOT wiped early when an older `observed_at` window rolls over,
-                    // AND persist any newly exhausted window so daemon restarts cannot bypass it.
-                    let now = Instant::now();
-                    if st.rules.is_empty() {
-                        let dur = Duration::from_secs(2);
-                        let until = now + dur;
-                        st.blocked_until = Some(match st.blocked_until {
-                            Some(prev) if prev > until => prev,
-                            _ => until,
-                        });
-                        st.recovering_from_backoff = true;
-                        persisted_deadlines.push(("cold_timeout".to_string(), dur));
-                    } else {
-                        for tracked in &mut st.rules {
-                            tracked.unconfirmed_expiries.retain(|&exp| exp > now);
-                            let exp = now + Duration::from_secs(tracked.rule.period_secs);
-                            tracked.unconfirmed_expiries.push(exp);
-                            if let Some((scope_key, rem)) =
-                                exhausted_rule_deadline(tracked, now)
-                            {
-                                persisted_deadlines.push((scope_key, rem));
+
+                let mut per_bucket_deadlines: Vec<Vec<(String, Duration)>> =
+                    vec![Vec::new(); held.len()];
+                unconfirmed_policies.clear();
+                let now = Instant::now();
+
+                for (idx, (key, _)) in held.iter().enumerate() {
+                    let st = &mut states[idx];
+                    if self.dispatched {
+                        unconfirmed_policies.push((key.clone(), st.policy.clone()));
+                        st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                        st.active_dispatched.remove(&self.id);
+                    }
+                    st.in_flight = st.in_flight.saturating_sub(1);
+                    if self.dispatched {
+                        // Request reached the network but no response headers arrived (timeout/reset):
+                        // record a conservative unconfirmed hit in EVERY policy bucket that held this
+                        // permit (including both old and new policies across a switch) so neither
+                        // policy can exceed its quota, AND persist all of them atomically to disk.
+                        if st.rules.is_empty() {
+                            let dur = Duration::from_secs(2);
+                            let until = now + dur;
+                            st.blocked_until = Some(match st.blocked_until {
+                                Some(prev) if prev > until => prev,
+                                _ => until,
+                            });
+                            st.recovering_from_backoff = true;
+                            st.backoff_gen = self.registry.bump_state_gen();
+                            per_bucket_deadlines[idx].push(("cold_timeout".to_string(), dur));
+                        } else {
+                            for tracked in &mut st.rules {
+                                tracked.unconfirmed_expiries.retain(|&exp| exp > now);
+                                let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                                tracked.unconfirmed_expiries.push(exp);
+                                if let Some((scope_key, rem)) =
+                                    exhausted_rule_deadline(tracked, now)
+                                {
+                                    per_bucket_deadlines[idx].push((scope_key, rem));
+                                }
                             }
                         }
                     }
                 }
+
                 if let Some(persister) = self.persister.as_ref() {
-                    let now = Instant::now();
-                    let inflight = compute_inflight_deadlines(&st, now);
-                    let cold = st.cold_inflight_pause();
-                    let _ = persister.commit_bucket_snapshot(
-                        &key,
-                        &st,
-                        &persisted_deadlines,
-                        &inflight,
-                        cold,
-                        None,
-                        None,
-                    );
+                    let inflights: Vec<Vec<(String, Option<Duration>)>> = states
+                        .iter()
+                        .map(|st| compute_inflight_deadlines(st, now))
+                        .collect();
+                    let colds: Vec<Option<Duration>> =
+                        states.iter().map(|st| st.cold_inflight_pause()).collect();
+                    let snaps: Vec<BucketSnapshot<'_>> = held
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (k, _))| BucketSnapshot {
+                            key: k.as_str(),
+                            st: &states[idx],
+                            server_deadlines: &per_bucket_deadlines[idx],
+                            inflight_deadlines: &inflights[idx],
+                            cold_inflight_pause: colds[idx],
+                        })
+                        .collect();
+                    let _ = persister.commit_multi_buckets_snapshot(&snaps, None, None);
                 }
-                drop(st);
-                break (key, bucket);
+                drop(states);
+                break held;
             };
-            propagate_unconfirmed(
-                &self.registry,
-                self.persister.as_deref(),
-                &cur_key,
-                unconfirmed_policy,
-            );
+            for (origin_key, policy) in unconfirmed_policies {
+                propagate_unconfirmed(
+                    &self.registry,
+                    self.persister.as_deref(),
+                    &origin_key,
+                    policy,
+                );
+            }
             if self.probe {
+                let probe_key = &held[0].0;
                 if self.dispatched {
                     self.registry
-                        .charge_unattributed_probe(&cur_key, self.persister.as_deref());
+                        .charge_unattributed_probe(probe_key, self.persister.as_deref());
                 }
                 if let Some(persister) = self.persister.as_ref() {
-                    let _ = self.registry.sync_probe_deadlines(&cur_key, persister, None);
+                    let _ = self
+                        .registry
+                        .sync_probe_deadlines(probe_key, persister, None);
                 }
                 self.registry.end_probe();
             }
-            cur_bucket.released.notify_waiters();
+            for (_, bucket) in held {
+                bucket.released.notify_waiters();
+            }
         }
     }
 }
@@ -1553,6 +1696,14 @@ struct LoadedLimiterState {
     deadlines: HashMap<String, Duration>,
     route_policies: HashMap<String, String>,
     bucket_rules: HashMap<String, Vec<PersistedRule>>,
+}
+
+struct BucketSnapshot<'a> {
+    key: &'a str,
+    st: &'a BucketState,
+    server_deadlines: &'a [(String, Duration)],
+    inflight_deadlines: &'a [(String, Option<Duration>)],
+    cold_inflight_pause: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -1797,6 +1948,31 @@ impl DeadlinePersister {
         route_policy: Option<(&str, &str)>,
         global_backoff: Option<Duration>,
     ) -> std::io::Result<()> {
+        let snaps = [
+            BucketSnapshot {
+                key: old_key,
+                st: old_st,
+                server_deadlines: &[],
+                inflight_deadlines: old_inflight,
+                cold_inflight_pause: old_cold,
+            },
+            BucketSnapshot {
+                key: new_key,
+                st: new_st,
+                server_deadlines: new_deadlines,
+                inflight_deadlines: new_inflight,
+                cold_inflight_pause: new_cold,
+            },
+        ];
+        self.commit_multi_buckets_snapshot(&snaps, route_policy, global_backoff)
+    }
+
+    fn commit_multi_buckets_snapshot(
+        &self,
+        snapshots: &[BucketSnapshot<'_>],
+        route_policy: Option<(&str, &str)>,
+        global_backoff: Option<Duration>,
+    ) -> std::io::Result<()> {
         let now = Instant::now();
         let now_ms = now_unix_ms();
 
@@ -1810,28 +1986,19 @@ impl DeadlinePersister {
         }
 
         let mut bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
-        Self::apply_bucket_to_maps(
-            &mut guard,
-            &mut bucket_rules,
-            now,
-            now_ms,
-            old_key,
-            old_st,
-            &[],
-            old_inflight,
-            old_cold,
-        );
-        Self::apply_bucket_to_maps(
-            &mut guard,
-            &mut bucket_rules,
-            now,
-            now_ms,
-            new_key,
-            new_st,
-            new_deadlines,
-            new_inflight,
-            new_cold,
-        );
+        for snap in snapshots {
+            Self::apply_bucket_to_maps(
+                &mut guard,
+                &mut bucket_rules,
+                now,
+                now_ms,
+                snap.key,
+                snap.st,
+                snap.server_deadlines,
+                snap.inflight_deadlines,
+                snap.cold_inflight_pause,
+            );
+        }
         self.write_snapshot_locked(&guard, &route_policies, &bucket_rules)
     }
 
@@ -2192,10 +2359,10 @@ impl RateLimiter {
                                 .min(Duration::from_secs(MAX_SERVER_DURATION_SECS)),
                             dispatch_policy_gen: 0,
                             dispatch_state_gen: 0,
-                            live: Arc::new(Mutex::new(LiveBucketTarget {
+                            live: Arc::new(Mutex::new(LiveBucketTarget::new(
                                 key,
-                                bucket: bucket.clone(),
-                            })),
+                                bucket.clone(),
+                            ))),
                             persister: self.persister.clone(),
                             registry: self.registry.clone(),
                             dispatched: false,
@@ -2291,7 +2458,6 @@ impl RateLimiter {
                         headers,
                         status_code,
                         false,
-                        None,
                         global_backoff,
                         self.persister.as_deref(),
                     )
@@ -5523,9 +5689,9 @@ mod tests {
             );
         }
 
-        // A policy switch while `p` is uncommitted must NOT migrate `p` to policy-q.
+        // A policy switch while `p` is uncommitted must NOT add `policy-q` to `p`.
         rl.update_from_headers("route_a", &policy_hdrs("policy-q", "5:60:60", "1:60:0"), 200);
-        assert_eq!(p.current_key(), key);
+        assert_eq!(p.current_keys(), vec![key]);
         {
             let mut st = bucket.state.lock().unwrap();
             assert!(st.active_dispatched.contains_key(&p.id));
@@ -5533,5 +5699,129 @@ mod tests {
             st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
             st.active_dispatched.remove(&p.id);
         }
+    }
+
+    #[tokio::test]
+    async fn policy_switch_keeps_in_flight_permit_accounted_on_both_old_and_new_policy() {
+        let rl = RateLimiter::new();
+        let policy_hdrs = |policy: &'static str, limit: &'static str, state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static(policy),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static(limit),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+
+        // route_a and route_b both start on policy-p with 1/3 used so two permits can dispatch.
+        rl.update_from_headers("route_a", &policy_hdrs("policy-p", "3:60:60", "1:60:0"), 200);
+        rl.update_from_headers("route_b", &policy_hdrs("policy-p", "3:60:60", "1:60:0"), 200);
+
+        let mut p1 = rl.acquire("route_a").await;
+        let mut p2 = rl.acquire("route_a").await;
+        assert!(p1.mark_dispatched());
+        assert!(p2.mark_dispatched());
+
+        // Suppose GGG also reports 2/3 on policy-p (e.g. from route_b or earlier hit), and p1
+        // switches route_a -> policy-q (2:60:60, 1/2).
+        rl.update_from_headers("route_b", &policy_hdrs("policy-p", "3:60:60", "2:60:0"), 200);
+        p1.finish_with_headers(&policy_hdrs("policy-q", "2:60:60", "1:60:0"), 200);
+
+        // While p2 is still in flight, it MUST be accounted in BOTH policy-p (2 + 1 = 3/3) AND
+        // policy-q (1 + 1 = 2/2) so neither route_b nor route_a can exceed quota!
+        assert!(
+            rl.status("route_b").throttled,
+            "route_b on policy-p must stay blocked while p2 (dispatched on policy-p) is in flight: {:?}",
+            rl.status("route_b")
+        );
+        assert!(
+            rl.status("route_a").throttled,
+            "route_a on policy-q must stay blocked while p2 may land on policy-q: {:?}",
+            rl.status("route_a")
+        );
+
+        // p2 arrives late reporting policy-p (3/3): policy-p stays throttled, while policy-q
+        // releases p2's speculative slot (drops from 2/2 to 1/2) and unblocks!
+        p2.finish_with_headers(&policy_hdrs("policy-p", "3:60:60", "3:60:0"), 200);
+        assert!(rl.status("route_b").throttled);
+        assert!(
+            !rl.status("route_a").throttled,
+            "once p2 settles on policy-p, policy-q (1/2) should unblock: {:?}",
+            rl.status("route_a")
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_switch_timeout_drop_persists_unconfirmed_hit_on_both_policies() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-dual-drop-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy_hdrs = |policy: &'static str, limit: &'static str, state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static(policy),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static(limit),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+
+        {
+            let rl = RateLimiter::load(dir.clone());
+            rl.update_from_headers("route_a", &policy_hdrs("policy-p", "3:60:60", "1:60:0"), 200);
+            rl.update_from_headers("route_b", &policy_hdrs("policy-p", "3:60:60", "1:60:0"), 200);
+
+            let mut p1 = rl.acquire("route_a").await;
+            let mut p2 = rl.acquire("route_a").await;
+            assert!(p1.mark_dispatched());
+            assert!(p2.mark_dispatched());
+
+            // route_b sees 2/3 on policy-p; p1 switches route_a -> policy-q (2:60:60, 1/2).
+            rl.update_from_headers("route_b", &policy_hdrs("policy-p", "3:60:60", "2:60:0"), 200);
+            p1.finish_with_headers(&policy_hdrs("policy-q", "2:60:60", "1:60:0"), 200);
+
+            // p2 times out without headers: Drop MUST charge an unconfirmed hit on BOTH policy-p
+            // (2 + 1 = 3/3) AND policy-q (1 + 1 = 2/2) and persist both atomically to disk.
+            drop(p2);
+
+            assert!(rl.status("route_b").throttled);
+            assert!(rl.status("route_a").throttled);
+        }
+
+        // Reload after restart: BOTH policy-p and policy-q must remain throttled from disk!
+        let reloaded = RateLimiter::load(dir.clone());
+        let st_p = reloaded.status("route_b");
+        let st_q = reloaded.status("route_a");
+        assert!(
+            st_p.throttled && st_p.wait_secs >= 55,
+            "policy-p must persist unconfirmed timeout hit across restart: got {:?}",
+            st_p
+        );
+        assert!(
+            st_q.throttled && st_q.wait_secs >= 55,
+            "policy-q must persist unconfirmed timeout hit across restart: got {:?}",
+            st_q
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

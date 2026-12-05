@@ -34,26 +34,21 @@ const FIRST_DYNAMIC_ID: u32 = 8;
 
 /// Atomic clipboard snapshot captured directly from Wayland `zwlr_data_control_device_v1::selection`
 /// (or `ext_data_control_device_v1::selection`).
-/// Both `seq` and `triggered_mono_ns` are assigned synchronously at the exact moment the Wayland
-/// `selection` event arrives on the compositor socket — before any data transfer begins.
+/// Freshness is established strictly by Wayland FIFO `wl_display::sync` sequence ordering (`seq`),
+/// never by local read timestamps.
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardEvent {
     pub epoch: u64,
     pub seq: u64,
-    /// Monotonic clock timestamp (`CLOCK_MONOTONIC` ns) recorded when the Wayland `selection`
-    /// event arrived on the subscriber socket.
-    pub triggered_mono_ns: u64,
     pub text: String,
 }
 
-/// Identity and monotonic arrival timestamp of the newest post-handshake text clipboard offer
-/// observed on Wayland (even while capture is disarmed; `selection(NULL)` and non-text
-/// offers do not update this stamp).
+/// Identity `(epoch, seq)` of the newest post-handshake text clipboard offer observed on Wayland
+/// (even while capture is disarmed; `selection(NULL)` and non-text offers do not update this stamp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextOfferStamp {
     pub epoch: u64,
     pub seq: u64,
-    pub triggered_mono_ns: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,32 +58,22 @@ struct WatcherState {
     event: ClipboardEvent,
 }
 
-/// Process-wide monotonic timestamp in nanoseconds (`CLOCK_MONOTONIC`), immune to wall-clock
-/// adjustments and fine-grained enough to separate pre-dispatch clipboard offers from
-/// `arm_capture()` even within the same millisecond.
-pub fn now_monotonic_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
-    } else {
-        0
-    }
-}
-
 type SyncReply = oneshot::Sender<Option<(u64, u64)>>;
+
+struct SyncRequest {
+    reply: SyncReply,
+    /// When `Some(arm_id)`, the Wayland subscriber thread arms `offer.receive` for strictly
+    /// post-barrier selections (`seq > seq_at_done`) at the exact point `wl_callback::done`
+    /// is parsed from the Wayland byte stream — provided `active_arm_id` still equals `arm_id`.
+    arm_id: Option<u64>,
+}
 
 struct WatcherControl {
     stop: Arc<AtomicBool>,
     /// Shared with the subscriber thread so the write end stays open exactly until both this
     /// handle and a possibly detached thread are gone (no leak, no POLLHUP spin meanwhile).
     wake_write: Arc<OwnedFd>,
-    sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    sync_queue: Arc<StdMutex<Vec<SyncRequest>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Disconnects (or receives) when the subscriber thread exits.
     done_rx: std::sync::mpsc::Receiver<()>,
@@ -106,11 +91,11 @@ impl WatcherControl {
         };
     }
 
-    fn request_sync(&self) -> oneshot::Receiver<Option<(u64, u64)>> {
+    fn request_sync(&self, arm_id: Option<u64>) -> oneshot::Receiver<Option<(u64, u64)>> {
         let (tx, rx) = oneshot::channel();
         {
             let mut q = self.sync_queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.push(tx);
+            q.push(SyncRequest { reply: tx, arm_id });
         }
         self.wake();
         rx
@@ -138,27 +123,23 @@ impl Drop for WatcherControl {
     }
 }
 
-/// RAII guard that arms clipboard payload transfer (`zwlr_data_control_offer_v1::receive`)
-/// strictly for offers read at or after `start_mono_ns` during an active `send_shortcut` capture
-/// window, so one-shot clipboards (`wl-copy --paste-once`) copied outside price-checks — or
-/// already read just before `arm_capture()` — are never consumed.
+/// RAII guard for a Wayland-synchronized capture window armed via
+/// `ClipboardWatcher::arm_capture_synced`. Only `selection` events parsed strictly AFTER the
+/// `wl_display::sync` `wl_callback::done` event in the compositor's FIFO stream trigger
+/// `offer.receive`; dropping this guard immediately disarms capture.
 pub struct CaptureArmGuard {
-    min_mono_ns: Arc<AtomicU64>,
-    start_mono_ns: u64,
-}
-
-impl CaptureArmGuard {
-    /// Exact monotonic nanosecond timestamp at which capture was armed; only Wayland `selection`
-    /// events read at or after this instant are eligible for `offer.receive` and
-    /// `wait_for_fresh_event`.
-    pub fn start_mono_ns(&self) -> u64 {
-        self.start_mono_ns
-    }
+    active_arm_id: Arc<AtomicU64>,
+    arm_id: u64,
 }
 
 impl Drop for CaptureArmGuard {
     fn drop(&mut self) {
-        self.min_mono_ns.store(0, Ordering::SeqCst);
+        let _ = self.active_arm_id.compare_exchange(
+            self.arm_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
@@ -167,24 +148,28 @@ impl Drop for CaptureArmGuard {
 ///
 /// Compared to spawning `wl-paste --watch`:
 /// - Zero child processes (no `fork+exec` latency, no orphan processes on `SIGKILL`).
-/// - Never calls `offer.receive` outside an armed `send_shortcut` capture window (or for offers
-///   read before `arm_capture()`), preserving one-shot clipboards (`wl-copy --paste-once`).
+/// - Never calls `offer.receive` outside a `wl_display::sync`-synchronized capture window,
+///   preserving one-shot clipboards (`wl-copy --paste-once`) and rejecting already-buffered
+///   (including partial/split) pre-barrier selection messages.
 /// - Exact FIFO ordering via `wl_display::sync` barriers:
 ///   - On startup, initial pre-existing selection offers are destroyed WITHOUT calling `receive`
 ///     and `ready` is confirmed strictly by `wl_callback::done`.
-///   - Before `sendshortcut`, `sync_checkpoint()` runs a `wl_display::sync` roundtrip so every
-///     pre-dispatch `selection` event is guaranteed to have `seq <= seq_before`.
+///   - Right before `sendshortcut`, `arm_capture_synced()` runs a `wl_display::sync` roundtrip
+///     on the subscriber thread itself and arms `offer.receive` ONLY at the exact position of
+///     `wl_callback::done` in the Wayland byte stream, guaranteeing every pre-barrier `selection`
+///     (even one split across reads) has `seq <= seq_before` and is never received.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
     tx: Arc<watch::Sender<WatcherState>>,
     rx: watch::Receiver<WatcherState>,
     assigned_seq: Arc<AtomicU64>,
-    /// Newest post-handshake text selection offer (with epoch, seq, and monotonic arrival time)
-    /// so timeout-recovery guards apply the exact same dispatch boundary as `wait_for_fresh_event`.
+    /// Newest post-handshake text selection offer `(epoch, seq)` so timeout-recovery guards apply
+    /// the exact same Wayland FIFO barrier as `wait_for_fresh_event`.
     latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: Arc<AtomicU64>,
-    /// `0` when disarmed; otherwise the monotonic nanosecond lower bound from `arm_capture()`.
-    capture_min_mono_ns: Arc<AtomicU64>,
+    /// `0` when disarmed; otherwise the monotonic `arm_id` whose `CaptureArmGuard` is still live.
+    active_arm_id: Arc<AtomicU64>,
+    next_arm_id: Arc<AtomicU64>,
     control: Arc<Mutex<Option<WatcherControl>>>,
 }
 
@@ -203,21 +188,35 @@ impl ClipboardWatcher {
             assigned_seq: Arc::new(AtomicU64::new(0)),
             latest_text_offer: Arc::new(StdMutex::new(None)),
             current_epoch: Arc::new(AtomicU64::new(0)),
-            capture_min_mono_ns: Arc::new(AtomicU64::new(0)),
+            active_arm_id: Arc::new(AtomicU64::new(0)),
+            next_arm_id: Arc::new(AtomicU64::new(0)),
             control: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Arm payload reading (`offer.receive`) for offers read at or after now during the active
-    /// `send_shortcut` capture window. Automatically disarms when the returned guard is dropped.
-    pub fn arm_capture(&self) -> CaptureArmGuard {
-        let start_mono_ns = now_monotonic_ns().max(1);
-        self.capture_min_mono_ns
-            .store(start_mono_ns, Ordering::SeqCst);
-        CaptureArmGuard {
-            min_mono_ns: self.capture_min_mono_ns.clone(),
-            start_mono_ns,
-        }
+    /// Synchronize with the Wayland subscriber thread via `wl_display::sync` and arm
+    /// `offer.receive` strictly AFTER `wl_callback::done` is parsed from the Wayland socket.
+    ///
+    /// Every pre-barrier `selection` (including partial/split messages already buffered in the
+    /// reader thread) is processed unarmed, destroyed without calling `offer.receive`, and
+    /// assigned `seq <= returned_seq`. Dropping the returned `CaptureArmGuard` disarms capture.
+    pub async fn arm_capture_synced(
+        &self,
+        max_wait: Duration,
+    ) -> Option<(CaptureArmGuard, u64, u64)> {
+        let arm_id = self.next_arm_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active_arm_id.store(arm_id, Ordering::SeqCst);
+        let guard = CaptureArmGuard {
+            active_arm_id: self.active_arm_id.clone(),
+            arm_id,
+        };
+        let rx = {
+            let ctrl_guard = self.control.lock().await;
+            let ctrl = ctrl_guard.as_ref()?;
+            ctrl.request_sync(Some(arm_id))
+        };
+        let (epoch, seq_before) = timeout(max_wait, rx).await.ok()?.ok()??;
+        Some((guard, epoch, seq_before))
     }
 
     /// Start the native Wayland clipboard subscriber and wait briefly for its initial
@@ -243,13 +242,13 @@ impl ClipboardWatcher {
         let wake_write_bg = wake_write.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sync_queue: Arc<StdMutex<Vec<SyncRequest>>> = Arc::new(StdMutex::new(Vec::new()));
 
         let state_tx = self.tx.clone();
         let assigned_seq = self.assigned_seq.clone();
         let latest_text_offer = self.latest_text_offer.clone();
         let current_epoch = self.current_epoch.clone();
-        let capture_min_mono_ns = self.capture_min_mono_ns.clone();
+        let active_arm_id = self.active_arm_id.clone();
         let stop_bg = stop.clone();
         let sync_queue_bg = sync_queue.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -267,7 +266,7 @@ impl ClipboardWatcher {
                     assigned_seq,
                     latest_text_offer,
                     current_epoch,
-                    capture_min_mono_ns,
+                    active_arm_id,
                 );
                 unsafe {
                     libc::close(wake_read_fd);
@@ -316,7 +315,7 @@ impl ClipboardWatcher {
         self.assigned_seq.load(Ordering::SeqCst)
     }
 
-    /// Stamp `(epoch, seq, triggered_mono_ns)` of the newest post-handshake text selection offer.
+    /// Stamp `(epoch, seq)` of the newest post-handshake text selection offer.
     pub fn latest_text_offer(&self) -> Option<TextOfferStamp> {
         *self
             .latest_text_offer
@@ -336,15 +335,13 @@ impl ClipboardWatcher {
         }
     }
 
-    /// Perform a Wayland `wl_display::sync` roundtrip on the subscriber socket and return
+    /// Perform an unarmed Wayland `wl_display::sync` roundtrip on the subscriber socket and return
     /// `(epoch, seq)` strictly AFTER the compositor has flushed all prior `selection` events.
-    /// Any `selection` event with `seq > returned_seq` in the same `epoch` is guaranteed by
-    /// Wayland FIFO ordering to have occurred strictly after this barrier.
     pub async fn sync_checkpoint(&self) -> Option<(u64, u64)> {
         let rx = {
             let guard = self.control.lock().await;
             let ctrl = guard.as_ref()?;
-            ctrl.request_sync()
+            ctrl.request_sync(None)
         };
         timeout(SYNC_BARRIER_TIMEOUT, rx).await.ok()?.ok()?
     }
@@ -357,14 +354,13 @@ impl ClipboardWatcher {
         &self,
         expected_epoch: u64,
         since_seq: u64,
-        min_triggered_mono_ns: u64,
         max_wait: Duration,
     ) -> Option<ClipboardEvent> {
         let mut rx = self.rx.clone();
         {
             let cur = rx.borrow_and_update().clone();
             let latest = self.assigned_seq.load(Ordering::SeqCst);
-            match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ns, latest) {
+            match classify_wait_state(&cur, expected_epoch, since_seq, latest) {
                 WaitStep::Abort => return None,
                 WaitStep::Accept => return Some(cur.event),
                 WaitStep::Skip => {}
@@ -377,7 +373,7 @@ impl ClipboardWatcher {
                 }
                 let cur = rx.borrow().clone();
                 let latest = self.assigned_seq.load(Ordering::SeqCst);
-                match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ns, latest) {
+                match classify_wait_state(&cur, expected_epoch, since_seq, latest) {
                     WaitStep::Abort => return None,
                     WaitStep::Accept => return Some(cur.event),
                     WaitStep::Skip => {}
@@ -402,7 +398,6 @@ fn classify_wait_state(
     cur: &WatcherState,
     expected_epoch: u64,
     since_seq: u64,
-    min_triggered_mono_ns: u64,
     latest_assigned: u64,
 ) -> WaitStep {
     if !cur.ready || cur.epoch != expected_epoch {
@@ -411,7 +406,6 @@ fn classify_wait_state(
     if cur.event.seq > since_seq
         && cur.event.seq == latest_assigned
         && cur.event.epoch == expected_epoch
-        && cur.event.triggered_mono_ns >= min_triggered_mono_ns
         && !cur.event.text.trim().is_empty()
     {
         WaitStep::Accept
@@ -424,12 +418,12 @@ fn classify_wait_state(
 fn run_wayland_watcher_loop(
     wake_read_fd: RawFd,
     stop: Arc<AtomicBool>,
-    sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    sync_queue: Arc<StdMutex<Vec<SyncRequest>>>,
     state_tx: Arc<watch::Sender<WatcherState>>,
     assigned_seq: Arc<AtomicU64>,
     latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: Arc<AtomicU64>,
-    capture_min_mono_ns: Arc<AtomicU64>,
+    active_arm_id: Arc<AtomicU64>,
 ) {
     info!("starting native Wayland data-control clipboard subscriber (send_shortcut mode)");
 
@@ -451,7 +445,7 @@ fn run_wayland_watcher_loop(
             &assigned_seq,
             &latest_text_offer,
             &current_epoch,
-            &capture_min_mono_ns,
+            &active_arm_id,
         ) {
             Ok(()) => break,
             Err(e) => {
@@ -497,12 +491,12 @@ fn run_wayland_session(
     epoch: u64,
     wake_read_fd: RawFd,
     stop: &Arc<AtomicBool>,
-    sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    sync_queue: &Arc<StdMutex<Vec<SyncRequest>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     assigned_seq: &Arc<AtomicU64>,
     latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: &Arc<AtomicU64>,
-    capture_min_mono_ns: &Arc<AtomicU64>,
+    active_arm_id: &Arc<AtomicU64>,
 ) -> Result<()> {
     let sock_path = resolve_wayland_socket_path()?;
     run_wayland_session_at(
@@ -517,7 +511,7 @@ fn run_wayland_session(
         assigned_seq,
         latest_text_offer,
         current_epoch,
-        capture_min_mono_ns,
+        active_arm_id,
     )
 }
 
@@ -529,12 +523,12 @@ fn run_wayland_session_at(
     epoch: u64,
     wake_read_fd: RawFd,
     stop: &Arc<AtomicBool>,
-    sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    sync_queue: &Arc<StdMutex<Vec<SyncRequest>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     assigned_seq: &Arc<AtomicU64>,
     latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: &Arc<AtomicU64>,
-    capture_min_mono_ns: &Arc<AtomicU64>,
+    active_arm_id: &Arc<AtomicU64>,
 ) -> Result<()> {
     let mut stream = connect_unix_with_deadline(sock_path, wake_read_fd, stop, WAYLAND_IO_TIMEOUT)
         .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
@@ -615,10 +609,13 @@ fn run_wayland_session_at(
     )?;
 
     let mut offers: HashMap<u32, Vec<String>> = HashMap::new();
-    let mut pending_syncs: HashMap<u32, (SyncReply, Instant)> = HashMap::new();
+    let mut pending_syncs: HashMap<u32, (SyncReply, Option<u64>, Instant)> = HashMap::new();
     let mut free_client_ids: Vec<u32> = Vec::new();
     let mut next_cb_id: u32 = FIRST_DYNAMIC_ID;
     let mut ready = false;
+    // Thread-local armed capture state `(arm_id, barrier_seq)`, set ONLY when the matching
+    // `wl_display::sync` `wl_callback::done` event is parsed from the Wayland byte stream.
+    let mut armed_capture: Option<(u64, u64)> = None;
     let dev_sync_deadline = Instant::now() + dev_sync_timeout;
 
     loop {
@@ -627,21 +624,21 @@ fn run_wayland_session_at(
             return Ok(());
         }
 
-        // Flush any sync_checkpoint requests queued while ready.
+        // Flush any sync / synchronized-arm requests queued while ready.
         if ready {
-            let queued: Vec<SyncReply> = {
+            let queued: Vec<SyncRequest> = {
                 let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
             };
             let reply_deadline = Instant::now() + sync_reply_timeout;
-            for reply_tx in queued {
+            for req in queued {
                 let cb_id = free_client_ids.pop().unwrap_or_else(|| {
                     let id = next_cb_id;
                     next_cb_id = next_cb_id.saturating_add(1);
                     id
                 });
                 write_wl_msg(&mut stream, WL_DISPLAY_ID, 0, &cb_id.to_ne_bytes())?;
-                pending_syncs.insert(cb_id, (reply_tx, reply_deadline));
+                pending_syncs.insert(cb_id, (req.reply, req.arm_id, reply_deadline));
             }
         }
 
@@ -651,7 +648,7 @@ fn run_wayland_session_at(
         let earliest_deadline = (!ready)
             .then_some(dev_sync_deadline)
             .into_iter()
-            .chain(pending_syncs.values().map(|(_, dl)| *dl))
+            .chain(pending_syncs.values().map(|(_, _, dl)| *dl))
             .min();
         let poll_timeout_ms = match earliest_deadline {
             None => -1,
@@ -674,7 +671,7 @@ fn run_wayland_session_at(
         if !wl_ready {
             let now = Instant::now();
             if (!ready && now >= dev_sync_deadline)
-                || pending_syncs.values().any(|(_, dl)| now >= *dl)
+                || pending_syncs.values().any(|(_, _, dl)| now >= *dl)
             {
                 bail!("Wayland sync callback timed out");
             }
@@ -682,18 +679,10 @@ fn run_wayland_session_at(
         }
 
         recv_into_buf(sock_fd, &mut read_buf)?;
-        // Selections are stamped with the nanosecond READ time, not the (later) parse time, so an
-        // event already received before `arm_capture()` / Ctrl+C can never look newer even within
-        // the same millisecond.
-        let recv_mono_ns = now_monotonic_ns();
         // A detached (timed-out) subscriber must never publish over a newer one.
         if stop.load(Ordering::SeqCst) || current_epoch.load(Ordering::SeqCst) != epoch {
             return Ok(());
         }
-        // `sync_checkpoint` replies are released only after every complete message from this read
-        // is parsed, so a `selection` received in the same buffer as `wl_callback::done` is
-        // always numbered at or below the returned barrier seq.
-        let mut completed_syncs: Vec<SyncReply> = Vec::new();
         while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
             if obj_id == WL_DISPLAY_ID && opcode == 0 {
                 let err_msg = parse_display_error(&payload);
@@ -718,9 +707,20 @@ fn run_wayland_session_at(
                 continue;
             }
             if opcode == 0
-                && let Some((reply_tx, _deadline)) = pending_syncs.remove(&obj_id)
+                && let Some((reply_tx, arm_id, _deadline)) = pending_syncs.remove(&obj_id)
             {
-                completed_syncs.push(reply_tx);
+                // Resolve at the exact position of `wl_callback::done` in the Wayland FIFO stream:
+                // every earlier message (including any split message whose prefix was already in
+                // `read_buf`) has already been parsed and numbered `<= seq_at_done`, while any
+                // message after `wl_callback::done` (even in this same `recv` chunk) occurred
+                // strictly AFTER the barrier.
+                let seq_at_done = assigned_seq.load(Ordering::SeqCst);
+                if let Some(id) = arm_id
+                    && active_arm_id.load(Ordering::SeqCst) == id
+                {
+                    armed_capture = Some((id, seq_at_done));
+                }
+                let _ = reply_tx.send(Some((epoch, seq_at_done)));
                 continue;
             }
             if obj_id == DATA_CONTROL_DEV_ID {
@@ -750,9 +750,8 @@ fn run_wayland_session_at(
                             continue;
                         }
 
-                        // Record exact monotonic arrival timestamp and sequence number
-                        // synchronously on the Wayland subscriber socket BEFORE data transfer.
-                        let selection_mono_ns = recv_mono_ns;
+                        // Advance sequence number synchronously on the Wayland subscriber thread
+                        // BEFORE any data transfer.
                         let this_seq = assigned_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
                         if offer_id == 0 {
@@ -762,16 +761,15 @@ fn run_wayland_session_at(
                                 s.event = ClipboardEvent {
                                     epoch,
                                     seq: this_seq,
-                                    triggered_mono_ns: selection_mono_ns,
                                     text: String::new(),
                                 };
                             });
                             continue;
                         }
 
-                        // Record `(epoch, seq, triggered_mono_ns)` for every genuine non-null text
-                        // selection offer (even while unarmed, e.g. manual Ctrl+C or delayed game
-                        // Ctrl+C) so the daemon applies the exact same dispatch boundary as capture.
+                        // Record `(epoch, seq)` for every genuine non-null text selection offer
+                        // (even while unarmed, e.g. manual Ctrl+C or delayed game Ctrl+C) so the
+                        // daemon applies the exact same Wayland FIFO barrier as capture.
                         let text_mime = select_best_text_mime(&mimes);
                         if text_mime.is_some() {
                             *latest_text_offer
@@ -779,17 +777,24 @@ fn run_wayland_session_at(
                                 .unwrap_or_else(|e| e.into_inner()) = Some(TextOfferStamp {
                                 epoch,
                                 seq: this_seq,
-                                triggered_mono_ns: selection_mono_ns,
                             });
                         }
 
-                        // Outside an active price-check capture window — OR when this `selection`
-                        // was already read from the socket before `arm_capture()` stamped its
-                        // nanosecond lower bound — track the sequence change but destroy the offer
-                        // WITHOUT calling `receive` so one-shot clipboards (`wl-copy --paste-once`)
-                        // are never consumed.
-                        let armed_since_ns = capture_min_mono_ns.load(Ordering::SeqCst);
-                        if armed_since_ns == 0 || selection_mono_ns < armed_since_ns {
+                        // Outside a `wl_display::sync`-synchronized capture window, track the
+                        // sequence change but destroy the offer WITHOUT calling `receive` so
+                        // one-shot clipboards (`wl-copy --paste-once`) are never consumed.
+                        let is_armed_for_selection = match armed_capture {
+                            Some((id, barrier_seq)) => {
+                                if active_arm_id.load(Ordering::SeqCst) == id {
+                                    this_seq > barrier_seq
+                                } else {
+                                    armed_capture = None;
+                                    false
+                                }
+                            }
+                            None => false,
+                        };
+                        if !is_armed_for_selection {
                             let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
                             state_tx.send_modify(|s| {
                                 s.epoch = epoch;
@@ -797,16 +802,13 @@ fn run_wayland_session_at(
                                 s.event = ClipboardEvent {
                                     epoch,
                                     seq: this_seq,
-                                    triggered_mono_ns: selection_mono_ns,
                                     text: String::new(),
                                 };
                             });
                             debug!(
                                 epoch,
                                 seq = this_seq,
-                                armed_since_ns,
-                                selection_mono_ns,
-                                "observed selection change while unarmed or before capture arm; skipped receive"
+                                "observed selection change outside synchronized capture window; skipped receive"
                             );
                             continue;
                         }
@@ -853,7 +855,6 @@ fn run_wayland_session_at(
                                                             s.event = ClipboardEvent {
                                                                 epoch,
                                                                 seq: this_seq,
-                                                                triggered_mono_ns: selection_mono_ns,
                                                                 text,
                                                             };
                                                         }
@@ -862,7 +863,6 @@ fn run_wayland_session_at(
                                                     debug!(
                                                         epoch,
                                                         seq = this_seq,
-                                                        triggered_mono_ns = selection_mono_ns,
                                                         "Wayland selection payload captured"
                                                     );
                                                 }
@@ -886,7 +886,6 @@ fn run_wayland_session_at(
                                 s.event = ClipboardEvent {
                                     epoch,
                                     seq: this_seq,
-                                    triggered_mono_ns: selection_mono_ns,
                                     text: String::new(),
                                 };
                             });
@@ -915,12 +914,6 @@ fn run_wayland_session_at(
                 if let Some(mime) = decode_wl_str(&payload, &mut off) {
                     mime_list.push(mime);
                 }
-            }
-        }
-        if !completed_syncs.is_empty() {
-            let seq_now = assigned_seq.load(Ordering::SeqCst);
-            for reply_tx in completed_syncs {
-                let _ = reply_tx.send(Some((epoch, seq_now)));
             }
         }
     }
@@ -1310,13 +1303,13 @@ fn drain_wake_pipe(fd: RawFd) {
     }
 }
 
-fn drain_sync_queue_as_none(sync_queue: &Arc<StdMutex<Vec<SyncReply>>>) {
-    let pending: Vec<SyncReply> = {
+fn drain_sync_queue_as_none(sync_queue: &Arc<StdMutex<Vec<SyncRequest>>>) {
+    let pending: Vec<SyncRequest> = {
         let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
-    for tx in pending {
-        let _ = tx.send(None);
+    for req in pending {
+        let _ = req.reply.send(None);
     }
 }
 
@@ -1386,7 +1379,7 @@ mod tests {
     use super::*;
 
     impl ClipboardWatcher {
-        fn set_ready_for_test(&self, epoch: u64, seq: u64, triggered_mono_ns: u64, text: &str) {
+        fn set_ready_for_test(&self, epoch: u64, seq: u64, text: &str) {
             self.current_epoch.store(epoch, Ordering::SeqCst);
             self.assigned_seq.store(seq, Ordering::SeqCst);
             self.tx.send_modify(|s| {
@@ -1395,7 +1388,6 @@ mod tests {
                 s.event = ClipboardEvent {
                     epoch,
                     seq,
-                    triggered_mono_ns,
                     text: text.to_string(),
                 };
             });
@@ -1405,16 +1397,15 @@ mod tests {
     #[tokio::test]
     async fn wait_for_fresh_event_accepts_fast_event_delivered_before_dispatch_returns() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 10, 1_000_000_000, "old item");
+        watcher.set_ready_for_test(1, 10, "old item");
 
         let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
-        let dispatch_start_ns = 2_000_000_000;
 
-        // Simulate PoE 2 updating clipboard at t=2003ms BEFORE `hyprctl sendshortcut` returns.
-        watcher.set_ready_for_test(epoch, seq_before + 1, 2_003_000_000, "new hovered item");
+        // Simulate PoE 2 updating clipboard right after the sync barrier BEFORE `hyprctl` returns.
+        watcher.set_ready_for_test(epoch, seq_before + 1, "new hovered item");
 
         let ev = watcher
-            .wait_for_fresh_event(epoch, seq_before, dispatch_start_ns, Duration::from_millis(100))
+            .wait_for_fresh_event(epoch, seq_before, Duration::from_millis(100))
             .await
             .expect("fast Ctrl+C event delivered before hyprctl returns must be accepted");
         assert_eq!(ev.seq, seq_before + 1);
@@ -1422,18 +1413,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_for_fresh_event_rejects_event_triggered_before_dispatch_start() {
+    async fn wait_for_fresh_event_rejects_event_at_or_before_sync_barrier() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 10, 1_000_000_000, "old item");
+        watcher.set_ready_for_test(1, 10, "old item");
 
         let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
-        let dispatch_start_ns = 2_000_000_500;
 
-        // Pre-dispatch event triggered even 1ns earlier in the SAME millisecond must be rejected.
-        watcher.set_ready_for_test(epoch, seq_before + 1, 2_000_000_499, "stale item");
-
+        // Any event with `seq <= seq_before` must be rejected.
         let ev = watcher
-            .wait_for_fresh_event(epoch, seq_before, dispatch_start_ns, Duration::from_millis(40))
+            .wait_for_fresh_event(epoch, seq_before, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
     }
@@ -1515,26 +1503,26 @@ mod tests {
     #[tokio::test]
     async fn wait_skips_published_event_while_a_newer_one_is_still_being_read() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 10, 1000, "old item");
+        watcher.set_ready_for_test(1, 10, "old item");
         let (epoch, seq_before) = watcher.ready_checkpoint().unwrap();
 
         // Event A (seq 11) is published, but event B (seq 12) was already assigned and its
         // payload is still being read.
-        watcher.set_ready_for_test(epoch, seq_before + 1, 2001, "item A");
+        watcher.set_ready_for_test(epoch, seq_before + 1, "item A");
         watcher.assigned_seq.store(seq_before + 2, Ordering::SeqCst);
 
         let waiter = {
             let watcher = watcher.clone();
             tokio::spawn(async move {
                 watcher
-                    .wait_for_fresh_event(epoch, seq_before, 2000, Duration::from_millis(500))
+                    .wait_for_fresh_event(epoch, seq_before, Duration::from_millis(500))
                     .await
             })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!waiter.is_finished(), "stale A must not be returned while B is in flight");
 
-        watcher.set_ready_for_test(epoch, seq_before + 2, 2003, "item B");
+        watcher.set_ready_for_test(epoch, seq_before + 2, "item B");
         let ev = waiter.await.unwrap().expect("B is captured once its payload is published");
         assert_eq!(ev.text, "item B");
         assert_eq!(watcher.ready_checkpoint(), Some((ev.epoch, ev.seq)));
@@ -1543,7 +1531,7 @@ mod tests {
     #[test]
     fn stale_subscriber_shutdown_does_not_clear_newer_readiness() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(5, 1, 1000, "item");
+        watcher.set_ready_for_test(5, 1, "item");
 
         mark_unready_if_current(&watcher.tx, 4);
         assert_eq!(watcher.ready_checkpoint(), Some((5, 1)));
@@ -1555,29 +1543,23 @@ mod tests {
     #[tokio::test]
     async fn wait_for_fresh_event_skips_cleared_selection_and_captures_following_text() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 10, 1000, "old item");
+        watcher.set_ready_for_test(1, 10, "old item");
 
         let (epoch, seq_before) = watcher.ready_checkpoint().expect("watcher ready");
-        let dispatch_start_ms = 2000;
 
         // `selection(NULL)` right after Ctrl+C publishes an empty event first.
-        watcher.set_ready_for_test(epoch, seq_before + 1, 2001, "");
+        watcher.set_ready_for_test(epoch, seq_before + 1, "");
 
         let waiter = {
             let watcher = watcher.clone();
             tokio::spawn(async move {
                 watcher
-                    .wait_for_fresh_event(
-                        epoch,
-                        seq_before,
-                        dispatch_start_ms,
-                        Duration::from_millis(500),
-                    )
+                    .wait_for_fresh_event(epoch, seq_before, Duration::from_millis(500))
                     .await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
-        watcher.set_ready_for_test(epoch, seq_before + 2, 2004, "hovered item");
+        watcher.set_ready_for_test(epoch, seq_before + 2, "hovered item");
 
         let ev = waiter
             .await
@@ -1591,11 +1573,11 @@ mod tests {
     #[test]
     fn ready_checkpoint_rejects_same_seq_after_watcher_restart() {
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 42, 2000, "item A");
+        watcher.set_ready_for_test(1, 42, "item A");
         assert_eq!(watcher.ready_checkpoint(), Some((1, 42)));
 
         // Simulate watcher restart: epoch bumps to 2 while seq remains 42.
-        watcher.set_ready_for_test(2, 42, 2000, "item A");
+        watcher.set_ready_for_test(2, 42, "item A");
         assert_ne!(watcher.ready_checkpoint(), Some((1, 42)));
         assert_eq!(watcher.ready_checkpoint(), Some((2, 42)));
     }
@@ -1628,18 +1610,16 @@ mod tests {
     }
 
     #[test]
-    fn capture_arm_guard_arms_and_disarms_on_drop() {
-        let watcher = ClipboardWatcher::new();
-        assert_eq!(watcher.capture_min_mono_ns.load(Ordering::SeqCst), 0);
+    fn capture_arm_guard_disarms_matching_arm_id_on_drop() {
+        let active = Arc::new(AtomicU64::new(7));
         {
-            let guard = watcher.arm_capture();
-            assert!(guard.start_mono_ns() > 0);
-            assert_eq!(
-                watcher.capture_min_mono_ns.load(Ordering::SeqCst),
-                guard.start_mono_ns()
-            );
+            let _guard = CaptureArmGuard {
+                active_arm_id: active.clone(),
+                arm_id: 7,
+            };
+            assert_eq!(active.load(Ordering::SeqCst), 7);
         }
-        assert_eq!(watcher.capture_min_mono_ns.load(Ordering::SeqCst), 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1656,6 +1636,13 @@ mod tests {
             .expect("wl_display::sync barrier should succeed");
         assert_eq!(synced.0, cp.0);
         assert!(synced.1 >= cp.1);
+        let (arm_guard, arm_epoch, arm_seq) = watcher
+            .arm_capture_synced(Duration::from_millis(500))
+            .await
+            .expect("arm_capture_synced should succeed against live compositor");
+        assert_eq!(arm_epoch, cp.0);
+        assert!(arm_seq >= synced.1);
+        drop(arm_guard);
         watcher.disable().await;
         assert!(watcher.ready_checkpoint().is_none());
     }
@@ -1711,13 +1698,13 @@ mod tests {
             0
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sync_queue: Arc<StdMutex<Vec<SyncRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let assigned_seq = Arc::new(AtomicU64::new(0));
         let latest_text_offer = Arc::new(StdMutex::new(None));
         let current_epoch = Arc::new(AtomicU64::new(1));
-        let capture_min_mono_ns = Arc::new(AtomicU64::new(0));
+        let active_arm_id = Arc::new(AtomicU64::new(0));
 
         let started = Instant::now();
         let res = run_wayland_session_at(
@@ -1732,7 +1719,7 @@ mod tests {
             &assigned_seq,
             &latest_text_offer,
             &current_epoch,
-            &capture_min_mono_ns,
+            &active_arm_id,
         );
         let elapsed = started.elapsed();
 
@@ -1812,17 +1799,20 @@ mod tests {
             0
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sync_queue: Arc<StdMutex<Vec<SyncRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let assigned_seq = Arc::new(AtomicU64::new(0));
         let latest_text_offer = Arc::new(StdMutex::new(None));
         let current_epoch = Arc::new(AtomicU64::new(1));
-        let capture_min_mono_ns = Arc::new(AtomicU64::new(0));
+        let active_arm_id = Arc::new(AtomicU64::new(0));
 
         // Queue one sync_checkpoint request that will be flushed immediately once `ready == true`.
         let (reply_tx, _reply_rx) = oneshot::channel();
-        sync_queue.lock().unwrap().push(reply_tx);
+        sync_queue.lock().unwrap().push(SyncRequest {
+            reply: reply_tx,
+            arm_id: None,
+        });
 
         let started = Instant::now();
         let res = run_wayland_session_at(
@@ -1837,7 +1827,7 @@ mod tests {
             &assigned_seq,
             &latest_text_offer,
             &current_epoch,
-            &capture_min_mono_ns,
+            &active_arm_id,
         );
         let elapsed = started.elapsed();
 
@@ -1859,23 +1849,40 @@ mod tests {
     }
 
     #[test]
-    fn pre_arm_selection_offer_is_destroyed_without_calling_receive() {
+    fn split_pre_barrier_selection_is_destroyed_and_post_barrier_selection_is_received() {
         use std::io::Read;
         use std::os::unix::net::UnixListener;
 
         let sock_path = std::env::temp_dir().join(format!(
-            "poe-overlay-wl-pre-arm-{}.sock",
+            "poe-overlay-wl-sync-arm-{}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 
+        let old_offer: u32 = 0xff00_0001;
+        let new_offer: u32 = 0xff00_0002;
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<(u32, u16)>>();
         let srv = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
             let mut buf = [0u8; 512];
-            let _ = conn.read(&mut buf);
+            let mut wire = Vec::new();
+            // Wait until client sends `INITIAL_REG_SYNC_ID`.
+            let mut got_reg_sync = false;
+            while !got_reg_sync {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, payload)) = next_wl_msg(&mut wire) {
+                    if obj == WL_DISPLAY_ID
+                        && opcode == 0
+                        && read_u32(&payload, 0) == Some(INITIAL_REG_SYNC_ID)
+                    {
+                        got_reg_sync = true;
+                    }
+                }
+            }
 
             let mut seat_payload = Vec::new();
             seat_payload.extend_from_slice(&1u32.to_ne_bytes());
@@ -1895,9 +1902,22 @@ mod tests {
             ));
             let _ = conn.flush();
 
-            // Complete initial data-control sync, then send a text offer (id 0xff000001).
-            let _ = conn.read(&mut buf);
-            let offer_id: u32 = 0xff00_0001;
+            // Wait until client sends `INITIAL_DEV_SYNC_ID`, then reply done AND immediately send
+            // `old_offer` with its `selection` message SPLIT mid-packet BEFORE the arm sync!
+            let mut got_dev_sync = false;
+            while !got_dev_sync {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, payload)) = next_wl_msg(&mut wire) {
+                    if obj == WL_DISPLAY_ID
+                        && opcode == 0
+                        && read_u32(&payload, 0) == Some(INITIAL_DEV_SYNC_ID)
+                    {
+                        got_dev_sync = true;
+                    }
+                }
+            }
             let _ = conn.write_all(&build_wl_msg(
                 INITIAL_DEV_SYNC_ID,
                 0,
@@ -1906,33 +1926,70 @@ mod tests {
             let _ = conn.write_all(&build_wl_msg(
                 DATA_CONTROL_DEV_ID,
                 0,
-                &offer_id.to_ne_bytes(),
+                &old_offer.to_ne_bytes(),
             ));
             let mut mime_payload = Vec::new();
             encode_wl_str(&mut mime_payload, "text/plain;charset=utf-8");
-            let _ = conn.write_all(&build_wl_msg(offer_id, 0, &mime_payload));
-            let _ = conn.write_all(&build_wl_msg(
-                DATA_CONTROL_DEV_ID,
-                1,
-                &offer_id.to_ne_bytes(),
-            ));
+            let _ = conn.write_all(&build_wl_msg(old_offer, 0, &mime_payload));
+            let old_sel_bytes = build_wl_msg(DATA_CONTROL_DEV_ID, 1, &old_offer.to_ne_bytes());
+            // Send ONLY the first 6 bytes of `selection(old_offer)` so it stays incomplete in `read_buf`.
+            let _ = conn.write_all(&old_sel_bytes[..6]);
             let _ = conn.flush();
 
-            // Read client response for `offer_id`: must be `destroy` (opcode 1), NEVER `receive` (opcode 0).
-            let mut wire = Vec::new();
+            // Wait for the client's `wl_display::sync(cb_id)` (`cb_id >= FIRST_DYNAMIC_ID`)
+            // issued by `arm_capture_synced`.
+            let mut cb_id = None;
+            while cb_id.is_none() {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, payload)) = next_wl_msg(&mut wire) {
+                    if obj == WL_DISPLAY_ID
+                        && opcode == 0
+                        && let Some(id) = read_u32(&payload, 0)
+                        && id >= FIRST_DYNAMIC_ID
+                    {
+                        cb_id = Some(id);
+                    }
+                }
+            }
+            let cb_id = cb_id.unwrap();
+
+            // Now deliver in ONE single write:
+            //   1. Remainder of split `selection(old_offer)` (PRE-barrier)
+            //   2. `wl_callback::done(cb_id)` (sync barrier that arms capture!)
+            //   3. `data_offer(new_offer)` + `offer(text/plain)` + `selection(new_offer)` (POST-barrier)
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&old_sel_bytes[6..]);
+            combined.extend_from_slice(&build_wl_msg(cb_id, 0, &0u32.to_ne_bytes()));
+            combined.extend_from_slice(&build_wl_msg(
+                DATA_CONTROL_DEV_ID,
+                0,
+                &new_offer.to_ne_bytes(),
+            ));
+            combined.extend_from_slice(&build_wl_msg(new_offer, 0, &mime_payload));
+            combined.extend_from_slice(&build_wl_msg(
+                DATA_CONTROL_DEV_ID,
+                1,
+                &new_offer.to_ne_bytes(),
+            ));
+            let _ = conn.write_all(&combined);
+            let _ = conn.flush();
+
+            // Collect all client messages targeting `old_offer` or `new_offer`.
             let mut ops = Vec::new();
-            let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(400)));
             while let Ok(n) = conn.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 wire.extend_from_slice(&buf[..n]);
                 while let Some((obj, opcode, _)) = next_wl_msg(&mut wire) {
-                    if obj == offer_id {
+                    if obj == old_offer || obj == new_offer {
                         ops.push((obj, opcode));
                     }
                 }
-                if !ops.is_empty() {
+                if ops.len() >= 3 {
                     break;
                 }
             }
@@ -1945,19 +2002,24 @@ mod tests {
             0
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sync_queue: Arc<StdMutex<Vec<SyncRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let assigned_seq = Arc::new(AtomicU64::new(0));
         let latest_text_offer = Arc::new(StdMutex::new(None));
         let current_epoch = Arc::new(AtomicU64::new(1));
-        // Armed with a timestamp strictly newer than `recv_mono_ns` (simulates a pre-arm offer).
-        let capture_min_mono_ns = Arc::new(AtomicU64::new(u64::MAX));
+        let active_arm_id = Arc::new(AtomicU64::new(1));
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        sync_queue.lock().unwrap().push(SyncRequest {
+            reply: reply_tx,
+            arm_id: Some(1),
+        });
 
         let _ = run_wayland_session_at(
             &sock_path,
             Duration::from_secs(1),
-            Duration::from_millis(200),
+            Duration::from_millis(400),
             1,
             pipe_fds[0],
             &stop,
@@ -1966,7 +2028,7 @@ mod tests {
             &assigned_seq,
             &latest_text_offer,
             &current_epoch,
-            &capture_min_mono_ns,
+            &active_arm_id,
         );
 
         unsafe {
@@ -1976,11 +2038,15 @@ mod tests {
         let _ = srv.join();
         let _ = std::fs::remove_file(&sock_path);
 
+        // Sync barrier must report seq = 1 (covering `old_offer`), while `new_offer` gets seq = 2.
+        assert_eq!(reply_rx.try_recv().unwrap(), Some((1, 1)));
+        assert_eq!(assigned_seq.load(Ordering::SeqCst), 2);
+
         let ops = seen_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(
             ops,
-            vec![(0xff00_0001, 1)],
-            "pre-arm offer must be destroyed (opcode 1) without calling receive (opcode 0)"
+            vec![(old_offer, 1), (new_offer, 0), (new_offer, 1)],
+            "split pre-barrier old_offer must ONLY be destroyed (opcode 1), while post-barrier new_offer must be received (opcode 0) then destroyed (opcode 1)"
         );
     }
 }

@@ -815,7 +815,15 @@ fn build_search_query(
             (_, SearchMode::Wide) => 2,
         };
 
-        for m in &item.mods {
+        // Match non-implicit affixes BEFORE implicits so base implicits (shared by every item of
+        // the base) can never crowd out comparable explicit affixes under the Wide/Narrow cap.
+        let ordered_mods = item
+            .mods
+            .iter()
+            .filter(|m| m.kind != ModKind::Implicit)
+            .chain(item.mods.iter().filter(|m| m.kind == ModKind::Implicit));
+
+        for m in ordered_mods {
             if stat_filters.len() >= max_mods {
                 break;
             }
@@ -2495,5 +2503,53 @@ Mirrored"#;
         let populated_ok: TradeSearchResponse =
             serde_json::from_str(r#"{"id":"q1","result":["abc"],"total":1}"#).unwrap();
         assert!(validate_search_response(populated_ok).is_ok());
+    }
+
+    #[test]
+    fn wide_mode_prioritizes_explicit_affixes_over_matched_implicits() {
+        let raw = "\
+Item Class: Rings
+Rarity: Rare
+Doom Band
+Breach Ring
+--------
+Item Level: 80
+--------
++20 to Maximum Life (implicit)
++15% to Fire Resistance (implicit)
+--------
++45 to Maximum Mana
+";
+        let item = crate::item::parse_item(raw).expect("ring should parse");
+        let mut stats_map = HashMap::new();
+        stats_map.insert(
+            stat_lookup_key("implicit", "+# to Maximum Life"),
+            "implicit.stat_3299347043".into(),
+        );
+        stats_map.insert(
+            stat_lookup_key("implicit", "+#% to Fire Resistance"),
+            "implicit.stat_3372524247".into(),
+        );
+        stats_map.insert(
+            stat_lookup_key("explicit", "+# to Maximum Mana"),
+            "explicit.stat_1050105434".into(),
+        );
+
+        let built = build_search_query(&item, &stats_map, &Config::default(), SearchMode::Wide);
+        assert!(
+            built.has_comparability,
+            "Wide mode must match the explicit affix instead of letting 2 implicits exhaust max_mods"
+        );
+        assert_eq!(built.matched_mods, 2);
+        let filters = built.payload["query"]["stats"][0]["filters"]
+            .as_array()
+            .expect("stats filters array");
+        assert!(
+            filters
+                .iter()
+                .any(|f| f["id"] == "explicit.stat_1050105434"),
+            "explicit affix must be included in Wide search query: {:?}",
+            filters
+        );
     }
 }

@@ -43,6 +43,9 @@ const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 /// Minimum persisted API pause for GGG requests still unanswered when shutdown gives up.
 const SHUTDOWN_UNANSWERED_MIN_PAUSE: Duration = Duration::from_secs(60);
+/// Default upper bound for graceful shutdown drain when `POE_OVERLAY_SHUTDOWN_DRAIN_MAX_SECS`
+/// is not set (leaves a 30s safety margin even under systemd's default 90s `TimeoutStopSec`).
+const DEFAULT_SHUTDOWN_DRAIN_MAX_SECS: u64 = 60;
 /// Hard upper bound on how long a restarted Hyprland session's daemon will wait for an exiting
 /// previous session's daemon to finish draining, even if lock metadata requests longer.
 const MAX_HANDOFF_WAIT: Duration = Duration::from_secs(300);
@@ -156,14 +159,13 @@ struct UnconfirmedSend {
     target_address: String,
     watch_epoch: u64,
     seq_before: u64,
-    dispatch_start_mono_ns: u64,
 }
 
 /// Guards opt-in `send_shortcut` captures against stale-copy spoofing after a timeout:
-/// once a dispatched `Ctrl+C` finishes without observing a post-dispatch text selection offer,
+/// once a dispatched `Ctrl+C` finishes without observing a post-barrier text selection offer,
 /// no new synthetic `Ctrl+C` may be sent to that same window until either a genuine text offer
-/// arrives strictly AFTER the dispatch boundary (same epoch & `seq > seq_before`, or post-reconnect
-/// newer epoch, and `triggered_mono_ns >= dispatch_start_mono_ns`) or the target window changes.
+/// arrives strictly AFTER the Wayland `wl_display::sync` barrier (same epoch & `seq > seq_before`,
+/// or post-reconnect newer epoch) or the target window changes.
 #[derive(Debug, Default)]
 struct SendShortcutGuard {
     unconfirmed: Option<UnconfirmedSend>,
@@ -173,15 +175,11 @@ fn offer_confirms_dispatch(
     offer: Option<TextOfferStamp>,
     watch_epoch: u64,
     seq_before: u64,
-    dispatch_start_mono_ns: u64,
     allow_newer_epoch: bool,
 ) -> bool {
     let Some(s) = offer else {
         return false;
     };
-    if s.triggered_mono_ns < dispatch_start_mono_ns {
-        return false;
-    }
     if s.epoch == watch_epoch {
         s.seq > seq_before
     } else {
@@ -190,6 +188,10 @@ fn offer_confirms_dispatch(
 }
 
 impl SendShortcutGuard {
+    fn has_pending(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
     fn check_and_clear_for_dispatch(
         &mut self,
         target_address: &str,
@@ -200,7 +202,6 @@ impl SendShortcutGuard {
                 latest_offer,
                 pending.watch_epoch,
                 pending.seq_before,
-                pending.dispatch_start_mono_ns,
                 true,
             );
             if pending.target_address == target_address && !confirmed {
@@ -216,26 +217,16 @@ impl SendShortcutGuard {
         target_address: String,
         watch_epoch: u64,
         seq_before: u64,
-        dispatch_start_mono_ns: u64,
         latest_offer: Option<TextOfferStamp>,
         got_event: bool,
     ) {
-        if got_event
-            || offer_confirms_dispatch(
-                latest_offer,
-                watch_epoch,
-                seq_before,
-                dispatch_start_mono_ns,
-                false,
-            )
-        {
+        if got_event || offer_confirms_dispatch(latest_offer, watch_epoch, seq_before, false) {
             self.unconfirmed = None;
         } else {
             self.unconfirmed = Some(UnconfirmedSend {
                 target_address,
                 watch_epoch,
                 seq_before,
-                dispatch_start_mono_ns,
             });
         }
     }
@@ -413,7 +404,10 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         .rate_limiter
         .max_active_http_timeout()
         .map_or(configured_timeout, |active| active.max(configured_timeout));
-    let drain_budget = http_timeout + Duration::from_secs(1);
+    let env_drain_cap = std::env::var("POE_OVERLAY_SHUTDOWN_DRAIN_MAX_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let drain_budget = compute_shutdown_drain_budget(http_timeout, env_drain_cap);
     // Publish our actual drain deadline into `daemon.lock` so a restarted Hyprland session's new
     // daemon waits long enough even if config `http_timeout_secs` was lowered after these requests
     // were dispatched.
@@ -430,16 +424,29 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         },
     );
     if !state.rate_limiter.drain_in_flight(drain_budget).await {
-        warn!("GGG requests still unanswered at shutdown; persisting a conservative pause");
+        warn!(
+            drain_budget_secs = drain_budget.as_secs(),
+            "GGG requests still unanswered at shutdown; persisting a conservative pause"
+        );
         state
             .rate_limiter
-            .persist_unanswered_pause(SHUTDOWN_UNANSWERED_MIN_PAUSE);
+            .persist_unanswered_pause(SHUTDOWN_UNANSWERED_MIN_PAUSE.max(http_timeout));
     }
     state.clipboard.disable().await;
     state.ui.shutdown().await;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
     Ok(())
+}
+
+/// Bound graceful shutdown draining so the daemon always finishes and persists a conservative
+/// unanswered-request pause BEFORE systemd's `TimeoutStopSec` sends SIGKILL, even when the user
+/// configures a larger `pricing.http_timeout_secs`.
+fn compute_shutdown_drain_budget(http_timeout: Duration, env_cap_secs: Option<u64>) -> Duration {
+    let cap_secs = env_cap_secs.unwrap_or(DEFAULT_SHUTDOWN_DRAIN_MAX_SECS).max(1);
+    http_timeout
+        .saturating_add(Duration::from_secs(1))
+        .min(Duration::from_secs(cap_secs))
 }
 
 fn current_hyprland_signature() -> Option<String> {
@@ -1033,31 +1040,12 @@ async fn handle_price_check(
             // `send_shortcut` is best-effort: event ordering narrows, but cannot prove, that the
             // captured selection came from the game. `copy_mode = "manual"` is the strict mode.
             //
-            // Every selection flushed before the `wl_display::sync` barrier has `seq <= seq_before`;
-            // any later one read before `dispatch_start_mono_ns` (e.g. during the focus re-check
-            // below) is rejected by its nanosecond read timestamp, so the focus check can sit right
-            // at dispatch.
-            let barrier_started = Instant::now();
-            let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
-                warn!("clipboard subscriber sync failed; skipping sendshortcut");
-                return ClientResponse::Ok {
-                    message: Some(
-                        "clipboard subscriber unavailable; press Ctrl+C manually".into(),
-                    ),
-                };
-            };
-            if barrier_started.elapsed() > MAX_PRE_DISPATCH_BARRIER {
-                warn!(
-                    elapsed_ms = barrier_started.elapsed().as_millis(),
-                    "clipboard sync barrier too slow; skipping sendshortcut"
-                );
-                return ClientResponse::Ok {
-                    message: Some("clipboard subscriber busy; try again".into()),
-                };
-            }
             // If an earlier `send_shortcut` to this same window timed out without any subsequent
-            // post-dispatch text clipboard offer, a delayed copy from that trigger would be
-            // indistinguishable from a fresh Ctrl+C. Refuse auto-copy and prompt manual Ctrl+C.
+            // post-barrier text clipboard offer, flush the Wayland socket once to check whether
+            // that delayed copy has since landed; if not, refuse auto-copy and prompt manual Ctrl+C.
+            if state.send_shortcut_guard.lock().unwrap().has_pending() {
+                let _ = state.clipboard.sync_checkpoint().await;
+            }
             if state
                 .send_shortcut_guard
                 .lock()
@@ -1091,7 +1079,7 @@ async fn handle_price_check(
                 };
             }
             // Hyprland has no atomic "send only if focused" dispatch, so re-check the active
-            // window as the last await before injecting Ctrl+C.
+            // window right before the Wayland sync-and-arm barrier and Ctrl+C injection.
             if !cfg.ignore_focus_guard {
                 match verify_focus_unchanged(&target_address).await {
                     Ok(true) => {}
@@ -1113,17 +1101,34 @@ async fn handle_price_check(
                 };
             }
 
-            // Arm Wayland `offer.receive` strictly for this sendshortcut + wait window so
-            // one-shot clipboards copied outside price-checks are never consumed.
+            // Synchronize with the Wayland subscriber thread via `wl_display::sync` and arm
+            // `offer.receive` strictly AFTER `wl_callback::done` in the compositor's FIFO byte
+            // stream: every pre-barrier selection (including partial/split messages already in
+            // the reader's buffer) is destroyed unarmed and numbered `<= seq_before`.
             //
             // Separate display cancellation from capture completion: once Ctrl+C has been handed
             // to `hyprctl`, hold `capture_lock` until either the game's selection arrives (and is
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let capture_arm = state.clipboard.arm_capture();
-                let dispatch_start_mono_ns = capture_arm.start_mono_ns();
+                let Some((capture_arm, watch_epoch, seq_before)) = state
+                    .clipboard
+                    .arm_capture_synced(MAX_PRE_DISPATCH_BARRIER)
+                    .await
+                else {
+                    warn!("clipboard subscriber sync/arm failed or timed out; skipping sendshortcut");
+                    return ClientResponse::Ok {
+                        message: Some(
+                            "clipboard subscriber unavailable or busy; press Ctrl+C manually".into(),
+                        ),
+                    };
+                };
                 let mut capture_arm = Some(capture_arm);
+                if !state.gen_coord.is_check_still_valid(check_token) {
+                    return ClientResponse::Ok {
+                        message: Some("cancelled".into()),
+                    };
+                }
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.
@@ -1133,7 +1138,6 @@ async fn handle_price_check(
                             target_address.clone(),
                             watch_epoch,
                             seq_before,
-                            dispatch_start_mono_ns,
                             state.clipboard.latest_text_offer(),
                             false,
                         );
@@ -1147,7 +1151,6 @@ async fn handle_price_check(
                 let mut wait_fut = std::pin::pin!(state.clipboard.wait_for_fresh_event(
                     watch_epoch,
                     seq_before,
-                    dispatch_start_mono_ns,
                     copy_timeout,
                 ));
                 let result = tokio::select! {
@@ -1170,7 +1173,6 @@ async fn handle_price_check(
                     target_address.clone(),
                     watch_epoch,
                     seq_before,
-                    dispatch_start_mono_ns,
                     state.clipboard.latest_text_offer(),
                     result.is_some(),
                 );
@@ -2311,72 +2313,58 @@ mod tests {
         let mut guard = SendShortcutGuard::default();
         assert!(guard.check_and_clear_for_dispatch("0x1234", None).is_ok());
 
-        // A text selection arriving BEFORE `dispatch_start_mono_ns` (even 1ns earlier in the same
-        // millisecond) must NOT falsely confirm the timed-out Ctrl+C!
-        let pre_dispatch_offer = Some(TextOfferStamp {
-            epoch: 1,
-            seq: 6,
-            triggered_mono_ns: 1_000_000_999,
-        });
-        guard.record_outcome(
-            "0x1234".into(),
-            1,
-            5,
-            1_000_001_000,
-            pre_dispatch_offer,
-            false,
-        );
+        // A text selection at or before the Wayland sync barrier (`seq <= seq_before`) must NOT
+        // falsely confirm the timed-out Ctrl+C!
+        let pre_barrier_offer = Some(TextOfferStamp { epoch: 1, seq: 5 });
+        guard.record_outcome("0x1234".into(), 1, 5, pre_barrier_offer, false);
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", pre_dispatch_offer)
+                .check_and_clear_for_dispatch("0x1234", pre_barrier_offer)
                 .is_err(),
-            "pre-dispatch text offer must not clear protection after timeout"
+            "pre-barrier text offer must not clear protection after timeout"
         );
 
-        // An offer from a different epoch with timestamp before dispatch must also NOT clear it.
-        let wrong_epoch_old = Some(TextOfferStamp {
-            epoch: 2,
-            seq: 1,
-            triggered_mono_ns: 1_000_000_999,
-        });
+        // Once a genuine post-barrier text offer arrives (same epoch, seq > seq_before),
+        // ambiguity is resolved and auto-copy unblocks.
+        let post_barrier_offer = Some(TextOfferStamp { epoch: 1, seq: 6 });
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", wrong_epoch_old)
-                .is_err()
-        );
-
-        // Once a genuine post-dispatch text offer arrives (same epoch, seq > seq_before,
-        // triggered_mono_ns >= dispatch_start_mono_ns), ambiguity is resolved and auto-copy unblocks.
-        let post_dispatch_offer = Some(TextOfferStamp {
-            epoch: 1,
-            seq: 7,
-            triggered_mono_ns: 1_050_000_000,
-        });
-        assert!(
-            guard
-                .check_and_clear_for_dispatch("0x1234", post_dispatch_offer)
+                .check_and_clear_for_dispatch("0x1234", post_barrier_offer)
                 .is_ok(),
-            "post-dispatch text offer must clear ambiguity and allow auto-copy again"
+            "post-barrier text offer must clear ambiguity and allow auto-copy again"
         );
 
         // Timeout again, then target window changes -> unblocks for the new window instance.
-        guard.record_outcome(
-            "0x1234".into(),
-            1,
-            7,
-            2_000_000_000,
-            post_dispatch_offer,
-            false,
-        );
+        guard.record_outcome("0x1234".into(), 1, 6, post_barrier_offer, false);
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x1234", post_dispatch_offer)
+                .check_and_clear_for_dispatch("0x1234", post_barrier_offer)
                 .is_err()
         );
         assert!(
             guard
-                .check_and_clear_for_dispatch("0x9999", post_dispatch_offer)
+                .check_and_clear_for_dispatch("0x9999", post_barrier_offer)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn shutdown_drain_budget_respects_systemd_stop_cap() {
+        // When `pricing.http_timeout_secs = 60` under `poe-overlay.service` (cap=25s, TimeoutStopSec=35s),
+        // graceful drain MUST cap at 25s so `persist_unanswered_pause` runs well before SIGKILL.
+        assert_eq!(
+            compute_shutdown_drain_budget(Duration::from_secs(60), Some(25)),
+            Duration::from_secs(25)
+        );
+        // Normal 10s HTTP timeout uses 11s (< 25s cap).
+        assert_eq!(
+            compute_shutdown_drain_budget(Duration::from_secs(10), Some(25)),
+            Duration::from_secs(11)
+        );
+        // Without explicit env cap, default cap (60s) still keeps margin under systemd's 90s default.
+        assert_eq!(
+            compute_shutdown_drain_budget(Duration::from_secs(120), None),
+            Duration::from_secs(DEFAULT_SHUTDOWN_DRAIN_MAX_SECS)
         );
     }
 

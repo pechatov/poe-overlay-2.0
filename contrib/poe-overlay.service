@@ -15,7 +15,11 @@ ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/poe-overlay daemon
-TimeoutStopSec=30s
+# Cap graceful GGG request drain well below TimeoutStopSec so the daemon always persists a
+# conservative unanswered-request pause before systemd can SIGKILL it (even if pricing.http_timeout_secs
+# is configured higher than 25s). Keep TimeoutStopSec at least 10s above this cap if raising either.
+Environment=POE_OVERLAY_SHUTDOWN_DRAIN_MAX_SECS=25
+TimeoutStopSec=35s
 Restart=on-failure
 RestartSec=2
 

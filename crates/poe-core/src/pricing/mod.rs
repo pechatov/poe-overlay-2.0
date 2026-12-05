@@ -299,12 +299,17 @@ impl PricingEngine {
         }
 
         let mode = requested_mode.unwrap_or(self.config.pricing.default_mode);
+        let ttl = if item.kind.is_commodity() {
+            self.config.cache.currency_ttl_secs
+        } else {
+            self.config.cache.gear_ttl_secs
+        };
         let resolved_league = self.active_league_cancellable(cancel).await?;
         let league = resolved_league.name;
         let league_stale = resolved_league.stale;
         let cache_key = pricing_cache_key(&self.config, &league, &item.hash, mode);
 
-        if let Some(mut hit) = self.cache.get(&cache_key) {
+        if let Some(mut hit) = self.cache.get_with_ttl(&cache_key, ttl) {
             hit.league = Some(league);
             hit.league_stale = league_stale;
             apply_stack_total(&mut hit, item.stack_size);
@@ -342,12 +347,7 @@ impl PricingEngine {
         apply_stack_total(&mut result, item.stack_size);
 
         // Never cache unpriced or incomplete outcomes so transient issues don't poison the cache.
-        if !result.unpriced && !result.skip_cache {
-            let ttl = if item.kind.is_commodity() {
-                self.config.cache.currency_ttl_secs
-            } else {
-                self.config.cache.gear_ttl_secs
-            };
+        if !result.unpriced && !result.skip_cache && ttl > 0 {
             self.cache.insert(cache_key, result.clone(), ttl);
         }
 

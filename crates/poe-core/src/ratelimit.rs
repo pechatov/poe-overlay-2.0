@@ -106,6 +106,9 @@ struct BucketState {
     blocked_until: Option<Instant>,
     /// Number of permits reserved and not yet reflected in response headers.
     in_flight: u32,
+    /// Subset of `in_flight` already handed to the network; persisted as pending hits so a crash
+    /// before their responses cannot free their slots after a restart.
+    dispatched_in_flight: u32,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
     last_acquired: Option<Instant>,
     /// Set when a 429 / Retry-After occurs so only one probe runs until headers confirm recovery.
@@ -174,24 +177,6 @@ impl Registry {
         }
     }
 
-    /// Longest wait of any known policy bucket. A route whose policy is still unknown (cold and
-    /// unaliased) may share one of them, so its first request conservatively waits for all.
-    /// Called while holding a route bucket's lock; lock order route -> policy is safe.
-    fn max_policy_delay(&self) -> Option<Duration> {
-        let policy_buckets: Vec<Arc<Bucket>> = {
-            let guard = self.buckets.lock().unwrap();
-            guard
-                .iter()
-                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
-                .map(|(_, b)| b.clone())
-                .collect()
-        };
-        policy_buckets
-            .iter()
-            .filter_map(|b| compute_delay(&b.state.lock().unwrap()))
-            .max()
-    }
-
     /// Whether any bucket other than `own_key` (whose lock the caller holds) has requests in
     /// flight. Only the probe-flag holder calls this while holding a route lock, so the nested
     /// route -> other-bucket locking cannot deadlock.
@@ -207,46 +192,74 @@ impl Registry {
         others.iter().any(|b| b.state.lock().unwrap().in_flight > 0)
     }
 
-    /// Claim the exclusive probe slot for a request on the unaliased route `own_key`. The flag is
-    /// raised BEFORE inspecting other buckets, and every non-probe reservation reads it under its
-    /// own lock, so either a reservation is seen in flight here (the probe backs off) or it sees
-    /// the flag and waits.
-    fn try_begin_probe(&self, own_key: &str, own_in_flight: u32) -> bool {
+    /// Longest wait of any bucket other than `own_key`: route buckets that received limits without
+    /// a policy as well as policy buckets, since the probe may share any of their quotas.
+    fn others_delay(&self, own_key: &str) -> Option<Duration> {
+        let others: Vec<Arc<Bucket>> = {
+            let guard = self.buckets.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(key, _)| key.as_str() != own_key)
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
+        others
+            .iter()
+            .filter_map(|b| compute_delay(&b.state.lock().unwrap()))
+            .max()
+    }
+
+    /// Claim the exclusive probe slot for a request on the unaliased route `own_key`, or return how
+    /// long to wait. The flag is raised BEFORE inspecting other buckets and every non-probe
+    /// reservation reads it under its own lock, so after the claim nothing else can reserve; with
+    /// no request in flight anywhere, no response can change the quotas checked here before the
+    /// permit is issued. Exhaustion is therefore checked after the claim, across ALL buckets.
+    fn try_begin_probe(&self, own_key: &str, own_in_flight: u32) -> Result<(), Duration> {
         if own_in_flight > 0 {
-            return false;
+            return Err(PROBE_POLL);
         }
         if self
             .probe_active
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return false;
+            return Err(PROBE_POLL);
         }
-        if self.others_in_flight(own_key) {
-            self.probe_active.store(false, Ordering::SeqCst);
-            return false;
+        let wait = if self.others_in_flight(own_key) {
+            Some(PROBE_POLL)
+        } else {
+            self.others_delay(own_key).filter(|d| !d.is_zero())
+        };
+        match wait {
+            Some(d) => {
+                self.probe_active.store(false, Ordering::SeqCst);
+                Err(d)
+            }
+            None => Ok(()),
         }
-        true
     }
 
     /// A dispatched probe whose policy stayed unknown (timeout, or a response without
-    /// `X-Rate-Limit-Policy`) may have used a slot of ANY known policy: count it as an unconfirmed
-    /// hit in every policy bucket (and persist newly exhausted windows) before the probe slot is
+    /// `X-Rate-Limit-Policy`) may have used a slot of ANY known bucket (policy or unaliased route):
+    /// count it as an unconfirmed hit in every other bucket with rules before the probe slot is
     /// released.
-    fn charge_unattributed_probe(&self, persister: Option<&DeadlinePersister>) {
-        let policy_buckets: Vec<(String, Arc<Bucket>)> = {
+    fn charge_unattributed_probe(&self, origin_key: &str, persister: Option<&DeadlinePersister>) {
+        let other_buckets: Vec<(String, Arc<Bucket>)> = {
             let guard = self.buckets.lock().unwrap();
             guard
                 .iter()
-                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .filter(|(key, _)| key.as_str() != origin_key)
                 .map(|(k, b)| (k.clone(), b.clone()))
                 .collect()
         };
         let now = Instant::now();
-        for (key, bucket) in policy_buckets {
+        for (key, bucket) in other_buckets {
             let mut deadlines = Vec::new();
             {
                 let mut st = bucket.state.lock().unwrap();
+                if st.rules.is_empty() {
+                    continue;
+                }
                 for tracked in &mut st.rules {
                     tracked.unconfirmed_expiries.retain(|&exp| exp > now);
                     tracked
@@ -268,21 +281,30 @@ impl Registry {
         }
     }
 
-    /// Crash protection for a probe: while it is dispatched, persist for EVERY known policy the
-    /// deadline it would reach if the probe used one of its slots (`active`), and clear those
-    /// provisional entries once the probe settled and was attributed or charged (`!active`).
-    fn sync_probe_deadlines(&self, persister: &DeadlinePersister, active: bool) {
-        let policy_buckets: Vec<(String, Arc<Bucket>)> = {
+    /// Crash protection for a probe: while it is dispatched, persist for EVERY other bucket with
+    /// known rules (both `policy:*` and unaliased routes) both the provisional extra hit (even if
+    /// the window is not yet exhausted, e.g. 3/5 -> 4/5) and any exhaustion deadline (`active`),
+    /// and clear/re-sync once the probe settles (`!active`).
+    fn sync_probe_deadlines(
+        &self,
+        origin_key: &str,
+        persister: &DeadlinePersister,
+        active: bool,
+    ) {
+        let other_buckets: Vec<(String, Arc<Bucket>)> = {
             let guard = self.buckets.lock().unwrap();
             guard
                 .iter()
-                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .filter(|(key, _)| key.as_str() != origin_key)
                 .map(|(k, b)| (k.clone(), b.clone()))
                 .collect()
         };
         let now = Instant::now();
-        for (key, bucket) in policy_buckets {
+        for (key, bucket) in other_buckets {
             let st = bucket.state.lock().unwrap();
+            if st.rules.is_empty() {
+                continue;
+            }
             for tracked in &st.rules {
                 let rem = active
                     .then(|| {
@@ -300,6 +322,7 @@ impl Registry {
                     rem,
                 );
             }
+            persister.record_bucket_rules_with(&key, &st, if active { 1 } else { 0 });
         }
     }
 
@@ -609,15 +632,35 @@ impl RateLimitPermit {
             let st = self.state.lock().unwrap();
             sync_inflight_deadlines(&st, &self.bucket_name, persister);
         }
-        if self.registry.global_delay(Instant::now()).is_some()
-            || self.registry.shutting_down.load(Ordering::SeqCst)
+        // Persist this request as pending BEFORE the final pause check, so the (slow) disk write
+        // never sits between that check and the send; a refused dispatch is rolled back below.
         {
-            return false;
+            let mut st = self.state.lock().unwrap();
+            st.dispatched_in_flight += 1;
+            if let Some(persister) = self.persister.as_ref() {
+                persister.record_bucket_rules(&self.bucket_name, &st);
+            }
         }
         if self.probe
             && let Some(persister) = self.persister.as_ref()
         {
-            self.registry.sync_probe_deadlines(persister, true);
+            self.registry
+                .sync_probe_deadlines(&self.bucket_name, persister, true);
+        }
+        if self.registry.global_delay(Instant::now()).is_some()
+            || self.registry.shutting_down.load(Ordering::SeqCst)
+        {
+            let mut st = self.state.lock().unwrap();
+            st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+            if let Some(persister) = self.persister.as_ref() {
+                persister.record_bucket_rules(&self.bucket_name, &st);
+                drop(st);
+                if self.probe {
+                    self.registry
+                        .sync_probe_deadlines(&self.bucket_name, persister, false);
+                }
+            }
+            return false;
         }
         self.dispatched = true;
         true
@@ -629,6 +672,9 @@ impl RateLimitPermit {
         {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
+            if self.dispatched {
+                st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+            }
             let server_deadlines =
                 apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
             if let Some(persister) = self.persister.as_ref() {
@@ -651,10 +697,11 @@ impl RateLimitPermit {
         if self.probe {
             if self.dispatched && header_policy(headers).is_none() {
                 self.registry
-                    .charge_unattributed_probe(self.persister.as_deref());
+                    .charge_unattributed_probe(&self.bucket_name, self.persister.as_deref());
             }
             if let Some(persister) = self.persister.as_ref() {
-                self.registry.sync_probe_deadlines(persister, false);
+                self.registry
+                    .sync_probe_deadlines(&self.bucket_name, persister, false);
             }
             self.registry.end_probe();
         }
@@ -701,6 +748,7 @@ impl Drop for RateLimitPermit {
                 let mut st = self.state.lock().unwrap();
                 if self.dispatched {
                     unconfirmed_policy = st.policy.clone();
+                    st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
                 }
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
@@ -748,10 +796,11 @@ impl Drop for RateLimitPermit {
             if self.probe {
                 if self.dispatched {
                     self.registry
-                        .charge_unattributed_probe(self.persister.as_deref());
+                        .charge_unattributed_probe(&self.bucket_name, self.persister.as_deref());
                 }
                 if let Some(persister) = self.persister.as_ref() {
-                    self.registry.sync_probe_deadlines(persister, false);
+                    self.registry
+                        .sync_probe_deadlines(&self.bucket_name, persister, false);
                 }
                 self.registry.end_probe();
             }
@@ -847,21 +896,27 @@ impl PersistedRule {
             (end_ms > now_ms)
                 .then(|| Duration::from_millis((end_ms - now_ms).min(MAX_SERVER_DURATION_SECS * 1000)))
         };
+        let mut observations = Vec::new();
+        let mut unconfirmed_expiries: Vec<Instant> = self
+            .unconfirmed_until_unix_ms
+            .iter()
+            .filter_map(|&end_ms| Some(now + remaining(end_ms)?))
+            .collect();
+        for &(hits, end_ms) in &self.observations {
+            let Some(rem) = remaining(end_ms) else {
+                continue;
+            };
+            if let Some(observed_at) = (now + rem).checked_sub(period) {
+                observations.push(ServerObservation { hits, observed_at });
+            } else {
+                // System uptime shorter than `period`: preserve hits conservatively as unconfirmed.
+                unconfirmed_expiries.extend(std::iter::repeat_n(now + rem, hits as usize));
+            }
+        }
         TrackedRule {
             rule: self.rule.clone(),
-            observations: self
-                .observations
-                .iter()
-                .filter_map(|&(hits, end_ms)| {
-                    let observed_at = (now + remaining(end_ms)?).checked_sub(period)?;
-                    Some(ServerObservation { hits, observed_at })
-                })
-                .collect(),
-            unconfirmed_expiries: self
-                .unconfirmed_until_unix_ms
-                .iter()
-                .filter_map(|&end_ms| Some(now + remaining(end_ms)?))
-                .collect(),
+            observations,
+            unconfirmed_expiries,
         }
     }
 }
@@ -940,12 +995,26 @@ impl DeadlinePersister {
 
     /// Persist the current windows and usage of bucket `key` (called whenever its rules change).
     fn record_bucket_rules(&self, key: &str, st: &BucketState) {
+        self.record_bucket_rules_with(key, st, 0);
+    }
+
+    /// Like `record_bucket_rules`, with every dispatched-but-unanswered request of this bucket
+    /// (plus `extra`, e.g. a probe that may have used this quota) saved as an unconfirmed hit
+    /// expiring one window from now.
+    fn record_bucket_rules_with(&self, key: &str, st: &BucketState, extra: u32) {
         let now = Instant::now();
         let now_ms = now_unix_ms();
+        let pending = st.dispatched_in_flight + extra;
         let captured: Vec<PersistedRule> = st
             .rules
             .iter()
-            .map(|t| PersistedRule::capture(t, now, now_ms))
+            .map(|t| {
+                let mut r = PersistedRule::capture(t, now, now_ms);
+                let until = now_ms + t.rule.period_secs.saturating_mul(1000);
+                r.unconfirmed_until_unix_ms
+                    .extend(std::iter::repeat_n(until, pending as usize));
+                r
+            })
             .collect();
         let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.bucket_rules
@@ -1159,21 +1228,21 @@ impl RateLimiter {
                     // probe: limits received WITHOUT `X-Rate-Limit-Policy` still leave the shared
                     // quota unknown.
                     let probe = !key.starts_with(POLICY_KEY_PREFIX);
-                    let unknown_policy_delay =
-                        probe.then(|| self.registry.max_policy_delay()).flatten();
                     let probe_wait = (!probe
                         && self.registry.probe_active.load(Ordering::SeqCst))
                     .then_some(PROBE_POLL);
-                    match compute_delay(&st)
+                    let delay = compute_delay(&st)
                         .max(self.registry.global_delay(now))
-                        .max(unknown_policy_delay)
                         .max(probe_wait)
-                    {
-                        Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
-                        _ if probe && !self.registry.try_begin_probe(&key, st.in_flight) => {
-                            (Some(PROBE_POLL), Some(bucket.released.notified()))
-                        }
-                        _ => {
+                        .filter(|d| !d.is_zero())
+                        .or_else(|| {
+                            probe
+                                .then(|| self.registry.try_begin_probe(&key, st.in_flight).err())
+                                .flatten()
+                        });
+                    match delay {
+                        Some(d) => (Some(d), Some(bucket.released.notified())),
+                        None => {
                             st.in_flight = st.in_flight.saturating_add(1);
                             st.last_acquired = Some(Instant::now());
                             reserved_probe = probe;
@@ -2118,7 +2187,8 @@ mod tests {
         );
         assert_eq!(st.summary, "2/2 (10s)");
 
-        // Separate bucket receiving 503 with zero rate-limit headers also consumes last slot.
+        // Separate limiter/bucket receiving 503 with zero rate-limit headers also consumes last slot.
+        let rl2 = RateLimiter::new();
         let mut two_limit = HeaderMap::new();
         two_limit.insert(
             HeaderName::from_static("x-rate-limit-ip"),
@@ -2128,12 +2198,12 @@ mod tests {
             HeaderName::from_static("x-rate-limit-ip-state"),
             HeaderValue::from_static("1:10:0"),
         );
-        rl.update_from_headers("trade2_503", &two_limit, 200);
-        let mut p2 = rl.acquire("trade2_503").await;
+        rl2.update_from_headers("trade2_503", &two_limit, 200);
+        let mut p2 = rl2.acquire("trade2_503").await;
         p2.mark_dispatched();
         p2.finish_with_headers(&HeaderMap::new(), 503);
-        assert!(rl.status("trade2_503").throttled);
-        assert_eq!(rl.status("trade2_503").summary, "2/2 (10s)");
+        assert!(rl2.status("trade2_503").throttled);
+        assert_eq!(rl2.status("trade2_503").summary, "2/2 (10s)");
     }
 
     #[tokio::test]
@@ -3289,6 +3359,83 @@ mod tests {
             start.elapsed() >= Duration::from_millis(300),
             "restarted limiter released quota too early: {:?}",
             start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_waits_for_exhausted_unaliased_route_without_policy() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:1:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:1:0"),
+        );
+        // No X-Rate-Limit-Policy header -> quota stays on route bucket `trade2_search`.
+        rl.update_from_headers("trade2_search", &h, 200);
+
+        let start = Instant::now();
+        let _p = rl.acquire("trade2_fetch").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(800),
+            "unaliased probe bypassed exhausted unaliased route bucket: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_after_fourth_dispatched_request_of_five_leaves_only_one_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-crash-4of5-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: Known policy bucket at 3/5; probe dispatches 4th request and process crashes (no Drop).
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            rl1.update_from_headers(
+                "trade2_search",
+                &shared_policy_headers("5:60:60", "3:60:0"),
+                200,
+            );
+            let mut probe = rl1.acquire("trade2_fetch").await;
+            assert!(probe.mark_dispatched());
+            // Simulate hard crash (SIGKILL): permit is never dropped or settled.
+            std::mem::forget(probe);
+        }
+
+        let rl2 = RateLimiter::load(dir.clone());
+        let st_before = rl2.status("trade2_search");
+        assert!(
+            !st_before.throttled,
+            "4/5 should still leave 1 slot free: {st_before:?}"
+        );
+        assert_eq!(
+            st_before.summary, "4/5 (60s)",
+            "restarted limiter must account for the dispatched 4th request"
+        );
+
+        // Sending the 5th request now consumes the sole remaining slot.
+        let mut p5 = rl2.acquire("trade2_search").await;
+        assert!(p5.mark_dispatched());
+        assert!(
+            rl2.status("trade2_search").throttled,
+            "after 5th request, window must be exhausted (not still having a 6th slot)"
+        );
+        std::mem::forget(p5);
+
+        // Restarting again after 5th request crashed must restore full exhaustion (5/5).
+        let rl3 = RateLimiter::load(dir.clone());
+        assert!(
+            rl3.status("trade2_search").throttled,
+            "after 5th dispatched request crashed, restarted limiter must stay throttled"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -12,6 +12,8 @@ use tracing::warn;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry {
     result: PriceResult,
+    #[serde(default)]
+    inserted_at_unix: u64,
     expires_at_unix: u64,
 }
 
@@ -79,19 +81,54 @@ impl PriceCache {
         }
     }
 
+    /// Look up `key` enforcing BOTH the stored expiration and the caller's current `ttl_secs`
+    /// so reducing or zeroing TTL via `ipc reload` takes effect immediately on existing entries.
+    pub fn get_with_ttl(&self, key: &str, current_ttl_secs: u64) -> Option<PriceResult> {
+        if current_ttl_secs == 0 {
+            return None;
+        }
+        let now = now_unix();
+        let mut guard = self.entries.lock().unwrap();
+        match guard.get(key) {
+            Some(entry) => {
+                let effective_exp = if entry.inserted_at_unix > 0 {
+                    entry
+                        .expires_at_unix
+                        .min(entry.inserted_at_unix.saturating_add(current_ttl_secs))
+                } else if entry.expires_at_unix <= now.saturating_add(current_ttl_secs) {
+                    entry.expires_at_unix
+                } else {
+                    0
+                };
+                if effective_exp > now {
+                    let mut res = entry.result.clone();
+                    res.cached = true;
+                    Some(res)
+                } else {
+                    if entry.expires_at_unix <= now {
+                        guard.remove(key);
+                    }
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
     pub fn insert(&self, key: String, result: PriceResult, ttl_secs: u64) {
-        let expires_at_unix = now_unix().saturating_add(ttl_secs);
+        let now = now_unix();
+        let expires_at_unix = now.saturating_add(ttl_secs);
         {
             let mut guard = self.entries.lock().unwrap();
             guard.insert(
                 key,
                 CacheEntry {
                     result,
+                    inserted_at_unix: now,
                     expires_at_unix,
                 },
             );
             if guard.len() > 256 {
-                let now = now_unix();
                 guard.retain(|_, v| v.expires_at_unix > now);
             }
         }
@@ -122,17 +159,38 @@ impl PriceCache {
     }
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn persist_disk_cache(path: &Path, data: &DiskCache, seq: u64) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    let mut cleanup = TempFileGuard::new(tmp.clone());
     let raw = serde_json::to_string(data)?;
     fs::write(&tmp, raw)?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    fs::rename(&tmp, path)?;
+    cleanup.disarm();
     Ok(())
 }
 
@@ -219,6 +277,63 @@ mod tests {
 
         let reloaded = PriceCache::load(dir.clone());
         assert_eq!(reloaded.len(), 80);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reduced_or_zero_ttl_invalidates_existing_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-cache-ttl-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cache = PriceCache::load(dir.clone());
+        let old_ts = now_unix().saturating_sub(15);
+        {
+            let mut guard = cache.entries.lock().unwrap();
+            guard.insert(
+                "gear_k".into(),
+                CacheEntry {
+                    result: sample_price(40.0),
+                    inserted_at_unix: old_ts,
+                    expires_at_unix: old_ts + 300,
+                },
+            );
+        }
+
+        // With 300s TTL it is fresh; lowering TTL to 10s or 0s immediately invalidates it.
+        assert!(cache.get_with_ttl("gear_k", 300).is_some());
+        assert!(cache.get_with_ttl("gear_k", 10).is_none());
+        assert!(cache.get_with_ttl("gear_k", 0).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_disk_persist_cleans_up_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-cache-tmpclean-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Point destination path at a non-empty directory so `fs::rename` fails after `fs::write`.
+        let bad_target = dir.join("price_cache.json");
+        fs::create_dir_all(bad_target.join("blocker")).unwrap();
+        assert!(persist_disk_cache(&bad_target, &DiskCache::default(), 7).is_err());
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "temp files left behind on persist error: {leftover_tmps:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

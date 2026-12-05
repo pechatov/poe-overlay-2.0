@@ -146,6 +146,60 @@ struct RuntimeConfigSnapshot {
     pricing: Arc<PricingEngine>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnconfirmedSend {
+    target_address: String,
+    text_seq_at_timeout: u64,
+}
+
+/// Guards opt-in `send_shortcut` captures against stale-copy spoofing after a timeout:
+/// once a dispatched `Ctrl+C` finishes without observing a text selection offer, no new synthetic
+/// `Ctrl+C` may be sent to that same window until either a genuine text clipboard offer arrives
+/// (delayed game copy or manual `Ctrl+C`) or the target window address changes.
+#[derive(Debug, Default)]
+struct SendShortcutGuard {
+    unconfirmed: Option<UnconfirmedSend>,
+}
+
+impl SendShortcutGuard {
+    fn check_and_clear_for_dispatch(
+        &mut self,
+        target_address: &str,
+        current_text_seq: u64,
+    ) -> std::result::Result<(), ()> {
+        if let Some(ref pending) = self.unconfirmed {
+            if pending.target_address == target_address
+                && current_text_seq <= pending.text_seq_at_timeout
+            {
+                return Err(());
+            }
+            self.unconfirmed = None;
+        }
+        Ok(())
+    }
+
+    fn record_outcome(
+        &mut self,
+        target_address: String,
+        text_seq_before: u64,
+        current_text_seq: u64,
+        got_event: bool,
+    ) {
+        if got_event || current_text_seq > text_seq_before {
+            self.unconfirmed = None;
+        } else {
+            self.unconfirmed = Some(UnconfirmedSend {
+                target_address,
+                text_seq_at_timeout: text_seq_before,
+            });
+        }
+    }
+
+    fn clear(&mut self) {
+        self.unconfirmed = None;
+    }
+}
+
 struct DaemonState {
     runtime: RwLock<RuntimeConfigSnapshot>,
     reload_lock: Mutex<()>,
@@ -161,6 +215,8 @@ struct DaemonState {
     gen_coord: GenerationCoordinator,
     /// Serializes clipboard capture operations AND ReloadConfig copy-mode transitions.
     capture_lock: Mutex<()>,
+    /// Tracks timed-out `send_shortcut` dispatches so a late copy cannot spoof the next hotkey.
+    send_shortcut_guard: std::sync::Mutex<SendShortcutGuard>,
     last_trigger: Mutex<Option<Instant>>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
@@ -235,6 +291,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         ui,
         gen_coord: GenerationCoordinator::new(gen_tx),
         capture_lock: Mutex::new(()),
+        send_shortcut_guard: std::sync::Mutex::new(SendShortcutGuard::default()),
         last_trigger: Mutex::new(None),
         shutdown_tx,
     });
@@ -436,6 +493,7 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
             state.clipboard.enable().await;
         } else {
             state.clipboard.disable().await;
+            state.send_shortcut_guard.lock().unwrap().clear();
         }
         renderer
     };
@@ -673,6 +731,42 @@ async fn handle_price_check(
                     message: Some("clipboard subscriber busy; try again".into()),
                 };
             }
+            // If an earlier `send_shortcut` to this same window timed out without any subsequent
+            // text clipboard offer, a delayed copy from that trigger would be indistinguishable
+            // from a fresh Ctrl+C. Refuse auto-copy and prompt the user to press Ctrl+C manually.
+            let text_seq_before = state.clipboard.text_offer_seq();
+            if state
+                .send_shortcut_guard
+                .lock()
+                .unwrap()
+                .check_and_clear_for_dispatch(&target_address, text_seq_before)
+                .is_err()
+            {
+                warn!(
+                    address = %target_address,
+                    "skipping sendshortcut: previous timed-out copy is still unconfirmed"
+                );
+                if let Some(req_gen) = state.gen_coord.commit_check(check_token) {
+                    let placement = resolve_placement(cfg, Some(&active_win)).await;
+                    let err_hide = cfg.overlay.auto_hide_secs.min(6);
+                    let expires_at =
+                        (err_hide > 0).then(|| Instant::now() + Duration::from_secs(err_hide));
+                    let cmd = UiCommand::ShowError {
+                        request_id: req_gen,
+                        title: "Auto-copy paused".into(),
+                        message: "Previous Ctrl+C timed out and may still be pending. Press Ctrl+C in PoE 2 manually (or switch to copy_mode = \"manual\").".into(),
+                        placement,
+                        opacity: cfg.overlay.opacity,
+                        auto_hide_secs: err_hide,
+                    };
+                    state.ui.deliver_for_gen(req_gen, cmd, expires_at).await;
+                }
+                return ClientResponse::Ok {
+                    message: Some(
+                        "previous auto-copy unconfirmed; press Ctrl+C manually".into(),
+                    ),
+                };
+            }
             // Hyprland has no atomic "send only if focused" dispatch, so re-check the active
             // window as the last await before injecting Ctrl+C.
             if !cfg.ignore_focus_guard {
@@ -707,6 +801,12 @@ async fn handle_price_check(
                 let mut capture_arm = Some(state.clipboard.arm_capture());
                 let dispatch_start_mono_ms = now_monotonic_ms();
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
+                    state.send_shortcut_guard.lock().unwrap().record_outcome(
+                        target_address.clone(),
+                        text_seq_before,
+                        state.clipboard.text_offer_seq(),
+                        false,
+                    );
                     return ClientResponse::Error {
                         message: format!("sendshortcut failed: {e}"),
                     };
@@ -719,7 +819,7 @@ async fn handle_price_check(
                     dispatch_start_mono_ms,
                     copy_timeout,
                 ));
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
                     ev = &mut wait_fut => ev,
                     _ = state.gen_coord.invalidated(check_token) => {
@@ -734,7 +834,14 @@ async fn handle_price_check(
                         }
                         None
                     }
-                }
+                };
+                state.send_shortcut_guard.lock().unwrap().record_outcome(
+                    target_address.clone(),
+                    text_seq_before,
+                    state.clipboard.text_offer_seq(),
+                    result.is_some(),
+                );
+                result
             };
 
             if !state.gen_coord.is_check_still_valid(check_token) {
@@ -1864,5 +1971,29 @@ mod tests {
             3,
             "a connected but unresponsive UI must not reset the retry counter"
         );
+    }
+
+    #[test]
+    fn send_shortcut_guard_blocks_after_timeout_until_text_offer_or_window_change() {
+        let mut guard = SendShortcutGuard::default();
+        assert!(guard.check_and_clear_for_dispatch("0x1234", 5).is_ok());
+
+        // Timeout with no text selection offer arriving -> blocks subsequent auto-copy on 0x1234.
+        guard.record_outcome("0x1234".into(), 5, 5, false);
+        assert!(
+            guard.check_and_clear_for_dispatch("0x1234", 5).is_err(),
+            "must refuse new sendshortcut while previous timed-out copy is unconfirmed"
+        );
+
+        // Once a genuine text clipboard offer arrives (delayed copy or manual Ctrl+C), unblocks.
+        assert!(
+            guard.check_and_clear_for_dispatch("0x1234", 6).is_ok(),
+            "new text offer must clear ambiguity and allow auto-copy again"
+        );
+
+        // Timeout again, then target window changes -> unblocks for the new window instance.
+        guard.record_outcome("0x1234".into(), 6, 6, false);
+        assert!(guard.check_and_clear_for_dispatch("0x1234", 6).is_err());
+        assert!(guard.check_and_clear_for_dispatch("0x9999", 6).is_ok());
     }
 }

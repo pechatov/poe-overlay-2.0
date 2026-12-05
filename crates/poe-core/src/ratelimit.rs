@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -109,6 +109,10 @@ struct BucketState {
     /// Subset of `in_flight` already handed to the network; persisted as pending hits so a crash
     /// before their responses cannot free their slots after a restart.
     dispatched_in_flight: u32,
+    /// Per-route breakdown of `dispatched_in_flight`, so a policy switch carries ONLY already-
+    /// dispatched requests belonging to the switching route (never undispatched permits or other
+    /// routes remaining on the old policy).
+    dispatched_by_route: HashMap<String, u32>,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
     last_acquired: Option<Instant>,
     /// Set when a 429 / Retry-After occurs so only one probe runs until headers confirm recovery.
@@ -139,11 +143,18 @@ const GLOBAL_BUCKET: &str = "global";
 
 const POLICY_KEY_PREFIX: &str = "policy:";
 
+/// Default HTTP timeout (10s) plus a 2s post-timeout safety margin so a cold-bucket crash marker
+/// never expires while the first HTTP request could still be running or just hitting GGG.
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;
+const COLD_POST_TIMEOUT_MARGIN_SECS: u64 = 2;
+const DEFAULT_COLD_DISPATCH_PAUSE_SECS: u64 =
+    DEFAULT_HTTP_TIMEOUT_SECS + COLD_POST_TIMEOUT_MARGIN_SECS;
+
 /// Buckets plus state shared across routes. Once a route reports its `X-Rate-Limit-Policy`, it is
 /// aliased to ONE bucket per policy, so routes sharing a GGG quota reserve slots atomically from
 /// the same counters. The scope of a `Retry-After`/429 is unknown, so it pauses the whole API and
 /// is checked on every reservation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Registry {
     /// Keyed by route name, or by `policy:<name>` for aliased routes.
     buckets: Mutex<HashMap<String, Arc<Bucket>>>,
@@ -155,12 +166,45 @@ struct Registry {
     probe_active: AtomicBool,
     /// Set on daemon shutdown: no new reservations; already-dispatched requests may finish.
     shutting_down: AtomicBool,
+    /// Persistence duration (seconds) for the `cold_inflight` crash-protection marker, sized to
+    /// `http_timeout_secs + COLD_POST_TIMEOUT_MARGIN_SECS`.
+    cold_dispatch_pause_secs: AtomicU64,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            route_policy: Mutex::new(HashMap::new()),
+            global_blocked_until: Mutex::new(None),
+            probe_active: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            cold_dispatch_pause_secs: AtomicU64::new(DEFAULT_COLD_DISPATCH_PAUSE_SECS),
+        }
+    }
 }
 
 /// Poll interval for reservations waiting on an exclusive probe (or for policy requests to drain).
 const PROBE_POLL: Duration = Duration::from_millis(25);
 
 impl Registry {
+    fn cold_dispatch_pause(&self) -> Duration {
+        Duration::from_secs(
+            self.cold_dispatch_pause_secs
+                .load(Ordering::SeqCst)
+                .clamp(COLD_POST_TIMEOUT_MARGIN_SECS, MAX_SERVER_DURATION_SECS),
+        )
+    }
+
+    fn set_http_timeout(&self, http_timeout: Duration) {
+        let secs = http_timeout
+            .as_secs()
+            .saturating_add(u64::from(http_timeout.subsec_nanos() > 0))
+            .saturating_add(COLD_POST_TIMEOUT_MARGIN_SECS)
+            .clamp(COLD_POST_TIMEOUT_MARGIN_SECS, MAX_SERVER_DURATION_SECS);
+        self.cold_dispatch_pause_secs.store(secs, Ordering::SeqCst);
+    }
+
     fn bucket_by_key(&self, key: &str) -> Arc<Bucket> {
         let mut guard = self.buckets.lock().unwrap();
         guard
@@ -400,7 +444,7 @@ impl Registry {
             if let Some(p) = persister {
                 let now = Instant::now();
                 let inflight = compute_inflight_deadlines(&st, now);
-                let cold = cold_inflight_pause_for(&st);
+                let cold = cold_inflight_pause_for(&st, self.cold_dispatch_pause());
                 p.commit_bucket_snapshot(
                     &policy_key,
                     &st,
@@ -460,10 +504,14 @@ impl Registry {
                 old_st.in_flight = old_st.in_flight.saturating_sub(1);
                 if permit_dispatched {
                     old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
+                    decrement_dispatched_route(&mut old_st.dispatched_by_route, route);
                 }
             }
 
-            let old_in_flight = old_st.in_flight;
+            // Carry ONLY requests of the switching route that were already handed to the network;
+            // undispatched permits on `old_key` are rejected by `mark_dispatched()` and reissued
+            // against `policy:Q` without ever hitting GGG.
+            let old_route_dispatched = old_st.dispatched_by_route.get(route).copied().unwrap_or(0);
             let old_blocked_until = old_st.blocked_until;
 
             new_st.policy = Some(new_policy.to_string());
@@ -474,13 +522,13 @@ impl Registry {
             }
             let mut new_deadlines =
                 apply_headers_to_state(&mut new_st, headers, status_code, was_dispatched);
-            if old_in_flight > 0 {
+            if old_route_dispatched > 0 {
                 let now = Instant::now();
                 for tracked in &mut new_st.rules {
                     let exp = now + Duration::from_secs(tracked.rule.period_secs);
                     tracked
                         .unconfirmed_expiries
-                        .extend(std::iter::repeat_n(exp, old_in_flight as usize));
+                        .extend(std::iter::repeat_n(exp, old_route_dispatched as usize));
                     if let Some(d) = exhausted_rule_deadline(tracked, now) {
                         new_deadlines.push(d);
                     }
@@ -495,10 +543,11 @@ impl Registry {
 
             if let Some(p) = persister {
                 let now = Instant::now();
+                let cold_pause = self.cold_dispatch_pause();
                 let old_inflight = compute_inflight_deadlines(&old_st, now);
-                let old_cold = cold_inflight_pause_for(&old_st);
+                let old_cold = cold_inflight_pause_for(&old_st, cold_pause);
                 let new_inflight = compute_inflight_deadlines(&new_st, now);
-                let new_cold = cold_inflight_pause_for(&new_st);
+                let new_cold = cold_inflight_pause_for(&new_st, cold_pause);
                 p.commit_policy_switch_snapshot(
                     old_key,
                     &old_st,
@@ -530,15 +579,47 @@ impl Registry {
     }
 }
 
-/// Server-requested pause from this response (`Retry-After`, or 10s for a bare 429).
-fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
-    let retry = headers
-        .get("retry-after")
+/// Combine all HTTP header fields with `name` into a single comma-separated string (RFC 9110 §5.3),
+/// so repeated `X-Rate-Limit-*` / `X-Rate-Limit-*-State` fields are never truncated.
+fn joined_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
+    let parts: Vec<&str> = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Parse `Retry-After` across all header fields, using the server's `Date` header as reference
+/// clock whenever valid (falling back to local `SystemTime::now()`) so fast local clocks cannot
+/// shorten an HTTP-date pause. Returns the longest non-zero pause.
+fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    let reference_now = headers
+        .get("date")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_retry_after(s, SystemTime::now()));
+        .and_then(|s| parse_http_date(s.trim()))
+        .unwrap_or_else(SystemTime::now);
+    headers
+        .get_all("retry-after")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| parse_retry_after(s, reference_now))
+        .filter(|d| !d.is_zero())
+        .max()
+}
+
+/// Server-requested pause from this response (`Retry-After`, active `*-State` penalties, or 10s
+/// for a bare 429).
+fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
+    let retry = retry_after_from_headers(headers);
     // The API-wide pause is the longest of `Retry-After` and every active `*-State` penalty (their
     // policy is not known for certain); a bare 429 with neither still pauses at least 10s.
-    let retry = retry.filter(|d| !d.is_zero());
     let penalty = state_header_penalties(headers)
         .into_iter()
         .map(|(_, d)| d)
@@ -547,15 +628,16 @@ fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
     retry.max(penalty).max(bare_429)
 }
 
-/// Active penalties from `X-Rate-Limit-{Ip,Account}-State` (`hits:period:active_penalty`), parsed
-/// independently of the matching limit-definition header, which GGG may omit.
+/// Active penalties from ALL `X-Rate-Limit-{Ip,Account}-State` header fields
+/// (`hits:period:active_penalty`), parsed independently of the matching limit-definition header,
+/// which GGG may omit.
 fn state_header_penalties(headers: &HeaderMap) -> Vec<(&'static str, Duration)> {
     let mut out = Vec::new();
     for (label, state_key) in [
         ("ip", "x-rate-limit-ip-state"),
         ("account", "x-rate-limit-account-state"),
     ] {
-        let Some(state_hdr) = headers.get(state_key).and_then(|v| v.to_str().ok()) else {
+        let Some(state_hdr) = joined_header_values(headers, state_key) else {
             continue;
         };
         let max_penalty = state_hdr
@@ -681,7 +763,8 @@ fn after_response(
                         if let Some(p) = persister {
                             let now = Instant::now();
                             let inflight = compute_inflight_deadlines(&st, now);
-                            let cold = cold_inflight_pause_for(&st);
+                            let cold =
+                                cold_inflight_pause_for(&st, registry.cold_dispatch_pause());
                             p.commit_bucket_snapshot(
                                 &policy_key,
                                 &st,
@@ -767,7 +850,15 @@ pub struct RateLimitPermit {
     probe: bool,
 }
 
-const COLD_DISPATCH_PAUSE: Duration = Duration::from_secs(2);
+fn decrement_dispatched_route(by_route: &mut HashMap<String, u32>, route: &str) {
+    if let Some(count) = by_route.get_mut(route) {
+        if *count <= 1 {
+            by_route.remove(route);
+        } else {
+            *count -= 1;
+        }
+    }
+}
 
 /// Returns `true` when `st` still has capacity for the permit currently holding one of its
 /// `in_flight` slots (so `st.in_flight - 1` counts only OTHER in-flight permits).
@@ -809,8 +900,8 @@ fn compute_inflight_deadlines(st: &BucketState, now: Instant) -> Vec<(String, Op
         .collect()
 }
 
-fn cold_inflight_pause_for(st: &BucketState) -> Option<Duration> {
-    (st.rules.is_empty() && st.dispatched_in_flight > 0).then_some(COLD_DISPATCH_PAUSE)
+fn cold_inflight_pause_for(st: &BucketState, pause: Duration) -> Option<Duration> {
+    (st.rules.is_empty() && st.dispatched_in_flight > 0).then_some(pause)
 }
 
 impl RateLimitPermit {
@@ -837,9 +928,12 @@ impl RateLimitPermit {
                 return false;
             }
             st.dispatched_in_flight += 1;
+            *st.dispatched_by_route
+                .entry(self.route.clone())
+                .or_insert(0) += 1;
             if let Some(persister) = self.persister.as_ref() {
                 let inflight = compute_inflight_deadlines(&st, now);
-                let cold = cold_inflight_pause_for(&st);
+                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                 persister.commit_bucket_snapshot(
                     &self.bucket_name,
                     &st,
@@ -869,9 +963,10 @@ impl RateLimitPermit {
                 || !quota_allows_this_permit(&st, now)
             {
                 st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
                 if let Some(persister) = self.persister.as_ref() {
                     let inflight = compute_inflight_deadlines(&st, now);
-                    let cold = cold_inflight_pause_for(&st);
+                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &self.bucket_name,
                         &st,
@@ -934,13 +1029,14 @@ impl RateLimitPermit {
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
                     st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                    decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
                 }
                 let server_deadlines =
                     apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
                     let inflight = compute_inflight_deadlines(&st, now);
-                    let cold = cold_inflight_pause_for(&st);
+                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     // Atomically clear any cold-dispatch marker and publish newly learned rules,
                     // deadlines, and any global Retry-After pause in a single disk snapshot.
                     persister.commit_bucket_snapshot(
@@ -1000,6 +1096,7 @@ impl Drop for RateLimitPermit {
                 if self.dispatched {
                     unconfirmed_policy = st.policy.clone();
                     st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                    decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
                 }
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
@@ -1033,7 +1130,7 @@ impl Drop for RateLimitPermit {
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
                     let inflight = compute_inflight_deadlines(&st, now);
-                    let cold = cold_inflight_pause_for(&st);
+                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &self.bucket_name,
                         &st,
@@ -1539,6 +1636,13 @@ impl RateLimiter {
         Self::default()
     }
 
+    /// Configure the HTTP client timeout used to size cold-bucket crash-protection markers
+    /// (`http_timeout + 2s` safety margin) so a cold first request cannot lose its crash pause
+    /// while it is still running.
+    pub fn set_http_timeout(&self, http_timeout: Duration) {
+        self.registry.set_http_timeout(http_timeout);
+    }
+
     /// Load a rate limiter that persists server-confirmed `Retry-After`, active penalties, and
     /// exhausted window deadlines (per bucket & scope) under `cache_dir/ratelimit_deadlines.json`
     /// and restores them before the first HTTP request.
@@ -1804,7 +1908,7 @@ impl RateLimiter {
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
                     let inflight = compute_inflight_deadlines(&st, now);
-                    let cold = cold_inflight_pause_for(&st);
+                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &key,
                         &st,
@@ -1894,25 +1998,19 @@ fn apply_headers_to_state(
         state.policy = Some(policy);
     }
 
-    if let Some(retry_dur) = headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_retry_after(s, SystemTime::now()))
-    {
-        if !retry_dur.is_zero() {
-            let until = now + retry_dur;
-            state.blocked_until = Some(match state.blocked_until {
-                Some(prev) if prev > until => prev,
-                _ => until,
-            });
-            state.recovering_from_backoff = true;
-            persisted_deadlines.push(("retry_after".to_string(), retry_dur));
-            warn!(
-                retry_secs = retry_dur.as_secs(),
-                status_code,
-                "received Retry-After"
-            );
-        }
+    if let Some(retry_dur) = retry_after_from_headers(headers) {
+        let until = now + retry_dur;
+        state.blocked_until = Some(match state.blocked_until {
+            Some(prev) if prev > until => prev,
+            _ => until,
+        });
+        state.recovering_from_backoff = true;
+        persisted_deadlines.push(("retry_after".to_string(), retry_dur));
+        warn!(
+            retry_secs = retry_dur.as_secs(),
+            status_code,
+            "received Retry-After"
+        );
     } else if status_code == 429 {
         let dur = Duration::from_secs(10);
         let until = now + dur;
@@ -1934,16 +2032,16 @@ fn apply_headers_to_state(
     ] {
         let state_key = format!("{prefix}-state");
         match (
-            headers.get(prefix).and_then(|v| v.to_str().ok()),
-            headers.get(&state_key).and_then(|v| v.to_str().ok()),
+            joined_header_values(headers, prefix),
+            joined_header_values(headers, &state_key),
         ) {
             (Some(limit_hdr), Some(state_hdr)) => {
-                parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
+                parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, &limit_hdr, &state_hdr));
             }
             // GGG omitted the limit definition: the confirmed counters still apply to the windows
             // we already know (matched by scope and period).
             (None, Some(state_hdr)) => {
-                parsed_rules.extend(rules_from_state_only(scope, state_hdr, &state.rules));
+                parsed_rules.extend(rules_from_state_only(scope, &state_hdr, &state.rules));
             }
             _ => {}
         }
@@ -2296,30 +2394,29 @@ pub fn parse_ggg_rate_limit_scoped(
         .collect();
     let mut out = Vec::new();
 
-    // Pair each limit with the state entry for the SAME window length rather than by position,
-    // so a partial or reordered state header can never attach hits to the wrong window.
+    // Pair each limit with the most conservative (highest hits / highest active penalty) state
+    // entry for the SAME window length rather than by position, so partial, reordered, or repeated
+    // header fields never attach hits to the wrong window or drop a stricter counter/penalty.
     for lim in &limits {
         let l: Vec<&str> = lim.split(':').collect();
-        let Some(s) = l
-            .get(1)
-            .and_then(|period| states.iter().find(|s| s.len() == 3 && s[1] == *period))
-        else {
+        let Some(period) = l.get(1) else {
             continue;
         };
+        let matching_states: Vec<(u32, u64)> = states
+            .iter()
+            .filter(|s| s.len() == 3 && s[1] == *period)
+            .filter_map(|s| Some((s[0].parse::<u32>().ok()?, s[2].parse::<u64>().ok()?)))
+            .collect();
+        if matching_states.is_empty() {
+            continue;
+        }
+        let current_hits = matching_states.iter().map(|&(h, _)| h).max().unwrap_or(0);
+        let active_penalty_secs = matching_states.iter().map(|&(_, p)| p).max().unwrap_or(0);
         if l.len() == 3
-            && s.len() == 3
-            && let (
-                Ok(max_hits),
-                Ok(period_secs),
-                Ok(penalty_secs),
-                Ok(current_hits),
-                Ok(active_penalty_secs),
-            ) = (
+            && let (Ok(max_hits), Ok(period_secs), Ok(penalty_secs)) = (
                 l[0].parse::<u32>(),
                 l[1].parse::<u64>(),
                 l[2].parse::<u64>(),
-                s[0].parse::<u32>(),
-                s[2].parse::<u64>(),
             )
         {
             out.push(RateLimitRule {
@@ -4166,5 +4263,177 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_rate_limit_header_fields_enforce_stricter_second_window_and_penalty() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        // First field has a relaxed window with no penalty; second field has a stricter exhausted
+        // window AND an active 60s penalty on HTTP 429 without Retry-After.
+        h.append(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("10:10:10"),
+        );
+        h.append(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        h.append(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0"),
+        );
+        h.append(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("2:60:60"),
+        );
+
+        rl.update_from_headers("trade2_search", &h, 429);
+
+        let st = rl.status("trade2_search");
+        assert!(st.throttled);
+        assert!(
+            st.wait_secs >= 55,
+            "second X-Rate-Limit-Ip-State 60s penalty must not be ignored in favor of 10s bare 429: got {}s",
+            st.wait_secs
+        );
+        // API-wide global pause must also reflect the 60s penalty from the second header field.
+        let other = rl.status("trade2_fetch");
+        assert!(
+            other.wait_secs >= 55,
+            "global backoff must enforce second field's 60s penalty: got {}s",
+            other.wait_secs
+        );
+    }
+
+    #[test]
+    fn http_date_retry_after_uses_server_date_header_against_fast_local_clock() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        // Server clock is years behind local SystemTime::now(), simulating a fast local clock;
+        // Retry-After is 30 seconds after server Date.
+        h.insert(
+            HeaderName::from_static("date"),
+            HeaderValue::from_static("Wed, 01 Jan 2020 00:00:00 GMT"),
+        );
+        h.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("Wed, 01 Jan 2020 00:00:30 GMT"),
+        );
+
+        rl.update_from_headers("trade2_search", &h, 429);
+
+        let local = rl.status("trade2_search");
+        let other = rl.status("trade2_fetch");
+        assert!(
+            local.wait_secs >= 28 && local.wait_secs <= 31,
+            "local backoff must honor server Date + 30s Retry-After despite fast local clock: got {}s",
+            local.wait_secs
+        );
+        assert!(
+            other.wait_secs >= 28 && other.wait_secs <= 31,
+            "global backoff must use identical server Date + 30s calculation: got {}s",
+            other.wait_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_inflight_crash_protection_survives_past_two_seconds_until_http_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-cold-timeout-window-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            // Default HTTP timeout is 10s (+2s safety margin = 12s).
+            let mut p1 = rl1.acquire("trade2_cold_long").await;
+            assert!(p1.mark_dispatched());
+            std::mem::forget(p1);
+        }
+
+        // Wait past the old 2-second cold marker while still well inside the 10s HTTP timeout.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+
+        let rl2 = RateLimiter::load(dir.clone());
+        let st = rl2.status("trade2_cold_long");
+        assert!(
+            st.throttled && st.wait_secs >= 7,
+            "cold_inflight crash protection must remain active past 2s until HTTP timeout elapses: got {:?}",
+            st
+        );
+
+        // Custom longer HTTP timeout must extend the persisted cold marker proportionally.
+        let dir2 = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-cold-custom-timeout-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        {
+            let rl_custom = RateLimiter::load(dir2.clone());
+            rl_custom.set_http_timeout(Duration::from_secs(20));
+            let mut p = rl_custom.acquire("trade2_cold_custom").await;
+            assert!(p.mark_dispatched());
+            std::mem::forget(p);
+        }
+        let rl_custom_restarted = RateLimiter::load(dir2.clone());
+        assert!(
+            rl_custom_restarted.status("trade2_cold_custom").wait_secs >= 20,
+            "custom 20s HTTP timeout must persist >=20s cold_inflight pause"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn policy_switch_with_undispatched_permit_does_not_consume_last_slot_on_new_policy() {
+        let rl = RateLimiter::new();
+        let policy_hdrs = |policy: &'static str, limit: &'static str, state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static(policy),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static(limit),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+
+        // route_a starts on policy-p (0/5); policy-q has 1/2 used (1 free slot left for 10s).
+        rl.update_from_headers("route_a", &policy_hdrs("policy-p", "5:60:60", "0:60:0"), 200);
+        rl.update_from_headers("route_b", &policy_hdrs("policy-q", "2:10:60", "1:10:0"), 200);
+
+        // Acquire p1 (dispatched) and p2 (NOT dispatched yet) on route_a while on policy-p.
+        let mut p1 = rl.acquire("route_a").await;
+        let mut p2 = rl.acquire("route_a").await;
+        assert!(p1.mark_dispatched());
+
+        // p1 finishes and switches route_a from policy-p to policy-q (still 1/2 used on Q).
+        p1.finish_with_headers(&policy_hdrs("policy-q", "2:10:60", "1:10:0"), 200);
+
+        // Undispatched p2 is rejected because route_a switched policy, and drops without hitting GGG.
+        assert!(!p2.mark_dispatched());
+        drop(p2);
+
+        // The undispatched p2 must NOT have consumed policy-q's last free slot (1/2 -> 2/2):
+        // re-acquiring on route_a must succeed immediately!
+        let reacquired = tokio::time::timeout(
+            Duration::from_millis(200),
+            rl.acquire_dispatch("route_a", &RequestCancel::never()),
+        )
+        .await
+        .expect("undispatched permit from old policy must not falsely block last free slot on new policy")
+        .expect("not cancelled");
+        drop(reacquired);
     }
 }

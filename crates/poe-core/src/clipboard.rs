@@ -156,6 +156,10 @@ pub struct ClipboardWatcher {
     tx: Arc<watch::Sender<WatcherState>>,
     rx: watch::Receiver<WatcherState>,
     assigned_seq: Arc<AtomicU64>,
+    /// Monotonic counter incremented ONLY on genuine post-handshake text clipboard offers
+    /// (`offer_id != 0` with a text MIME type), even when `capture_armed` is false.
+    /// `selection(NULL)` and non-text offers do not advance it.
+    text_offer_seq: Arc<AtomicU64>,
     current_epoch: Arc<AtomicU64>,
     capture_armed: Arc<AtomicBool>,
     control: Arc<Mutex<Option<WatcherControl>>>,
@@ -174,6 +178,7 @@ impl ClipboardWatcher {
             tx: Arc::new(tx),
             rx,
             assigned_seq: Arc::new(AtomicU64::new(0)),
+            text_offer_seq: Arc::new(AtomicU64::new(0)),
             current_epoch: Arc::new(AtomicU64::new(0)),
             capture_armed: Arc::new(AtomicBool::new(false)),
             control: Arc::new(Mutex::new(None)),
@@ -216,6 +221,7 @@ impl ClipboardWatcher {
 
         let state_tx = self.tx.clone();
         let assigned_seq = self.assigned_seq.clone();
+        let text_offer_seq = self.text_offer_seq.clone();
         let current_epoch = self.current_epoch.clone();
         let capture_armed = self.capture_armed.clone();
         let stop_bg = stop.clone();
@@ -233,6 +239,7 @@ impl ClipboardWatcher {
                     sync_queue_bg,
                     state_tx,
                     assigned_seq,
+                    text_offer_seq,
                     current_epoch,
                     capture_armed,
                 );
@@ -281,6 +288,11 @@ impl ClipboardWatcher {
 
     pub fn current_seq(&self) -> u64 {
         self.assigned_seq.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic count of post-handshake text selection offers observed on Wayland.
+    pub fn text_offer_seq(&self) -> u64 {
+        self.text_offer_seq.load(Ordering::SeqCst)
     }
 
     /// Returns `Some((epoch, seq))` only when the subscriber is connected and past its initial
@@ -379,12 +391,14 @@ fn classify_wait_state(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wayland_watcher_loop(
     wake_read_fd: RawFd,
     stop: Arc<AtomicBool>,
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
     state_tx: Arc<watch::Sender<WatcherState>>,
     assigned_seq: Arc<AtomicU64>,
+    text_offer_seq: Arc<AtomicU64>,
     current_epoch: Arc<AtomicU64>,
     capture_armed: Arc<AtomicBool>,
 ) {
@@ -406,6 +420,7 @@ fn run_wayland_watcher_loop(
             &sync_queue,
             &state_tx,
             &assigned_seq,
+            &text_offer_seq,
             &current_epoch,
             &capture_armed,
         ) {
@@ -456,6 +471,7 @@ fn run_wayland_session(
     sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     assigned_seq: &Arc<AtomicU64>,
+    text_offer_seq: &Arc<AtomicU64>,
     current_epoch: &Arc<AtomicU64>,
     capture_armed: &Arc<AtomicBool>,
 ) -> Result<()> {
@@ -666,6 +682,14 @@ fn run_wayland_session(
                             continue;
                         }
 
+                        // Advance `text_offer_seq` for every genuine non-null text selection offer
+                        // (even while unarmed, e.g. manual Ctrl+C or a delayed game Ctrl+C) so the
+                        // daemon can tell when a timed-out sendshortcut has been superseded.
+                        let text_mime = select_best_text_mime(&mimes);
+                        if text_mime.is_some() {
+                            text_offer_seq.fetch_add(1, Ordering::SeqCst);
+                        }
+
                         // Outside an active price-check capture window, track the sequence change
                         // but destroy the offer WITHOUT calling `receive` so one-shot clipboards
                         // (`wl-copy --paste-once`) copied by the user are never consumed.
@@ -689,7 +713,7 @@ fn run_wayland_session(
                             continue;
                         }
 
-                        if let Some(mime) = select_best_text_mime(&mimes) {
+                        if let Some(mime) = text_mime {
                             match new_offer_pipe() {
                                 Ok((read_end, write_end)) => {
                                     let send_res = send_offer_receive(

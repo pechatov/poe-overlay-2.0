@@ -143,6 +143,8 @@ impl PricingEngine {
         cache: Arc<PriceCache>,
         stats_store: Arc<trade2::Trade2StatsStore>,
     ) -> Result<Self> {
+        rate_limiter.set_http_timeout(Duration::from_secs(config.pricing.http_timeout_secs));
+
         let public_headers = build_public_headers(&config);
         let trade2_headers = build_trade2_headers(&config);
 

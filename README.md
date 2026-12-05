@@ -9,7 +9,7 @@ Hyprland-native, lightweight open-source Path of Exile 2 overlay and multitool.
   - Pricing engine (`poe.ninja` PoE 2 exchange + active league auto-discovery; official `trade2` search + fetch with Narrow/Wide modes, slot category & corrupted filters, unique roll filtering, outlier trimming)
   - GGG `X-Rate-Limit-*` (IP & Account scopes) / `Retry-After` (delta-seconds & HTTP-date) rate limiter with cancellation support and disk-backed TTL cache (`~/.cache/poe-overlay`)
   - Hyprland IPC helpers (`activewindow` focus guard bound to window address, `sendshortcut CTRL, C`, logical-pixel multi-monitor placement)
-  - Atomic `wl-paste --watch` clipboard capture (`clip-frame`) with timeout protection
+  - Native Wayland `zwlr`/`ext_data_control_manager_v1` clipboard subscriber for one-key capture (`send_shortcut` mode), `wl-paste` reads for `manual` mode
 - **`crates/poe-daemon` (`poe-overlay`)** — headless daemon (no GTK linked, exclusive `daemon.lock`, private `0700` runtime dir, `0600` config) + thin CLI `poe-overlay ipc <cmd>`.
 - **`crates/poe-overlay-ui` (`poe-overlay-ui`)** — lightweight **GTK4 + `gtk4-layer-shell`** overlay (`Layer::Overlay`, `KeyboardMode::None`, empty `input_region` click-through, real unmap on hide, actual-size monitor edge clamping, `GSK_RENDERER=cairo` by default).
 
@@ -45,7 +45,19 @@ Binaries are placed in `target/release/poe-overlay` and `target/release/poe-over
    bind = CTRL ALT SHIFT, D, exec, poe-overlay ipc price-check --mode wide
    bind = CTRL ALT, X, exec, poe-overlay ipc hide
    ```
-4. Useful CLI commands:
+4. Price-check an item. With the default `copy_mode = "manual"`:
+   1. hover the item in PoE 2 and press **Ctrl+C** yourself;
+   2. press **Ctrl+Alt+D** (or **Ctrl+Alt+Shift+D** for a wide search).
+
+   Skipping step 1 prices whatever item is currently in the clipboard. For one-key price-checks
+   (the hotkey injects Ctrl+C into the game), opt in with:
+   ```toml
+   [clipboard]
+   copy_mode = "send_shortcut"
+   ```
+   This is a ToS gray zone and best-effort; see the caveats in
+   [contrib/hyprland.conf](contrib/hyprland.conf) and [docs/PLAN.md](docs/PLAN.md).
+5. Useful CLI commands:
    ```bash
    poe-overlay ipc status
    poe-overlay ipc price-check --from-clipboard

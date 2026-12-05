@@ -20,6 +20,14 @@ use tracing::{debug, info, warn};
 const EDGE_PAD: i32 = 12;
 const DEFAULT_CARD_WIDTH: i32 = 360;
 
+/// Only the auto-hide of a `Final` card (price or error) dismisses its request; a `Loading`
+/// card timing out just unmaps, so the still-running check can show its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardKind {
+    Loading,
+    Final,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CardLayoutBudget {
     card_width: i32,
@@ -155,9 +163,16 @@ impl PricePanel {
 
         self.append_mods(item, budget.max_mods, budget.max_width_chars);
         self.fit_card_to_budget(budget);
-        // ShowPrice/ShowError restart this countdown; without it a long backoff would keep the
-        // loading card over the game indefinitely.
-        self.present_at(request_id, placement, target_mon, opacity, auto_hide_secs);
+        // Without a countdown a long backoff would keep the loading card over the game. Its expiry
+        // only unmaps the card: the request stays live, so its ShowPrice/ShowError still appears.
+        self.present_at(
+            request_id,
+            placement,
+            target_mon,
+            opacity,
+            auto_hide_secs,
+            CardKind::Loading,
+        );
     }
 
     pub fn show_price(
@@ -298,7 +313,14 @@ impl PricePanel {
         self.card.append(&footer);
 
         self.fit_card_to_budget(budget);
-        self.present_at(request_id, placement, target_mon, opacity, auto_hide_secs);
+        self.present_at(
+            request_id,
+            placement,
+            target_mon,
+            opacity,
+            auto_hide_secs,
+            CardKind::Final,
+        );
     }
 
     pub fn show_error(
@@ -337,6 +359,7 @@ impl PricePanel {
             target_mon,
             opacity,
             auto_hide_secs.min(8),
+            CardKind::Final,
         );
     }
 
@@ -563,6 +586,7 @@ impl PricePanel {
         resolved_mon: Option<gdk::Monitor>,
         opacity: f64,
         auto_hide_secs: u64,
+        kind: CardKind,
     ) {
         self.window.set_opacity(opacity.clamp(0.2, 1.0));
 
@@ -620,7 +644,7 @@ impl PricePanel {
             let win = self.window.clone();
             glib::timeout_add_local_once(Duration::from_secs(auto_hide_secs), move || {
                 if gen_ref.get() == next_gen {
-                    if request_id > dismissed_ref.get() {
+                    if kind == CardKind::Final && request_id > dismissed_ref.get() {
                         dismissed_ref.set(request_id);
                     }
                     if win.is_visible() {

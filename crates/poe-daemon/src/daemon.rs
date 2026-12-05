@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 /// A healthy `wl_display::sync` roundtrip takes well under a millisecond; a slower barrier means
-/// the focus check before it is too stale to inject Ctrl+C.
+/// the subscriber is unhealthy, so skip injecting Ctrl+C rather than act on a stale state.
 const MAX_PRE_DISPATCH_BARRIER: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,24 +534,10 @@ async fn handle_price_check(
 
             // `send_shortcut` is best-effort: event ordering narrows, but cannot prove, that the
             // captured selection came from the game. `copy_mode = "manual"` is the strict mode.
-            if !cfg.ignore_focus_guard {
-                match verify_focus_unchanged(&target_address).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return ClientResponse::Ok {
-                            message: Some("cancelled (focus changed)".into()),
-                        };
-                    }
-                    Err(e) => {
-                        return ClientResponse::Error {
-                            message: format!("pre-dispatch focus verification failed: {e}"),
-                        };
-                    }
-                }
-            }
-            // The `wl_display::sync` barrier runs AFTER the focus check so no `hyprctl` roundtrip
-            // separates it from dispatch: every selection flushed before it has `seq <= seq_before`,
-            // and later ones must also be triggered after `dispatch_start_mono_ms`.
+            //
+            // Every selection flushed before the `wl_display::sync` barrier has `seq <= seq_before`;
+            // any later one read before `dispatch_start_mono_ms` (e.g. during the focus re-check
+            // below) is rejected by its read timestamp, so the focus check can sit right at dispatch.
             let barrier_started = Instant::now();
             let Some((watch_epoch, seq_before)) = state.clipboard.sync_checkpoint().await else {
                 warn!("clipboard subscriber sync failed; skipping sendshortcut");
@@ -569,6 +555,23 @@ async fn handle_price_check(
                 return ClientResponse::Ok {
                     message: Some("clipboard subscriber busy; try again".into()),
                 };
+            }
+            // Hyprland has no atomic "send only if focused" dispatch, so re-check the active
+            // window as the last await before injecting Ctrl+C.
+            if !cfg.ignore_focus_guard {
+                match verify_focus_unchanged(&target_address).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return ClientResponse::Ok {
+                            message: Some("cancelled (focus changed)".into()),
+                        };
+                    }
+                    Err(e) => {
+                        return ClientResponse::Error {
+                            message: format!("pre-dispatch focus verification failed: {e}"),
+                        };
+                    }
+                }
             }
             if !state.gen_coord.is_check_still_valid(check_token) {
                 return ClientResponse::Ok {

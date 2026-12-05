@@ -124,6 +124,8 @@ impl Trade2Pricer {
                 && (item.unidentified || item.name.is_none())
             {
                 "Unidentified unique item: identify before price-checking"
+            } else if item.unidentified {
+                "Unidentified item: identify before price-checking"
             } else {
                 "Insufficient comparable stats/filters for reliable price estimate"
             };
@@ -868,6 +870,9 @@ fn build_search_query(
 
     let has_slot_constraint = has_base_or_name || category.is_some();
     let has_comparability = match item.rarity {
+        // Affixes of unidentified equipment are unknown: base DPS alone would match identified
+        // listings and report their median as this item's price.
+        ItemRarity::Rare | ItemRarity::Magic if item.unidentified => false,
         ItemRarity::Rare | ItemRarity::Magic if item.kind != ItemKind::Waystone => {
             has_slot_constraint && (matched_mods > 0 || has_dps_filter)
         }
@@ -1557,6 +1562,33 @@ Unidentified"#;
             !built.has_comparability,
             "unidentified unique must not be priced using base_type listings"
         );
+    }
+
+    #[test]
+    fn unidentified_rare_weapon_is_not_priced_by_base_dps_alone() {
+        let raw = r#"Item Class: Quarterstaves
+Rarity: Rare
+Striking Quarterstaff
+--------
+Physical Damage: 80-160
+Attacks per Second: 1.40
+--------
+Requirements:
+Level: 65
+--------
+Item Level: 82
+--------
+Unidentified"#;
+        let item = parse_item(raw).unwrap();
+        assert!(item.unidentified);
+
+        for mode in [SearchMode::Narrow, SearchMode::Wide] {
+            let built = build_search_query(&item, &HashMap::new(), &Config::default(), mode);
+            assert!(
+                !built.has_comparability,
+                "unidentified rare must not be priced against identified listings ({mode:?})"
+            );
+        }
     }
 
     #[test]

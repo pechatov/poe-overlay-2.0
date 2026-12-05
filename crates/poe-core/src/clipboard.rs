@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -73,7 +73,9 @@ type SyncReply = oneshot::Sender<Option<(u64, u64)>>;
 
 struct WatcherControl {
     stop: Arc<AtomicBool>,
-    wake_write_fd: RawFd,
+    /// Shared with the subscriber thread so the write end stays open exactly until both this
+    /// handle and a possibly detached thread are gone (no leak, no POLLHUP spin meanwhile).
+    wake_write: Arc<OwnedFd>,
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Disconnects (or receives) when the subscriber thread exits.
@@ -85,7 +87,7 @@ impl WatcherControl {
         let byte: u8 = 1;
         let _ = unsafe {
             libc::write(
-                self.wake_write_fd,
+                self.wake_write.as_raw_fd(),
                 (&byte as *const u8).cast::<libc::c_void>(),
                 1,
             )
@@ -113,14 +115,11 @@ impl Drop for WatcherControl {
         match self.done_rx.recv_timeout(WATCHER_STOP_TIMEOUT) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = handle.join();
-                unsafe {
-                    libc::close(self.wake_write_fd);
-                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Never block reload/shutdown on a hung compositor. The detached thread exits on
-                // its own once a socket timeout fires and it observes `stop`; the write end stays
-                // open (leaked) so its poll on the wake pipe never spins on POLLHUP meanwhile.
+                // its own once a socket timeout fires and it observes `stop`, releasing its share
+                // of the wake pipe write end.
                 warn!("Wayland clipboard subscriber did not stop in time; detaching thread");
             }
         }
@@ -208,7 +207,9 @@ impl ClipboardWatcher {
             return;
         }
         let wake_read_fd = pipe_fds[0];
-        let wake_write_fd = pipe_fds[1];
+        // SAFETY: `pipe2` just returned this descriptor and nothing else owns it.
+        let wake_write = Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
+        let wake_write_bg = wake_write.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
         let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -225,6 +226,7 @@ impl ClipboardWatcher {
             .name("poe-wl-clipboard".into())
             .spawn(move || {
                 let _done = done_tx;
+                let _wake_write = wake_write_bg;
                 run_wayland_watcher_loop(
                     wake_read_fd,
                     stop_bg,
@@ -242,7 +244,6 @@ impl ClipboardWatcher {
             Err(e) => {
                 unsafe {
                     libc::close(wake_read_fd);
-                    libc::close(wake_write_fd);
                 }
                 warn!(error = %e, "failed to spawn Wayland clipboard watcher thread");
                 return;
@@ -251,7 +252,7 @@ impl ClipboardWatcher {
 
         *guard = Some(WatcherControl {
             stop,
-            wake_write_fd,
+            wake_write,
             sync_queue,
             thread: Some(thread),
             done_rx,

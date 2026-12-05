@@ -80,8 +80,14 @@ impl CommodityPricer {
                     return Err(PricingError::Cancelled.into());
                 }
                 if let Ok(items) = fetch_res {
+                    // Take the match from the response itself: the TTL governs only snapshot
+                    // REUSE, so even `currency_ttl_secs = 0` still prices from a fresh fetch.
+                    let fetched = items
+                        .iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, q)| q.clone());
                     self.replace_category_snapshot(league, cat, items).await;
-                    if let Some(q) = self.fresh_quote_in_category(league, cat, &key).await {
+                    if let Some(q) = fetched {
                         quote = Some(q);
                         break;
                     }

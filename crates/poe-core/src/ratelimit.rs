@@ -9,6 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
+/// Upper bound for any server- or disk-supplied duration (`Retry-After`, window, penalty) so
+/// `Instant + Duration` can never overflow and panic while the bucket mutex is held. Clamping
+/// still backs off for a full day instead of retrying immediately.
+const MAX_SERVER_DURATION_SECS: u64 = 86_400;
+
 /// Cancellation handle tied to a monotonic generation watch channel.
 /// When the watch value moves away from `expected_gen`, waiting acquires cancel immediately.
 #[derive(Clone, Debug)]
@@ -303,7 +308,10 @@ impl DeadlinePersister {
                 if deadline_ms > now_ms {
                     let rem_ms = deadline_ms - now_ms;
                     active_ms.insert(bucket.clone(), deadline_ms);
-                    restored.insert(bucket, Duration::from_millis(rem_ms));
+                    restored.insert(
+                        bucket,
+                        Duration::from_millis(rem_ms.min(MAX_SERVER_DURATION_SECS * 1000)),
+                    );
                 }
             }
         }
@@ -741,10 +749,15 @@ pub fn parse_retry_after(header_val: &str, now: SystemTime) -> Option<Duration> 
         return None;
     }
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs.min(MAX_SERVER_DURATION_SECS)));
     }
     let target = parse_http_date(trimmed)?;
-    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+    Some(
+        target
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .min(Duration::from_secs(MAX_SERVER_DURATION_SECS)),
+    )
 }
 
 fn parse_http_date(s: &str) -> Option<SystemTime> {
@@ -958,10 +971,10 @@ pub fn parse_ggg_rate_limit_scoped(
             out.push(RateLimitRule {
                 scope,
                 max_hits,
-                period_secs,
-                penalty_secs,
+                period_secs: period_secs.min(MAX_SERVER_DURATION_SECS),
+                penalty_secs: penalty_secs.min(MAX_SERVER_DURATION_SECS),
                 current_hits,
-                active_penalty_secs,
+                active_penalty_secs: active_penalty_secs.min(MAX_SERVER_DURATION_SECS),
             });
         }
     }
@@ -1570,6 +1583,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absurd_retry_after_and_window_lengths_are_clamped_without_panicking() {
+        assert_eq!(
+            parse_retry_after("18446744073709551615", SystemTime::now()),
+            Some(Duration::from_secs(MAX_SERVER_DURATION_SECS))
+        );
+
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:18446744073709551615:18446744073709551615"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:18446744073709551615:18446744073709551615"),
+        );
+        rl.update_from_headers("trade2_huge", &h, 429);
+        let status = rl.status("trade2_huge");
+        assert!(status.throttled);
+        assert!(status.wait_secs <= MAX_SERVER_DURATION_SECS);
     }
 
     #[test]

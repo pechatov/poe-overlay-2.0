@@ -36,6 +36,11 @@ const UI_PONG: &str = "pong";
 const MAX_IPC_CLIENTS: usize = 32;
 const MAX_IPC_REQUEST_BYTES: u64 = 256 * 1024;
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that stops reading must not pin an IPC slot; responses are also size-capped.
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
+/// Upper bound for letting dispatched GGG requests settle on Quit/SIGTERM.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
@@ -274,6 +279,12 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         }
     }
 
+    // Refuse new GGG requests, then give already-dispatched ones a bounded chance to return so
+    // their `Retry-After`/quota headers are applied and persisted before the process exits.
+    state.rate_limiter.begin_shutdown();
+    if !state.rate_limiter.drain_in_flight(SHUTDOWN_DRAIN_TIMEOUT).await {
+        warn!("shutting down with GGG requests still in flight; their headers are lost");
+    }
     state.clipboard.disable().await;
     state.ui.shutdown().await;
     let _ = fs::remove_file(&ctl_path);
@@ -423,6 +434,20 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
     }
 }
 
+/// Clipboard read held under `capture_lock` that aborts as soon as the check is invalidated by
+/// `Hide` or a newer hotkey: dropping the read kills `wl-paste` (`kill_on_drop`), releases the
+/// lock for the next check, and never consumes a newer one-shot selection.
+async fn read_clipboard_unless_invalidated(
+    state: &DaemonState,
+    token: CheckToken,
+) -> Option<Result<String>> {
+    tokio::select! {
+        biased;
+        _ = state.gen_coord.invalidated(token) => None,
+        res = read_clipboard_text() => Some(res),
+    }
+}
+
 /// Read one newline-terminated request within `MAX_IPC_REQUEST_BYTES` and `IPC_READ_TIMEOUT`.
 /// `Ok(None)` means the client closed (or stalled) without sending a request.
 async fn read_bounded_request_line<R: tokio::io::AsyncRead + Unpin>(
@@ -446,11 +471,26 @@ async fn write_response(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     resp: &ClientResponse,
 ) -> Result<()> {
-    let mut out = serde_json::to_string(resp)?;
-    out.push('\n');
-    writer.write_all(out.as_bytes()).await?;
-    writer.shutdown().await?;
+    let out = encode_bounded_response(resp)?;
+    tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        writer.write_all(out.as_bytes()).await?;
+        writer.shutdown().await
+    })
+    .await
+    .context("IPC client stopped reading; dropping connection")??;
     Ok(())
+}
+
+/// Serialize one response line, replacing anything over `MAX_IPC_RESPONSE_BYTES`.
+fn encode_bounded_response(resp: &ClientResponse) -> Result<String> {
+    let mut out = serde_json::to_string(resp)?;
+    if out.len() >= MAX_IPC_RESPONSE_BYTES {
+        out = serde_json::to_string(&ClientResponse::Error {
+            message: format!("response exceeds {MAX_IPC_RESPONSE_BYTES} bytes"),
+        })?;
+    }
+    out.push('\n');
+    Ok(out)
 }
 
 async fn verify_focus_unchanged(expected_address: &str) -> Result<bool> {
@@ -520,11 +560,16 @@ async fn handle_price_check(
                 None
             };
 
-            let text = match read_clipboard_text().await {
-                Ok(t) => t,
-                Err(e) => {
+            let text = match read_clipboard_unless_invalidated(&state, check_token).await {
+                Some(Ok(t)) => t,
+                Some(Err(e)) => {
                     return ClientResponse::Error {
                         message: format!("clipboard read failed: {e}"),
+                    };
+                }
+                None => {
+                    return ClientResponse::Ok {
+                        message: Some("cancelled".into()),
                     };
                 }
             };
@@ -711,11 +756,16 @@ async fn handle_price_check(
                     (ev.text, Some(active_win), snapshot)
                 }
                 None if cfg.clipboard.fallback_to_existing_item => {
-                    let text = match read_clipboard_text().await {
-                        Ok(t) => t,
-                        Err(e) => {
+                    let text = match read_clipboard_unless_invalidated(&state, check_token).await {
+                        Some(Ok(t)) => t,
+                        Some(Err(e)) => {
                             return ClientResponse::Error {
                                 message: format!("clipboard read failed: {e}"),
+                            };
+                        }
+                        None => {
+                            return ClientResponse::Ok {
+                                message: Some("cancelled".into()),
                             };
                         }
                     };
@@ -800,7 +850,8 @@ async fn handle_price_check(
         .deliver_for_gen(req_gen, loading_cmd, loading_expires_at)
         .await;
 
-    let title_for_resp = item.display_title();
+    // Bounded: the title comes from client-supplied `raw_text`.
+    let title_for_resp: String = item.display_title().chars().take(120).collect();
 
     let st = state.clone();
     tokio::spawn(async move {
@@ -891,6 +942,9 @@ async fn resolve_placement(
 struct UiConn {
     id: u64,
     tx: mpsc::UnboundedSender<String>,
+    /// Set once the UI answered a heartbeat from its GTK main loop; a connected socket alone
+    /// does not prove the UI is healthy.
+    responsive: Arc<AtomicBool>,
 }
 
 struct ActiveOverlay {
@@ -1064,6 +1118,7 @@ impl UiSupervisor {
                         let conn_id = supervisor.conn_seq.fetch_add(1, Ordering::SeqCst);
                         info!(conn_id, "poe-overlay-ui connected");
                         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+                        let responsive = Arc::new(AtomicBool::new(false));
 
                         {
                             let mut st = supervisor.state.lock().await;
@@ -1090,6 +1145,7 @@ impl UiSupervisor {
                             st.conn = Some(UiConn {
                                 id: conn_id,
                                 tx: cmd_tx,
+                                responsive: responsive.clone(),
                             });
                         }
 
@@ -1146,6 +1202,7 @@ impl UiSupervisor {
                                         match read_res {
                                             Ok(Some(msg)) if msg.trim() == UI_PONG => {
                                                 last_pong = Instant::now();
+                                                responsive.store(true, Ordering::SeqCst);
                                             }
                                             Ok(Some(msg)) => debug!(conn_id, msg = %msg, "message from UI"),
                                             Ok(None) | Err(_) => break,
@@ -1184,8 +1241,12 @@ impl UiSupervisor {
                                 if let Some(child_id) = child_at_accept {
                                     sup_cleanup.stop_child_by_id(child_id, true).await;
                                 }
-                                if !sup_cleanup.shutting_down.load(Ordering::SeqCst) {
-                                    sup_cleanup.ensure_running().await;
+                                // Same bounded backoff as a crash, so a card that hangs GTK
+                                // every time cannot drive an endless respawn loop.
+                                if !sup_cleanup.shutting_down.load(Ordering::SeqCst)
+                                    && sup_cleanup.has_live_card().await
+                                {
+                                    sup_cleanup.schedule_backoff_retry();
                                 }
                             }
                         });
@@ -1211,13 +1272,11 @@ impl UiSupervisor {
             .is_some_and(|c| !c.tx.is_closed())
     }
 
+    /// Still the current connection AND confirmed responsive by a heartbeat reply.
     async fn is_conn_still_active(&self, conn_id: u64) -> bool {
-        self.state
-            .lock()
-            .await
-            .conn
-            .as_ref()
-            .is_some_and(|c| c.id == conn_id && !c.tx.is_closed())
+        self.state.lock().await.conn.as_ref().is_some_and(|c| {
+            c.id == conn_id && !c.tx.is_closed() && c.responsive.load(Ordering::SeqCst)
+        })
     }
 
     fn spawn_stability_reset(&self, conn_id: u64, stability_window: Duration) {
@@ -1537,6 +1596,20 @@ mod tests {
         assert!(err.contains("exceeds"), "{err}");
     }
 
+    #[test]
+    fn oversized_ipc_response_is_replaced_by_bounded_error() {
+        let huge = ClientResponse::Error {
+            message: "x".repeat(MAX_IPC_RESPONSE_BYTES * 2),
+        };
+        let line = encode_bounded_response(&huge).unwrap();
+        assert!(line.len() < 1024 && line.ends_with('\n') && line.contains("exceeds"));
+
+        let small = ClientResponse::Ok {
+            message: Some("checking Divine Orb".into()),
+        };
+        assert!(encode_bounded_response(&small).unwrap().contains("Divine Orb"));
+    }
+
     #[tokio::test]
     async fn ipc_request_reader_gives_up_on_stalled_client() {
         let (_client, server) = tokio::io::duplex(64);
@@ -1720,7 +1793,11 @@ mod tests {
         let (tx1, _rx1) = mpsc::unbounded_channel();
         {
             let mut st = sup.state.lock().await;
-            st.conn = Some(UiConn { id: 1, tx: tx1 });
+            st.conn = Some(UiConn {
+                id: 1,
+                tx: tx1,
+                responsive: Arc::new(AtomicBool::new(true)),
+            });
         }
         sup.spawn_stability_reset(1, Duration::from_millis(60));
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1739,10 +1816,33 @@ mod tests {
         let (tx2, _rx2) = mpsc::unbounded_channel();
         {
             let mut st = sup.state.lock().await;
-            st.conn = Some(UiConn { id: 2, tx: tx2 });
+            st.conn = Some(UiConn {
+                id: 2,
+                tx: tx2,
+                responsive: Arc::new(AtomicBool::new(true)),
+            });
         }
         sup.spawn_stability_reset(2, Duration::from_millis(50));
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(sup.connect_failures.load(Ordering::SeqCst), 0);
+
+        // Connection 3 stays connected but never answers a heartbeat (hung GTK): no reset.
+        sup.connect_failures.store(3, Ordering::SeqCst);
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        {
+            let mut st = sup.state.lock().await;
+            st.conn = Some(UiConn {
+                id: 3,
+                tx: tx3,
+                responsive: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        sup.spawn_stability_reset(3, Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sup.connect_failures.load(Ordering::SeqCst),
+            3,
+            "a connected but unresponsive UI must not reset the retry counter"
+        );
     }
 }

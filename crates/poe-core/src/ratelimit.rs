@@ -150,6 +150,8 @@ struct Registry {
     /// share any known policy's quota, so it runs exclusively: it starts only when no policy
     /// bucket has requests in flight, and every other reservation waits until it settles.
     probe_active: AtomicBool,
+    /// Set on daemon shutdown: no new reservations; already-dispatched requests may finish.
+    shutting_down: AtomicBool,
 }
 
 /// Poll interval for reservations waiting on an exclusive probe (or for policy requests to drain).
@@ -220,6 +222,42 @@ impl Registry {
             return false;
         }
         true
+    }
+
+    /// A dispatched probe whose policy stayed unknown (timeout, or a response without
+    /// `X-Rate-Limit-Policy`) may have used a slot of ANY known policy: count it as an unconfirmed
+    /// hit in every policy bucket (and persist newly exhausted windows) before the probe slot is
+    /// released.
+    fn charge_unattributed_probe(&self, persister: Option<&DeadlinePersister>) {
+        let policy_buckets: Vec<(String, Arc<Bucket>)> = {
+            let guard = self.buckets.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .map(|(k, b)| (k.clone(), b.clone()))
+                .collect()
+        };
+        let now = Instant::now();
+        for (key, bucket) in policy_buckets {
+            let mut deadlines = Vec::new();
+            {
+                let mut st = bucket.state.lock().unwrap();
+                for tracked in &mut st.rules {
+                    tracked.unconfirmed_expiries.retain(|&exp| exp > now);
+                    tracked
+                        .unconfirmed_expiries
+                        .push(now + Duration::from_secs(tracked.rule.period_secs));
+                    if let Some(d) = exhausted_rule_deadline(tracked, now) {
+                        deadlines.push(d);
+                    }
+                }
+            }
+            if let Some(p) = persister {
+                for (scope_key, rem) in deadlines {
+                    p.record_deadline(&key, &scope_key, rem);
+                }
+            }
+        }
     }
 
     fn end_probe(&self) {
@@ -510,6 +548,10 @@ impl RateLimitPermit {
             status_code,
         );
         if self.probe {
+            if self.dispatched && header_policy(headers).is_none() {
+                self.registry
+                    .charge_unattributed_probe(self.persister.as_deref());
+            }
             self.registry.end_probe();
         }
         self.settled = true;
@@ -594,6 +636,10 @@ impl Drop for RateLimitPermit {
             }
             propagate_unconfirmed(&self.registry, &self.bucket_name, unconfirmed_policy);
             if self.probe {
+                if self.dispatched {
+                    self.registry
+                        .charge_unattributed_probe(self.persister.as_deref());
+                }
                 self.registry.end_probe();
             }
             self.released.notify_waiters();
@@ -870,7 +916,7 @@ impl RateLimiter {
             };
 
             loop {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || self.registry.shutting_down.load(Ordering::SeqCst) {
                     return None;
                 }
                 let mut reserved_probe = false;
@@ -942,6 +988,37 @@ impl RateLimiter {
                     }
                 }
             }
+        }
+    }
+
+    /// Stop issuing permits (pending and future acquires return `None`) ahead of shutdown.
+    pub fn begin_shutdown(&self) {
+        self.registry.shutting_down.store(true, Ordering::SeqCst);
+        let buckets: Vec<Arc<Bucket>> =
+            self.registry.buckets.lock().unwrap().values().cloned().collect();
+        for b in buckets {
+            b.released.notify_waiters();
+        }
+    }
+
+    /// Wait up to `timeout` for every reserved request to settle, so `Retry-After`/quota headers
+    /// of requests GGG already counted are applied and persisted before the process exits.
+    /// Returns whether all requests settled in time.
+    pub async fn drain_in_flight(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let busy = {
+                let buckets: Vec<Arc<Bucket>> =
+                    self.registry.buckets.lock().unwrap().values().cloned().collect();
+                buckets.iter().any(|b| b.state.lock().unwrap().in_flight > 0)
+            };
+            if !busy {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -2285,6 +2362,59 @@ mod tests {
             .await
             .expect("known route proceeds once the probe settled")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_blocks_new_permits_and_drains_dispatched_requests() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut permit = rl.acquire("trade2_search").await;
+        assert!(permit.mark_dispatched());
+        rl.begin_shutdown();
+        assert!(
+            rl.acquire_cancellable("trade2_fetch", &RequestCancel::never())
+                .await
+                .is_none()
+        );
+        assert!(!rl.drain_in_flight(Duration::from_millis(50)).await);
+
+        let drainer = {
+            let rl = rl.clone();
+            tokio::spawn(async move { rl.drain_in_flight(Duration::from_secs(2)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        permit.finish_with_headers(&HeaderMap::new(), 200);
+        assert!(drainer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_is_charged_to_every_known_policy() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        rl.update_from_headers("route_known", &h, 200);
+
+        {
+            let mut probe = rl.acquire("route_new").await;
+            assert!(probe.mark_dispatched());
+            // Dropped without headers: a timeout after GGG may have counted it.
+        }
+
+        let next = tokio::time::timeout(Duration::from_millis(150), rl.acquire("route_known")).await;
+        assert!(
+            next.is_err(),
+            "1/2 used + the unattributed probe hit must exhaust the shared quota"
+        );
     }
 
     #[tokio::test]

@@ -322,7 +322,8 @@ impl ClipboardWatcher {
         let mut rx = self.rx.clone();
         {
             let cur = rx.borrow_and_update().clone();
-            match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms) {
+            let latest = self.assigned_seq.load(Ordering::SeqCst);
+            match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms, latest) {
                 WaitStep::Abort => return None,
                 WaitStep::Accept => return Some(cur.event),
                 WaitStep::Skip => {}
@@ -334,7 +335,8 @@ impl ClipboardWatcher {
                     return None;
                 }
                 let cur = rx.borrow().clone();
-                match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms) {
+                let latest = self.assigned_seq.load(Ordering::SeqCst);
+                match classify_wait_state(&cur, expected_epoch, since_seq, min_triggered_mono_ms, latest) {
                     WaitStep::Abort => return None,
                     WaitStep::Accept => return Some(cur.event),
                     WaitStep::Skip => {}
@@ -352,16 +354,21 @@ enum WaitStep {
     Skip,
 }
 
+/// `latest_assigned` is the newest selection number already handed out: when it is ahead of the
+/// published event, a fresher payload is still being read, so the published one is stale and the
+/// wait continues (within the caller's timeout) instead of returning it.
 fn classify_wait_state(
     cur: &WatcherState,
     expected_epoch: u64,
     since_seq: u64,
     min_triggered_mono_ms: u64,
+    latest_assigned: u64,
 ) -> WaitStep {
     if !cur.ready || cur.epoch != expected_epoch {
         return WaitStep::Abort;
     }
     if cur.event.seq > since_seq
+        && cur.event.seq == latest_assigned
         && cur.event.epoch == expected_epoch
         && cur.event.triggered_mono_ms >= min_triggered_mono_ms
         && !cur.event.text.trim().is_empty()
@@ -1374,6 +1381,34 @@ mod tests {
         assert_eq!(write_flags & libc::O_NONBLOCK, 0, "the source's write end must block");
         let cloexec = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(cloexec & libc::FD_CLOEXEC, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_skips_published_event_while_a_newer_one_is_still_being_read() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(1, 10, 1000, "old item");
+        let (epoch, seq_before) = watcher.ready_checkpoint().unwrap();
+
+        // Event A (seq 11) is published, but event B (seq 12) was already assigned and its
+        // payload is still being read.
+        watcher.set_ready_for_test(epoch, seq_before + 1, 2001, "item A");
+        watcher.assigned_seq.store(seq_before + 2, Ordering::SeqCst);
+
+        let waiter = {
+            let watcher = watcher.clone();
+            tokio::spawn(async move {
+                watcher
+                    .wait_for_fresh_event(epoch, seq_before, 2000, Duration::from_millis(500))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "stale A must not be returned while B is in flight");
+
+        watcher.set_ready_for_test(epoch, seq_before + 2, 2003, "item B");
+        let ev = waiter.await.unwrap().expect("B is captured once its payload is published");
+        assert_eq!(ev.text, "item B");
+        assert_eq!(watcher.ready_checkpoint(), Some((ev.epoch, ev.seq)));
     }
 
     #[test]

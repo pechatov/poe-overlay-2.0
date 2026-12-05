@@ -265,6 +265,41 @@ impl Registry {
         }
     }
 
+    /// Crash protection for a probe: while it is dispatched, persist for EVERY known policy the
+    /// deadline it would reach if the probe used one of its slots (`active`), and clear those
+    /// provisional entries once the probe settled and was attributed or charged (`!active`).
+    fn sync_probe_deadlines(&self, persister: &DeadlinePersister, active: bool) {
+        let policy_buckets: Vec<(String, Arc<Bucket>)> = {
+            let guard = self.buckets.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .map(|(k, b)| (k.clone(), b.clone()))
+                .collect()
+        };
+        let now = Instant::now();
+        for (key, bucket) in policy_buckets {
+            let st = bucket.state.lock().unwrap();
+            for tracked in &st.rules {
+                let rem = active
+                    .then(|| {
+                        let mut projected = tracked.clone();
+                        let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                        projected
+                            .unconfirmed_expiries
+                            .extend(std::iter::repeat_n(exp, st.in_flight as usize + 1));
+                        exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
+                    })
+                    .flatten();
+                persister.replace_deadline(
+                    &key,
+                    &format!("{}_probe_inflight", rule_scope_key(&tracked.rule)),
+                    rem,
+                );
+            }
+        }
+    }
+
     fn end_probe(&self) {
         self.probe_active.store(false, Ordering::SeqCst);
         let buckets: Vec<Arc<Bucket>> = self.buckets.lock().unwrap().values().cloned().collect();
@@ -412,6 +447,7 @@ fn propagate_response(
     registry: &Registry,
     persister: Option<&DeadlinePersister>,
     origin: &str,
+    already_applied: Option<&str>,
     headers: &HeaderMap,
     status_code: u16,
 ) {
@@ -428,6 +464,9 @@ fn propagate_response(
         }
     }
     for (name, bucket) in registry.siblings(origin) {
+        if already_applied == Some(name.as_str()) {
+            continue;
+        }
         let deadlines = {
             let mut st = bucket.state.lock().unwrap();
             if policy.is_some() && st.policy == policy {
@@ -461,13 +500,39 @@ fn after_response(
     key: &str,
     headers: &HeaderMap,
     status_code: u16,
+    was_dispatched: bool,
 ) {
+    let mut applied_policy_key = None;
     if key == route
         && let Some(policy) = header_policy(headers)
     {
         registry.alias_route(route, &policy, persister);
+        // This response answers a request on a route that was not yet charged to the policy
+        // bucket. Apply it there AS a dispatched response, so windows the response omits get
+        // exactly one unconfirmed hit; the generic propagation then skips this bucket.
+        let policy_key = format!("{POLICY_KEY_PREFIX}{policy}");
+        let bucket = registry.bucket_by_key(&policy_key);
+        let deadlines = {
+            let mut st = bucket.state.lock().unwrap();
+            st.policy = Some(policy.clone());
+            apply_headers_to_state(&mut st, headers, status_code, was_dispatched)
+        };
+        if let Some(p) = persister {
+            for (scope_key, rem) in deadlines {
+                p.record_deadline(&policy_key, &scope_key, rem);
+            }
+        }
+        bucket.released.notify_waiters();
+        applied_policy_key = Some(policy_key);
     }
-    propagate_response(registry, persister, key, headers, status_code);
+    propagate_response(
+        registry,
+        persister,
+        key,
+        applied_policy_key.as_deref(),
+        headers,
+        status_code,
+    );
 }
 
 /// A dispatched request that never got headers may have been counted against its policy: add the
@@ -527,6 +592,11 @@ impl RateLimitPermit {
         {
             return false;
         }
+        if self.probe
+            && let Some(persister) = self.persister.as_ref()
+        {
+            self.registry.sync_probe_deadlines(persister, true);
+        }
         self.dispatched = true;
         true
     }
@@ -553,11 +623,15 @@ impl RateLimitPermit {
             &self.bucket_name,
             headers,
             status_code,
+            self.dispatched,
         );
         if self.probe {
             if self.dispatched && header_policy(headers).is_none() {
                 self.registry
                     .charge_unattributed_probe(self.persister.as_deref());
+            }
+            if let Some(persister) = self.persister.as_ref() {
+                self.registry.sync_probe_deadlines(persister, false);
             }
             self.registry.end_probe();
         }
@@ -646,6 +720,9 @@ impl Drop for RateLimitPermit {
                 if self.dispatched {
                     self.registry
                         .charge_unattributed_probe(self.persister.as_deref());
+                }
+                if let Some(persister) = self.persister.as_ref() {
+                    self.registry.sync_probe_deadlines(persister, false);
                 }
                 self.registry.end_probe();
             }
@@ -1076,6 +1153,7 @@ impl RateLimiter {
             &key,
             headers,
             status_code,
+            false,
         );
     }
 
@@ -2467,6 +2545,69 @@ mod tests {
         let restarted = RateLimiter::load(dir.clone());
         let status = restarted.status("trade2_search");
         assert!(status.throttled && status.wait_secs > 50, "{status:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn shared_policy_headers(limit: &'static str, state: &'static str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static(limit),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static(state),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn probe_response_omitting_a_known_policy_window_still_counts_there() {
+        let rl = RateLimiter::new();
+        rl.update_from_headers(
+            "route_known",
+            &shared_policy_headers("2:60:60,10:300:60", "1:60:0,0:300:0"),
+            200,
+        );
+
+        let mut probe = rl.acquire("route_new").await;
+        assert!(probe.mark_dispatched());
+        // Same policy, but the 60s window's counters are missing from this response.
+        probe.finish_with_headers(&shared_policy_headers("10:300:60", "1:300:0"), 200);
+
+        let next = tokio::time::timeout(Duration::from_millis(150), rl.acquire("route_known")).await;
+        assert!(
+            next.is_err(),
+            "1/2 observed + the probe's unconfirmed hit in the omitted window must exhaust it"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_during_probe_keeps_known_policy_exhausted_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-probe-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let rl = RateLimiter::load(dir.clone());
+            rl.update_from_headers("route_known", &shared_policy_headers("2:60:60", "1:60:0"), 200);
+            let mut probe = rl.acquire("route_new").await;
+            assert!(probe.mark_dispatched());
+            // Crash before the probe's response.
+            std::mem::forget(probe);
+        }
+        let restarted = RateLimiter::load(dir.clone());
+        let status = restarted.status("route_known");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "the probe may have taken the last shared slot: {status:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

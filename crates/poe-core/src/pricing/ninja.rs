@@ -334,28 +334,21 @@ fn is_permanent_or_non_trade_softcore(name: &str) -> bool {
     lower == "standard"
         || lower.starts_with("standard ")
         || lower.contains("hardcore")
+        || lower.starts_with("hc ")
         || lower.contains("ssf")
         || lower.contains("ruthless")
 }
 
+/// Only a public, softcore, temporary trade league qualifies. With none listed, return `None` so
+/// the realm-checked trade2 discovery decides instead of guessing SSF/Hardcore/private/Standard.
 fn select_active_softcore_league(leagues: &[PoeNinjaLeague]) -> Option<String> {
+    let trade_league =
+        |l: &&PoeNinjaLeague| !l.hardcore && !l.is_private && !is_permanent_or_non_trade_softcore(&l.name);
     leagues
         .iter()
-        .find(|l| {
-            l.indexed && !l.hardcore && !l.is_private && !is_permanent_or_non_trade_softcore(&l.name)
-        })
-        .or_else(|| {
-            leagues
-                .iter()
-                .find(|l| !l.hardcore && !l.is_private && !is_permanent_or_non_trade_softcore(&l.name))
-        })
-        .or_else(|| {
-            leagues
-                .iter()
-                .find(|l| l.indexed && !l.hardcore && !l.is_private)
-        })
-        .or_else(|| leagues.iter().find(|l| !l.hardcore && !l.is_private))
-        .or_else(|| leagues.first())
+        .filter(trade_league)
+        .find(|l| l.indexed)
+        .or_else(|| leagues.iter().find(trade_league))
         .map(|l| l.name.clone())
 }
 
@@ -369,7 +362,7 @@ pub async fn discover_active_league_ninja(http: &Client) -> Result<String> {
     let body: PoeNinjaIndexState = resp.json().await?;
     match select_active_softcore_league(&body.economy_leagues) {
         Some(name) => Ok(name),
-        None => anyhow::bail!("no economyLeagues returned by poe.ninja"),
+        None => anyhow::bail!("poe.ninja listed no public softcore temporary trade league"),
     }
 }
 
@@ -666,6 +659,23 @@ mod tests {
             select_active_softcore_league(&leagues).as_deref(),
             Some("Runes of Aldur")
         );
+    }
+
+    #[test]
+    fn league_selection_never_falls_back_to_ssf_hardcore_private_or_standard() {
+        let league = |name: &str, hardcore: bool, is_private: bool| PoeNinjaLeague {
+            name: name.into(),
+            hardcore,
+            indexed: true,
+            is_private,
+        };
+        let no_trade_league = vec![
+            league("Standard", false, false),
+            league("SSF Runes of Aldur", false, false),
+            league("HC Runes of Aldur", true, false),
+            league("My Private League (PL123)", false, true),
+        ];
+        assert_eq!(select_active_softcore_league(&no_trade_league), None);
     }
 
     #[tokio::test]

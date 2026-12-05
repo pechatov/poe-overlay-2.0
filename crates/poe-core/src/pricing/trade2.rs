@@ -617,19 +617,25 @@ async fn send_detached(
 }
 
 fn select_trade2_league(leagues: &[TradeLeagueEntry], realm: &str) -> Result<String> {
+    // Only softcore trade leagues of this realm qualify; prefer a temporary one and fall back to
+    // softcore Standard, never to SSF/Hardcore/Ruthless.
+    let softcore_trade = |l: &&TradeLeagueEntry| {
+        let lower = l.id.trim().to_ascii_lowercase();
+        l.realm.as_deref().unwrap_or("poe2") == realm
+            && !lower.contains("hardcore")
+            && !lower.starts_with("hc ")
+            && !lower.contains("ssf")
+            && !lower.contains("ruthless")
+    };
     let candidate = leagues
         .iter()
-        .find(|l| {
-            l.realm.as_deref().unwrap_or("poe2") == realm
-                && !l.id.eq_ignore_ascii_case("Standard")
-                && !l.id.to_ascii_lowercase().contains("hardcore")
-                && !l.id.to_ascii_lowercase().contains("ssf")
-                && !l.id.to_ascii_lowercase().contains("ruthless")
-        })
+        .filter(softcore_trade)
+        .find(|l| !l.id.eq_ignore_ascii_case("Standard"))
         .or_else(|| {
             leagues
                 .iter()
-                .find(|l| l.realm.as_deref().unwrap_or("poe2") == realm)
+                .filter(softcore_trade)
+                .find(|l| l.id.eq_ignore_ascii_case("Standard"))
         });
 
     match candidate {
@@ -1957,6 +1963,18 @@ Item Level: 82
             select_trade2_league(&poe2_leagues, "poe2").unwrap(),
             "Runes of Aldur"
         );
+
+        let entry = |id: &str| TradeLeagueEntry {
+            id: id.into(),
+            realm: Some("poe2".into()),
+        };
+        let only_non_trade = vec![entry("HC Runes of Aldur"), entry("SSF Runes of Aldur"), entry("Hardcore")];
+        assert!(
+            select_trade2_league(&only_non_trade, "poe2").is_err(),
+            "must error instead of pricing on an SSF/Hardcore market"
+        );
+        let standard_fallback = vec![entry("Hardcore"), entry("Standard")];
+        assert_eq!(select_trade2_league(&standard_fallback, "poe2").unwrap(), "Standard");
     }
 
     #[test]

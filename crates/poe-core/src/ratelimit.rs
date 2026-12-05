@@ -240,17 +240,15 @@ fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| parse_retry_after(s, SystemTime::now()));
-    if let Some(d) = retry {
-        return (!d.is_zero()).then_some(d);
-    }
-    // Without `Retry-After`, honor the longest active penalty from `*-State` (its policy is not
-    // known for certain, so it pauses the whole API) and never less than 10s for a bare 429.
+    // The API-wide pause is the longest of `Retry-After` and every active `*-State` penalty (their
+    // policy is not known for certain); a bare 429 with neither still pauses at least 10s.
+    let retry = retry.filter(|d| !d.is_zero());
     let penalty = state_header_penalties(headers)
         .into_iter()
         .map(|(_, d)| d)
         .max();
-    let bare_429 = (status_code == 429).then(|| Duration::from_secs(10));
-    penalty.max(bare_429)
+    let bare_429 = (status_code == 429 && retry.is_none()).then(|| Duration::from_secs(10));
+    retry.max(penalty).max(bare_429)
 }
 
 /// Active penalties from `X-Rate-Limit-{Ip,Account}-State` (`hits:period:active_penalty`), parsed
@@ -2099,6 +2097,26 @@ mod tests {
         assert!(
             status.throttled,
             "the earlier 1/2 observation plus the headerless hit must exhaust the policy bucket: {status:?}"
+        );
+    }
+
+    #[test]
+    fn longer_state_penalty_wins_over_shorter_retry_after_on_other_routes() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("10"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-account-state"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        rl.update_from_headers("trade2_search", &h, 429);
+        let other = rl.status("trade2_fetch");
+        assert!(
+            other.throttled && other.wait_secs > 50,
+            "another route must stay paused for the 60s penalty, not the 10s Retry-After: {other:?}"
         );
     }
 

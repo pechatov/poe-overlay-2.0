@@ -1073,9 +1073,24 @@ impl UiSupervisor {
                                 tokio::select! {
                                     maybe_cmd = cmd_rx.recv() => {
                                         let Some(line) = maybe_cmd else { break };
-                                        if let Err(e) = writer.write_all(line.as_bytes()).await {
-                                            warn!(conn_id, error = %e, "failed writing to poe-overlay-ui");
-                                            break;
+                                        // Bounded so a hung UI with a full socket buffer cannot
+                                        // stall this task, which is also the heartbeat watchdog.
+                                        let write = tokio::time::timeout(
+                                            UI_HEARTBEAT_INTERVAL,
+                                            writer.write_all(line.as_bytes()),
+                                        )
+                                        .await;
+                                        match write {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                warn!(conn_id, error = %e, "failed writing to poe-overlay-ui");
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                warn!(conn_id, "write to poe-overlay-ui timed out; restarting UI");
+                                                unresponsive = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     read_res = read_lines.next_line() => {

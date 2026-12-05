@@ -756,8 +756,14 @@ fn short_currency(cur: &str) -> &str {
 
 fn format_num(v: f64) -> String {
     if v > 0.0 && v < 1.0 {
+        // A positive price must never render as "0": keep two significant digits below 0.01
+        // (0.00003 -> "0.00003"), and mark anything below the precision floor explicitly.
+        if v < 1e-6 {
+            return "<0.000001".to_string();
+        }
         let formatted = if v < 0.01 {
-            format!("{v:.4}")
+            let decimals = ((-v.log10()).ceil() as usize + 1).min(7);
+            format!("{v:.decimals$}")
         } else {
             format!("{v:.2}")
         };
@@ -791,6 +797,9 @@ mod tests {
     fn format_num_preserves_small_positive_fractions() {
         assert_eq!(format_num(0.03), "0.03");
         assert_eq!(format_num(0.005), "0.005");
+        assert_eq!(format_num(0.00003), "0.00003");
+        assert_eq!(format_num(0.000034), "0.000034");
+        assert_eq!(format_num(0.0000001), "<0.000001");
         assert_eq!(format_num(0.5), "0.5");
         assert_eq!(format_num(1.0), "1");
         assert_eq!(format_num(3.5), "3.50");

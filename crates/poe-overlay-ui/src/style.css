@@ -1,0 +1,152 @@
+window.poe-overlay-window {
+    background-color: transparent;
+}
+
+.poe-card {
+    background-color: rgba(16, 17, 22, 0.94);
+    border: 1px solid rgba(168, 146, 102, 0.55);
+    border-radius: 6px;
+    padding: 10px 12px;
+    color: #e6e4dc;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 13px;
+}
+
+.poe-card.poe-compact {
+    padding: 6px 8px;
+    font-size: 11px;
+}
+
+.poe-card.poe-compact .poe-title {
+    font-size: 13px;
+}
+
+.poe-card.poe-compact .poe-price-main {
+    font-size: 16px;
+}
+
+.poe-card.poe-compact .poe-sep {
+    margin-top: 3px;
+    margin-bottom: 3px;
+}
+
+.poe-card.rarity-unique {
+    border-color: rgba(175, 96, 37, 0.85);
+}
+
+.poe-card.rarity-rare {
+    border-color: rgba(214, 186, 92, 0.80);
+}
+
+.poe-card.rarity-magic {
+    border-color: rgba(120, 140, 235, 0.80);
+}
+
+.poe-card.rarity-currency {
+    border-color: rgba(170, 158, 130, 0.80);
+}
+
+.poe-card.rarity-gem {
+    border-color: rgba(27, 162, 155, 0.80);
+}
+
+.poe-card.state-error {
+    border-color: rgba(217, 83, 79, 0.85);
+}
+
+.poe-title {
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.poe-title.rarity-unique { color: #e08244; }
+.poe-title.rarity-rare { color: #f6e07a; }
+.poe-title.rarity-magic { color: #9ab2ff; }
+.poe-title.rarity-currency { color: #d6c8a8; }
+.poe-title.rarity-gem { color: #4bd1c8; }
+.poe-title.rarity-normal { color: #e6e4dc; }
+
+.poe-subtitle {
+    font-size: 12px;
+    color: #a4a8b5;
+}
+
+.poe-meta {
+    font-size: 11px;
+    color: #8f96a6;
+}
+
+.poe-corrupted {
+    color: #e05252;
+    font-weight: 700;
+}
+
+.poe-sep {
+    background-color: rgba(255, 255, 255, 0.10);
+    min-height: 1px;
+    margin-top: 6px;
+    margin-bottom: 6px;
+}
+
+.poe-price-main {
+    font-size: 19px;
+    font-weight: 700;
+    color: #f3d27a;
+}
+
+.poe-price-sub {
+    font-size: 12px;
+    color: #b7bcc9;
+}
+
+.poe-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 3px;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #cfd4e0;
+}
+
+.poe-badge-cached {
+    background-color: rgba(75, 209, 200, 0.16);
+    color: #7ee3dc;
+}
+
+.poe-listing-row {
+    font-size: 12px;
+    color: #cfd4e0;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+}
+
+.poe-mod-line {
+    font-size: 12px;
+    color: #9cb4f5;
+}
+
+.poe-mod-implicit {
+    color: #c8d4f8;
+}
+
+.poe-mod-rune {
+    color: #7fd4c9;
+}
+
+.poe-mod-fractured {
+    color: #c7a96f;
+}
+
+.poe-footer {
+    font-size: 10px;
+    color: #7b8294;
+}
+
+.poe-loading {
+    font-size: 13px;
+    color: #b7bcc9;
+}
+
+.poe-error-text {
+    font-size: 12px;
+    color: #f08a86;
+}

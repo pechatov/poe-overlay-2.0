@@ -248,6 +248,25 @@ impl ClipboardWatcher {
         Some((guard, seq_before_dispatch))
     }
 
+    /// Synchronously advance the armed capture window's minimum sequence boundary to the latest
+    /// `assigned_seq` already observed by the Wayland subscriber thread (zero `.await`, zero
+    /// compositor roundtrip).
+    ///
+    /// Called right after the final post-arm focus verification and immediately before
+    /// `sendshortcut`, so any unrelated selection that arrived during that focus check is excluded
+    /// from `wait_for_fresh_event`. Returns `None` if the subscriber reconnected or the arm was
+    /// superseded.
+    pub fn advance_arm_min_seq(&self, guard: &CaptureArmGuard) -> Option<u64> {
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let (armed_id, armed_epoch, min_seq) = g.armed?;
+        if armed_id != guard.arm_id || armed_epoch != g.epoch {
+            return None;
+        }
+        let next_seq = g.assigned_seq.max(min_seq);
+        g.armed = Some((armed_id, armed_epoch, next_seq));
+        Some(next_seq)
+    }
+
     /// Start the native Wayland clipboard subscriber and wait briefly for its initial
     /// `wl_display::sync` handshake to complete.
     pub async fn enable(&self) {
@@ -699,18 +718,7 @@ fn run_wayland_session_at(
                     let _ = req.reply.send(None);
                     continue;
                 }
-                // Clear any prior armed window, drain EVERY byte already sitting in the kernel
-                // Wayland socket receive buffer (`MSG_DONTWAIT`, zero compositor roundtrip), and
-                // process all complete pre-arm messages unarmed BEFORE opening the new arm window.
-                gate.lock().unwrap_or_else(|e| e.into_inner()).armed = None;
-                drain_socket_nonblocking(sock_fd, &mut read_buf)?;
-                if stop.load(Ordering::SeqCst)
-                    || gate.lock().unwrap_or_else(|e| e.into_inner()).epoch != epoch
-                {
-                    let _ = req.reply.send(None);
-                    return Ok(());
-                }
-                process_buffered_wayland_messages(
+                let seq_opt = arm_after_draining_socket(
                     sock_fd,
                     &mut stream,
                     &mut read_buf,
@@ -720,20 +728,20 @@ fn run_wayland_session_at(
                     &mut ready,
                     &mut has_partial,
                     &mut partial_origin_arm_id,
-                    None,
                     epoch,
+                    req.arm_id,
                     &dc_iface,
+                    stop,
                     state_tx,
                     gate,
                     latest_text_offer,
+                    active_arm_id,
                 )?;
-                let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
-                if g.epoch == epoch && active_arm_id.load(Ordering::SeqCst) == req.arm_id {
-                    let seq_before_dispatch = g.assigned_seq;
-                    g.armed = Some((req.arm_id, epoch, seq_before_dispatch));
-                    let _ = req.reply.send(Some(seq_before_dispatch));
-                } else {
-                    let _ = req.reply.send(None);
+                let _ = req.reply.send(seq_opt);
+                if stop.load(Ordering::SeqCst)
+                    || gate.lock().unwrap_or_else(|e| e.into_inner()).epoch != epoch
+                {
+                    return Ok(());
                 }
             }
         }
@@ -807,6 +815,122 @@ fn run_wayland_session_at(
             latest_text_offer,
         )?;
     }
+}
+
+/// Clear any prior armed window, then repeatedly drain EVERY byte already sitting in the kernel
+/// Wayland socket receive buffer (`MSG_DONTWAIT`, zero compositor roundtrip) and process all
+/// complete pre-arm messages unarmed until a fresh `recv(MSG_DONTWAIT)` immediately returns
+/// `WouldBlock` with 0 bytes read. Only then open `g.armed` and return `Some(seq_before_dispatch)`.
+///
+/// Returns `Ok(None)` without arming if the drain cap/round/time budget is exhausted or the arm
+/// request is superseded/stopped.
+#[allow(clippy::too_many_arguments)]
+fn arm_after_draining_socket(
+    sock_fd: RawFd,
+    stream: &mut UnixStream,
+    read_buf: &mut Vec<u8>,
+    offers: &mut HashMap<u32, Vec<String>>,
+    pending_syncs: &mut HashMap<u32, (SyncReply, Instant)>,
+    free_client_ids: &mut Vec<u32>,
+    ready: &mut bool,
+    has_partial: &mut bool,
+    partial_origin_arm_id: &mut Option<u64>,
+    epoch: u64,
+    arm_id: u64,
+    dc_iface: &str,
+    stop: &AtomicBool,
+    state_tx: &Arc<watch::Sender<WatcherState>>,
+    gate: &Arc<StdMutex<CaptureGate>>,
+    latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
+    active_arm_id: &AtomicU64,
+) -> Result<Option<u64>> {
+    const MAX_ARM_DRAIN_ROUNDS: usize = 16;
+    const MAX_ARM_DRAIN_DURATION: Duration = Duration::from_millis(40);
+    gate.lock().unwrap_or_else(|e| e.into_inner()).armed = None;
+    let drain_deadline = Instant::now() + MAX_ARM_DRAIN_DURATION;
+
+    for _round in 0..MAX_ARM_DRAIN_ROUNDS {
+        if Instant::now() >= drain_deadline {
+            return Ok(None);
+        }
+        let outcome = drain_socket_nonblocking(sock_fd, read_buf)?;
+        if stop.load(Ordering::SeqCst)
+            || gate.lock().unwrap_or_else(|e| e.into_inner()).epoch != epoch
+        {
+            return Ok(None);
+        }
+        if outcome.hit_cap {
+            process_buffered_wayland_messages(
+                sock_fd,
+                stream,
+                read_buf,
+                offers,
+                pending_syncs,
+                free_client_ids,
+                ready,
+                has_partial,
+                partial_origin_arm_id,
+                None,
+                epoch,
+                dc_iface,
+                state_tx,
+                gate,
+                latest_text_offer,
+            )?;
+            return Ok(None);
+        }
+        if outcome.read_any {
+            process_buffered_wayland_messages(
+                sock_fd,
+                stream,
+                read_buf,
+                offers,
+                pending_syncs,
+                free_client_ids,
+                ready,
+                has_partial,
+                partial_origin_arm_id,
+                None,
+                epoch,
+                dc_iface,
+                state_tx,
+                gate,
+                latest_text_offer,
+            )?;
+            continue;
+        }
+        if !read_buf.is_empty() {
+            let before_len = read_buf.len();
+            process_buffered_wayland_messages(
+                sock_fd,
+                stream,
+                read_buf,
+                offers,
+                pending_syncs,
+                free_client_ids,
+                ready,
+                has_partial,
+                partial_origin_arm_id,
+                None,
+                epoch,
+                dc_iface,
+                state_tx,
+                gate,
+                latest_text_offer,
+            )?;
+            if read_buf.len() < before_len {
+                continue;
+            }
+        }
+        let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if g.epoch == epoch && active_arm_id.load(Ordering::SeqCst) == arm_id {
+            let seq_before_dispatch = g.assigned_seq;
+            g.armed = Some((arm_id, epoch, seq_before_dispatch));
+            return Ok(Some(seq_before_dispatch));
+        }
+        return Ok(None);
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1328,11 +1452,21 @@ fn poll_readable_pair(
     }
 }
 
-fn drain_socket_nonblocking(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
+struct DrainOutcome {
+    read_any: bool,
+    hit_cap: bool,
+}
+
+fn drain_socket_nonblocking(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<DrainOutcome> {
     const MAX_DRAIN_BYTES: usize = 1024 * 1024;
     let mut chunk = [0u8; 4096];
     let mut total = 0usize;
-    while total < MAX_DRAIN_BYTES {
+    let mut hit_cap = false;
+    loop {
+        if total >= MAX_DRAIN_BYTES {
+            hit_cap = true;
+            break;
+        }
         let n = unsafe {
             libc::recv(
                 sock_fd,
@@ -1357,7 +1491,10 @@ fn drain_socket_nonblocking(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
             _ => return Err(err.into()),
         }
     }
-    Ok(())
+    Ok(DrainOutcome {
+        read_any: total > 0,
+        hit_cap,
+    })
 }
 
 fn recv_into_buf(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
@@ -2486,5 +2623,138 @@ mod tests {
             vec![(old_offer, 1), (new_offer, 0), (new_offer, 1)],
             "split pre-arm old_offer must ONLY be destroyed (opcode 1), while post-arm new_offer must be received (opcode 0) then destroyed (opcode 1)"
         );
+    }
+
+    #[test]
+    fn arm_after_draining_socket_redrains_offers_and_aborts_on_drain_cap() {
+        use std::io::Read;
+        let (mut client_stream, mut srv_stream) = UnixStream::pair().unwrap();
+        let sock_fd = client_stream.as_raw_fd();
+        let mut read_buf = Vec::new();
+        let mut offers = HashMap::new();
+        let mut pending_syncs = HashMap::new();
+        let mut free_client_ids = Vec::new();
+        let mut ready = true;
+        let mut has_partial = false;
+        let mut partial_origin_arm_id = None;
+        let stop = AtomicBool::new(false);
+        let (tx, _rx) = watch::channel(WatcherState::default());
+        let state_tx = Arc::new(tx);
+        let gate = Arc::new(StdMutex::new(CaptureGate {
+            epoch: 1,
+            assigned_seq: 0,
+            armed: None,
+        }));
+        let latest_text_offer = Arc::new(StdMutex::new(None));
+        let active_arm_id = AtomicU64::new(77);
+
+        let offer_1: u32 = 0xFF00_0001;
+        let offer_2: u32 = 0xFF00_0002;
+        let mut mime_payload = Vec::new();
+        encode_wl_str(&mut mime_payload, "text/plain;charset=utf-8");
+
+        // Pre-fill `read_buf` with `offer_1` AND write `offer_2` into the kernel socket so
+        // `arm_after_draining_socket` must drain + process BOTH unarmed and only arm after a
+        // subsequent `recv(MSG_DONTWAIT)` immediately sees `WouldBlock`.
+        read_buf.extend_from_slice(&build_wl_msg(
+            DATA_CONTROL_DEV_ID,
+            0,
+            &offer_1.to_ne_bytes(),
+        ));
+        read_buf.extend_from_slice(&build_wl_msg(offer_1, 0, &mime_payload));
+        read_buf.extend_from_slice(&build_wl_msg(
+            DATA_CONTROL_DEV_ID,
+            1,
+            &offer_1.to_ne_bytes(),
+        ));
+
+        let mut msg2 = Vec::new();
+        msg2.extend_from_slice(&build_wl_msg(
+            DATA_CONTROL_DEV_ID,
+            0,
+            &offer_2.to_ne_bytes(),
+        ));
+        msg2.extend_from_slice(&build_wl_msg(offer_2, 0, &mime_payload));
+        msg2.extend_from_slice(&build_wl_msg(
+            DATA_CONTROL_DEV_ID,
+            1,
+            &offer_2.to_ne_bytes(),
+        ));
+        srv_stream.write_all(&msg2).unwrap();
+        srv_stream.flush().unwrap();
+
+        let seq = arm_after_draining_socket(
+            sock_fd,
+            &mut client_stream,
+            &mut read_buf,
+            &mut offers,
+            &mut pending_syncs,
+            &mut free_client_ids,
+            &mut ready,
+            &mut has_partial,
+            &mut partial_origin_arm_id,
+            1,
+            77,
+            "zwlr_data_control_manager_v1",
+            &stop,
+            &state_tx,
+            &gate,
+            &latest_text_offer,
+            &active_arm_id,
+        )
+        .unwrap();
+
+        assert_eq!(seq, Some(2));
+        assert_eq!(gate.lock().unwrap().armed, Some((77, 1, 2)));
+
+        let mut ops = Vec::new();
+        let mut wire = Vec::new();
+        let mut buf = [0u8; 4096];
+        srv_stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        while let Ok(n) = srv_stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&buf[..n]);
+            while let Some((obj, opcode, _)) = next_wl_msg(&mut wire) {
+                if obj == offer_1 || obj == offer_2 {
+                    ops.push((obj, opcode));
+                }
+            }
+            if ops.len() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            ops,
+            vec![(offer_1, 1), (offer_2, 1)],
+            "both pre-arm offers must ONLY be destroyed (opcode 1), never received (opcode 0)"
+        );
+
+        // Verify `advance_arm_min_seq` advances min_seq synchronously and rejects epoch mismatch.
+        let watcher = ClipboardWatcher {
+            tx: state_tx.clone(),
+            rx: state_tx.subscribe(),
+            gate: gate.clone(),
+            latest_text_offer: latest_text_offer.clone(),
+            active_arm_id: Arc::new(AtomicU64::new(77)),
+            next_arm_id: Arc::new(AtomicU64::new(77)),
+            control: Arc::new(Mutex::new(None)),
+        };
+        let guard = CaptureArmGuard {
+            gate: gate.clone(),
+            active_arm_id: watcher.active_arm_id.clone(),
+            arm_id: 77,
+        };
+        gate.lock().unwrap().assigned_seq = 5;
+        assert_eq!(watcher.advance_arm_min_seq(&guard), Some(5));
+        assert_eq!(gate.lock().unwrap().armed, Some((77, 1, 5)));
+
+        // Reconnect (epoch change) invalidates `advance_arm_min_seq`.
+        gate.lock().unwrap().epoch = 2;
+        assert_eq!(watcher.advance_arm_min_seq(&guard), None);
+        drop(guard);
     }
 }

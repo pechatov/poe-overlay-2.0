@@ -550,12 +550,18 @@ impl Registry {
                     && st.blocked_until.is_none_or(|prev| prev < until)
                 {
                     st.blocked_until = Some(until);
+                    st.backoff_gen = st.backoff_gen.max(route_st.backoff_gen);
                 }
                 for rule in &route_st.rules {
                     match st.rules.iter_mut().find(|t| {
                         t.rule.scope == rule.rule.scope && t.rule.period_secs == rule.rule.period_secs
                     }) {
                         Some(existing) => {
+                            // Keep the stricter `max_hits` and longer `penalty_secs` until a
+                            // newer response explicitly overrides this window.
+                            existing.rule.max_hits = existing.rule.max_hits.min(rule.rule.max_hits);
+                            existing.rule.penalty_secs =
+                                existing.rule.penalty_secs.max(rule.rule.penalty_secs);
                             existing
                                 .unconfirmed_expiries
                                 .extend(rule.unconfirmed_expiries.iter().copied());
@@ -959,7 +965,7 @@ fn propagate_unconfirmed(
     }
 }
 
-/// Outcome of `RateLimitPermit::mark_dispatched_checked`.
+/// Outcome of `RateLimitPermit::mark_dispatched_checked` / `mark_dispatched_cancellable`.
 #[derive(Debug)]
 pub enum DispatchStatus {
     /// Permit is dispatched and its crash-recovery snapshot is persisted; safe to send HTTP request.
@@ -967,6 +973,10 @@ pub enum DispatchStatus {
     /// Reservation was invalidated before dispatch (API pause, policy switch, quota exhausted);
     /// caller should release this permit and acquire a fresh one.
     Retry,
+    /// `RequestCancel` triggered (e.g. `Hide`, newer hotkey, or `POESESSID` credential change on
+    /// `ipc reload`) before dispatch committed; reservation was rolled back and NO HTTP request
+    /// may be sent.
+    Cancelled,
     /// Persisting the crash-recovery snapshot to disk failed; caller MUST NOT send the HTTP request.
     PersistFailed(std::io::Error),
 }
@@ -1092,11 +1102,21 @@ impl RateLimitPermit {
     /// so callers distinguish retryable quota/pause races (`Retry`) from disk persistence failures
     /// (`PersistFailed`, where the HTTP request MUST NOT be sent).
     pub fn mark_dispatched_checked(&mut self) -> DispatchStatus {
-        // Before `mark_dispatched_checked()` commits, this permit is uncommitted in
+        self.mark_dispatched_cancellable(&RequestCancel::never())
+    }
+
+    /// Like `mark_dispatched_checked`, re-checking `cancel` BOTH before persisting AND inside
+    /// the post-persist commit lock so a concurrent `Hide` or `POESESSID` reload rolls back the
+    /// unsent reservation cleanly instead of letting an old client send with stale credentials.
+    pub fn mark_dispatched_cancellable(&mut self, cancel: &RequestCancel) -> DispatchStatus {
+        // Before `mark_dispatched_cancellable()` commits, this permit is uncommitted in
         // `active_dispatched`, so its target bucket cannot be migrated yet.
         let (bucket_key, bucket) = self.current_bucket();
         {
             let mut st = bucket.state.lock().unwrap();
+            if cancel.is_cancelled() {
+                return DispatchStatus::Cancelled;
+            }
             let now = Instant::now();
             if self.registry.global_delay(now).is_some()
                 || self.registry.shutting_down.load(Ordering::SeqCst)
@@ -1162,11 +1182,14 @@ impl RateLimitPermit {
             return DispatchStatus::PersistFailed(e);
         }
         // Final re-check under the bucket lock AFTER disk writes (which may have yielded while
-        // another response arrived and exhausted a window or switched this route's policy).
+        // another response arrived, a window exhausted, a policy switched, or `cancel` triggered
+        // e.g. because `ipc reload` changed/removed `POESESSID`).
         {
             let mut st = bucket.state.lock().unwrap();
             let now = Instant::now();
-            if self.registry.global_delay(now).is_some()
+            let cancelled = cancel.is_cancelled();
+            if cancelled
+                || self.registry.global_delay(now).is_some()
                 || self.registry.shutting_down.load(Ordering::SeqCst)
                 || self.registry.key_for_route(&self.route) != bucket_key
                 || !quota_allows_this_permit(&st, now)
@@ -1192,7 +1215,11 @@ impl RateLimitPermit {
                             .sync_probe_deadlines(&bucket_key, persister, None);
                     }
                 }
-                return DispatchStatus::Retry;
+                return if cancelled {
+                    DispatchStatus::Cancelled
+                } else {
+                    DispatchStatus::Retry
+                };
             }
             // Commit this active dispatched permit so subsequent policy switches migrate it
             // cleanly, and snapshot both route-binding and rule-definition generations.
@@ -2353,8 +2380,9 @@ impl RateLimiter {
             else {
                 return Ok(None);
             };
-            match permit.mark_dispatched_checked() {
+            match permit.mark_dispatched_cancellable(cancel) {
                 DispatchStatus::Ready => return Ok(Some(permit)),
+                DispatchStatus::Cancelled => return Ok(None),
                 DispatchStatus::Retry => {
                     debug!(bucket = bucket_name, "API paused before dispatch; waiting again");
                 }
@@ -6059,5 +6087,76 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn alias_route_by_partial_response_preserves_stricter_route_limit() {
+        let rl = RateLimiter::new();
+        // Prime shared policy bucket with an older, looser 5:60:60 limit (0/5).
+        let mut h_policy = HeaderMap::new();
+        h_policy.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("shared-policy"),
+        );
+        h_policy.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:60:60"),
+        );
+        h_policy.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:60:0"),
+        );
+        rl.update_from_headers("route_b", &h_policy, 200);
+
+        // Unaliased `route_a` learns a stricter 2:60:60 limit (1/2) WITHOUT a policy header yet.
+        let mut h_route = HeaderMap::new();
+        h_route.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        h_route.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        rl.update_from_headers("route_a", &h_route, 200);
+
+        // Next dispatched probe on `route_a` returns a partial response carrying ONLY
+        // `X-Rate-Limit-Policy: shared-policy` (omitting `X-Rate-Limit-Ip` / State).
+        let mut p = rl.acquire("route_a").await;
+        assert!(p.mark_dispatched());
+        let mut h_partial = HeaderMap::new();
+        h_partial.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("shared-policy"),
+        );
+        p.finish_with_headers(&h_partial, 200);
+
+        // `route_a` is now aliased to `shared-policy` AND the stricter 2:60 limit must be
+        // preserved (1 observed + 1 unconfirmed from the partial response = 2/2 exhausted!).
+        assert_eq!(rl.registry.key_for_route("route_a"), "policy:shared-policy");
+        let st = rl.status("route_a");
+        assert!(
+            st.throttled && st.wait_secs >= 55,
+            "aliasing by partial response must preserve stricter 2:60 route limit (2/2 exhausted): got {:?}",
+            st
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_dispatched_cancellable_rolls_back_when_cancelled() {
+        let rl = RateLimiter::new();
+        let (tx, rx) = watch::channel(1u64);
+        let cancel = RequestCancel::new(1, rx);
+        let mut permit = rl.acquire_cancellable("trade2_search", &cancel).await.unwrap();
+
+        // Trigger cancellation (e.g. `ipc reload` changed/removed POESESSID) before commit.
+        tx.send(2).unwrap();
+        assert!(matches!(
+            permit.mark_dispatched_cancellable(&cancel),
+            DispatchStatus::Cancelled
+        ));
+        // Dropping an undispatched cancelled permit must not consume quota or pause the bucket.
+        drop(permit);
+        assert!(!rl.status("trade2_search").throttled);
     }
 }

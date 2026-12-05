@@ -1130,7 +1130,7 @@ async fn handle_price_check(
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let Some((capture_arm, seq_before_dispatch)) = state
+                let Some((capture_arm, _seq_at_arm)) = state
                     .clipboard
                     .arm_capture_at_dispatch(watch_epoch, Duration::from_millis(50))
                     .await
@@ -1144,11 +1144,47 @@ async fn handle_price_check(
                     };
                 };
                 let mut capture_arm = Some(capture_arm);
+                // Re-verify focus AFTER `arm_capture_at_dispatch` so a focus change during the
+                // arm wait cannot still inject Ctrl+C; immediately drop `capture_arm` on any
+                // focus change, error, or check invalidation.
+                if !cfg.ignore_focus_guard {
+                    match verify_focus_unchanged(&target_address).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            capture_arm.take();
+                            return ClientResponse::Ok {
+                                message: Some("cancelled (focus changed)".into()),
+                            };
+                        }
+                        Err(e) => {
+                            capture_arm.take();
+                            return ClientResponse::Error {
+                                message: format!("pre-dispatch focus verification failed: {e}"),
+                            };
+                        }
+                    }
+                }
                 if !state.gen_coord.is_check_still_valid(check_token) {
+                    capture_arm.take();
                     return ClientResponse::Ok {
                         message: Some("cancelled".into()),
                     };
                 }
+                // Synchronously advance `seq_before_dispatch` right after the final focus check
+                // (zero `.await` before `sendshortcut`) so any unrelated selection that arrived
+                // during the focus check is also excluded from `wait_for_fresh_event`.
+                let Some(seq_before_dispatch) = capture_arm
+                    .as_ref()
+                    .and_then(|arm| state.clipboard.advance_arm_min_seq(arm))
+                else {
+                    capture_arm.take();
+                    return ClientResponse::Ok {
+                        message: Some(
+                            "clipboard subscriber unavailable or reconnected; try again or press Ctrl+C manually"
+                                .into(),
+                        ),
+                    };
+                };
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.

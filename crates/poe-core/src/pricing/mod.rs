@@ -388,6 +388,50 @@ impl PricingEngine {
         }
 
         let mode = requested_mode.unwrap_or(self.config.pricing.default_mode);
+
+        // Unidentified Unique/Rare/Magic gear (and nameless Uniques) can never be priced reliably;
+        // reject them locally BEFORE any league discovery, stat fetch, or rate-limit wait so
+        // offline checks and active GGG `Retry-After` pauses return immediately.
+        if !item.kind.is_commodity() {
+            let unpriced_note = if item.rarity == crate::item::ItemRarity::Unique
+                && (item.unidentified || item.name.is_none())
+            {
+                Some("Unidentified unique item: identify before price-checking")
+            } else if item.unidentified
+                && matches!(
+                    item.rarity,
+                    crate::item::ItemRarity::Rare | crate::item::ItemRarity::Magic
+                )
+            {
+                Some("Unidentified item: identify before price-checking")
+            } else {
+                None
+            };
+            if let Some(note) = unpriced_note {
+                let local_league = self.local_known_league().await;
+                return Ok(PriceResult {
+                    source: PriceSource::Trade2,
+                    currency: String::new(),
+                    min: 0.0,
+                    median: 0.0,
+                    mean: 0.0,
+                    total_listings: Some(0),
+                    exchange_volume: None,
+                    exchange_volume_currency: None,
+                    listings: vec![],
+                    stack_total: None,
+                    trade_url: None,
+                    mode_used: format!("{mode:?}").to_ascii_lowercase(),
+                    cached: false,
+                    unpriced: true,
+                    skip_cache: true,
+                    note: Some(note.into()),
+                    league: local_league.as_ref().map(|l| l.name.clone()),
+                    league_stale: local_league.as_ref().is_some_and(|l| l.stale),
+                });
+            }
+        }
+
         let ttl = if item.kind.is_commodity() {
             self.config.cache.currency_ttl_secs
         } else {
@@ -987,6 +1031,84 @@ mod tests {
         assert!(
             restarted.cache.get_with_ttl(&key, 15).is_none(),
             "persisting a 20s-old poe.ninja quote must not extend its TTL past original fetch time"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unidentified_item_is_rejected_locally_without_league_discovery_or_rate_limit_wait() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-unid-local-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.league = "auto".into();
+        cfg.realm = "poe2".into();
+
+        // Active 60s Retry-After on `trade2_data` + unreachable HTTP proxy + NO persisted league.
+        let rl = Arc::new(RateLimiter::new());
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "60".parse().unwrap());
+        rl.update_from_headers("trade2_data", &h, 429);
+
+        let mut engine = PricingEngine::new_with_shared(
+            cfg,
+            rl,
+            Arc::new(PriceCache::load(dir.clone())),
+            Arc::new(trade2::Trade2StatsStore::new(dir.clone())),
+        )
+        .unwrap();
+        let offline = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        engine.public_http = offline.clone();
+        engine.trade2_http = offline;
+
+        let unid_rare = crate::item::parse_item(
+            "Item Class: Rings\nRarity: Rare\nGold Ring\n--------\nItem Level: 75\n--------\n+12% to Rarity of Items found (implicit)\n--------\nUnidentified",
+        )
+        .unwrap();
+        let unid_unique = crate::item::parse_item(
+            "Item Class: Rings\nRarity: Unique\nGold Ring\n--------\nItem Level: 75\n--------\nUnidentified",
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let rare_res = engine
+            .price_item(&unid_rare, None, &RequestCancel::never())
+            .await
+            .expect("unidentified rare must be rejected locally without league discovery");
+        let unique_res = engine
+            .price_item(&unid_unique, None, &RequestCancel::never())
+            .await
+            .expect("unidentified unique must be rejected locally without league discovery");
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "unidentified rejection must not hit network or wait on Retry-After: {:?}",
+            started.elapsed()
+        );
+        assert!(rare_res.unpriced && rare_res.skip_cache);
+        assert!(
+            rare_res
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("identify before price-checking")
+        );
+        assert!(unique_res.unpriced && unique_res.skip_cache);
+        assert!(
+            unique_res
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("identify before price-checking")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

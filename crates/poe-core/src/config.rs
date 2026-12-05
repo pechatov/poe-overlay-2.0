@@ -263,8 +263,13 @@ impl Config {
         Ok(Self::runtime_dir()?.join("ui.sock"))
     }
 
+    /// User-wide exclusive daemon lock (`$XDG_RUNTIME_DIR/poe-overlay/daemon.lock`), shared across
+    /// all graphical sessions of this Linux user so at most one `RateLimiter` writes
+    /// `ratelimit_deadlines.json` and enforces GGG's IP/account rate limits at any time.
+    /// IPC sockets (`ctl.sock`, `ui.sock`) remain session-scoped so another session's CLI can never
+    /// connect to this session's daemon.
     pub fn daemon_lock_path() -> Result<PathBuf> {
-        Ok(Self::runtime_dir()?.join("daemon.lock"))
+        Ok(Self::runtime_root_dir()?.join("daemon.lock"))
     }
 
     pub fn load() -> Result<Self> {
@@ -595,6 +600,10 @@ mod tests {
         );
         assert!(s1.starts_with(&root));
         assert!(s2.starts_with(&root));
+        // Meanwhile the user-wide daemon lock lives at `root/daemon.lock` (shared across sessions
+        // so two concurrent daemons cannot bypass GGG's shared IP rate limits).
+        assert_eq!(s1.parent(), Some(root.as_path()));
+        assert_eq!(s2.parent(), Some(root.as_path()));
 
         // Even an adversarial 200-char signature with path traversal stays safe and < 108 bytes.
         let long_sig = format!("../../{}", "a".repeat(200));

@@ -760,7 +760,11 @@ fn build_search_query(
                 type_filters_inner.insert("rarity".into(), json!({ "option": opt }));
             }
 
-            if item.kind == ItemKind::Waystone {
+            // Waystones and Precursor Tablets encode distinct league mechanics / map tiers in
+            // their exact base type (e.g. Breach vs Expedition vs Ritual Tablet), so keep
+            // `query.type` even in Wide mode and relax only mod bounds instead of widening to
+            // a generic category that mixes unrelated mechanics.
+            if matches!(item.kind, ItemKind::Waystone | ItemKind::Tablet) {
                 if item.base_type_exact {
                     query.insert("type".into(), json!(item.base_type));
                     has_base_or_name = true;
@@ -1590,6 +1594,23 @@ Item Level: 80
         assert!(should_auto_widen(&item, SearchMode::Narrow, 0, &narrow, &cfg));
         let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
         assert!(wide.has_comparability, "Magic tablet must have a sendable Wide query");
+        // Wide auto-widen must keep exact tablet base `query.type` (never mixing Breach with
+        // Expedition/Ritual via generic `map.tablet`) and only relax mod roll bounds!
+        assert_eq!(wide.payload["query"]["type"], "Breach Precursor Tablet");
+        assert!(
+            wide.payload["query"]["filters"]["type_filters"]["filters"]
+                .get("category")
+                .is_none(),
+            "Wide tablet search must not drop exact base for generic map.tablet category"
+        );
+        assert_eq!(
+            narrow.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            8.5
+        );
+        assert_eq!(
+            wide.payload["query"]["stats"][0]["filters"][0]["value"]["min"],
+            7.0
+        );
 
         assert!(!should_auto_widen(&item, SearchMode::Wide, 0, &narrow, &cfg));
         assert!(!should_auto_widen(

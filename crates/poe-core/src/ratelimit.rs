@@ -256,6 +256,9 @@ impl Registry {
                         deadlines.push(d);
                     }
                 }
+                if let Some(p) = persister {
+                    p.record_bucket_rules(&key, &st);
+                }
             }
             if let Some(p) = persister {
                 for (scope_key, rem) in deadlines {
@@ -354,6 +357,9 @@ impl Registry {
                     }
                     None => st.rules.push(rule.clone()),
                 }
+            }
+            if let Some(p) = persister {
+                p.record_bucket_rules(&format!("{POLICY_KEY_PREFIX}{policy}"), &st);
             }
             self.route_policy
                 .lock()
@@ -470,7 +476,11 @@ fn propagate_response(
         let deadlines = {
             let mut st = bucket.state.lock().unwrap();
             if policy.is_some() && st.policy == policy {
-                apply_headers_to_state(&mut st, headers, status_code, false)
+                let deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
+                if let Some(p) = persister {
+                    p.record_bucket_rules(&name, &st);
+                }
+                deadlines
             } else if let Some(d) = backoff {
                 let until = now + d;
                 if st.blocked_until.is_none_or(|prev| prev < until) {
@@ -515,7 +525,11 @@ fn after_response(
         let deadlines = {
             let mut st = bucket.state.lock().unwrap();
             st.policy = Some(policy.clone());
-            apply_headers_to_state(&mut st, headers, status_code, was_dispatched)
+            let deadlines = apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
+            if let Some(p) = persister {
+                p.record_bucket_rules(&policy_key, &st);
+            }
+            deadlines
         };
         if let Some(p) = persister {
             for (scope_key, rem) in deadlines {
@@ -537,12 +551,17 @@ fn after_response(
 
 /// A dispatched request that never got headers may have been counted against its policy: add the
 /// same conservative unconfirmed hit to every sibling route sharing that policy.
-fn propagate_unconfirmed(registry: &Registry, origin: &str, policy: Option<String>) {
+fn propagate_unconfirmed(
+    registry: &Registry,
+    persister: Option<&DeadlinePersister>,
+    origin: &str,
+    policy: Option<String>,
+) {
     let Some(policy) = policy else {
         return;
     };
     let now = Instant::now();
-    for (_, bucket) in registry.siblings(origin) {
+    for (name, bucket) in registry.siblings(origin) {
         let mut st = bucket.state.lock().unwrap();
         if st.policy.as_deref() != Some(policy.as_str()) {
             continue;
@@ -552,6 +571,9 @@ fn propagate_unconfirmed(registry: &Registry, origin: &str, policy: Option<Strin
             tracked
                 .unconfirmed_expiries
                 .push(now + Duration::from_secs(tracked.rule.period_secs));
+        }
+        if let Some(p) = persister {
+            p.record_bucket_rules(&name, &st);
         }
     }
 }
@@ -614,6 +636,7 @@ impl RateLimitPermit {
                     persister.record_deadline(&self.bucket_name, &scope_key, rem);
                 }
                 sync_inflight_deadlines(&st, &self.bucket_name, persister);
+                persister.record_bucket_rules(&self.bucket_name, &st);
             }
         }
         after_response(
@@ -713,9 +736,15 @@ impl Drop for RateLimitPermit {
                         persister.record_deadline(&self.bucket_name, &scope_key, rem);
                     }
                     sync_inflight_deadlines(&st, &self.bucket_name, persister);
+                    persister.record_bucket_rules(&self.bucket_name, &st);
                 }
             }
-            propagate_unconfirmed(&self.registry, &self.bucket_name, unconfirmed_policy);
+            propagate_unconfirmed(
+                &self.registry,
+                self.persister.as_deref(),
+                &self.bucket_name,
+                unconfirmed_policy,
+            );
             if self.probe {
                 if self.dispatched {
                     self.registry
@@ -775,26 +804,95 @@ struct PersistedDeadlinesFile {
     /// restored deadlines) immediately after a restart.
     #[serde(default)]
     route_policies: HashMap<String, String>,
+    /// Bucket key -> known windows with their live usage, so partially used (not yet exhausted)
+    /// quota survives a restart instead of the bucket coming back cold.
+    #[serde(default)]
+    bucket_rules: HashMap<String, Vec<PersistedRule>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRule {
+    rule: RateLimitRule,
+    /// `(hits, window_end_unix_ms)` of server observations still inside their window.
+    observations: Vec<(u32, u64)>,
+    /// Expiry (unix ms) of each unconfirmed hit still counting against the window.
+    unconfirmed_until_unix_ms: Vec<u64>,
+}
+
+impl PersistedRule {
+    fn capture(tracked: &TrackedRule, now: Instant, now_ms: u64) -> Self {
+        let period = Duration::from_secs(tracked.rule.period_secs);
+        Self {
+            rule: tracked.rule.clone(),
+            observations: tracked
+                .observations
+                .iter()
+                .filter_map(|o| {
+                    let rem = period.checked_sub(now.duration_since(o.observed_at))?;
+                    (!rem.is_zero()).then(|| (o.hits, now_ms + rem.as_millis() as u64))
+                })
+                .collect(),
+            unconfirmed_until_unix_ms: tracked
+                .unconfirmed_expiries
+                .iter()
+                .filter(|&&exp| exp > now)
+                .map(|&exp| now_ms + (exp - now).as_millis() as u64)
+                .collect(),
+        }
+    }
+
+    fn restore(&self, now: Instant, now_ms: u64) -> TrackedRule {
+        let period = Duration::from_secs(self.rule.period_secs.min(MAX_SERVER_DURATION_SECS));
+        let remaining = |end_ms: u64| {
+            (end_ms > now_ms)
+                .then(|| Duration::from_millis((end_ms - now_ms).min(MAX_SERVER_DURATION_SECS * 1000)))
+        };
+        TrackedRule {
+            rule: self.rule.clone(),
+            observations: self
+                .observations
+                .iter()
+                .filter_map(|&(hits, end_ms)| {
+                    let observed_at = (now + remaining(end_ms)?).checked_sub(period)?;
+                    Some(ServerObservation { hits, observed_at })
+                })
+                .collect(),
+            unconfirmed_expiries: self
+                .unconfirmed_until_unix_ms
+                .iter()
+                .filter_map(|&end_ms| Some(now + remaining(end_ms)?))
+                .collect(),
+        }
+    }
+}
+
+struct LoadedLimiterState {
+    deadlines: HashMap<String, Duration>,
+    route_policies: HashMap<String, String>,
+    bucket_rules: HashMap<String, Vec<PersistedRule>>,
 }
 
 #[derive(Debug)]
 struct DeadlinePersister {
     path: PathBuf,
-    /// Lock order: `lock` before `route_policies`.
+    /// Lock order: `lock` before `route_policies` before `bucket_rules`.
     lock: Mutex<HashMap<String, u64>>,
     route_policies: Mutex<HashMap<String, String>>,
+    bucket_rules: Mutex<HashMap<String, Vec<PersistedRule>>>,
 }
 
 impl DeadlinePersister {
-    fn load(path: PathBuf) -> (Self, HashMap<String, Duration>, HashMap<String, String>) {
+    fn load(path: PathBuf) -> (Self, LoadedLimiterState) {
         let now_ms = now_unix_ms();
         let mut active_ms = HashMap::new();
         let mut restored = HashMap::new();
         let mut route_policies = HashMap::new();
+        let mut bucket_rules = HashMap::new();
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<PersistedDeadlinesFile>(&raw)
         {
             route_policies = parsed.route_policies;
+            bucket_rules = parsed.bucket_rules;
             for (bucket, deadline_ms) in parsed.deadlines_unix_ms {
                 if deadline_ms > now_ms {
                     let rem_ms = deadline_ms - now_ms;
@@ -811,9 +909,13 @@ impl DeadlinePersister {
                 path,
                 lock: Mutex::new(active_ms),
                 route_policies: Mutex::new(route_policies.clone()),
+                bucket_rules: Mutex::new(bucket_rules.clone()),
             },
-            restored,
-            route_policies,
+            LoadedLimiterState {
+                deadlines: restored,
+                route_policies,
+                bucket_rules,
+            },
         )
     }
 
@@ -825,10 +927,32 @@ impl DeadlinePersister {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            bucket_rules: self
+                .bucket_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         };
         if let Err(e) = write_deadlines_atomic(&self.path, &snapshot) {
             warn!(error = %e, path = %self.path.display(), "failed to persist rate-limit deadlines");
         }
+    }
+
+    /// Persist the current windows and usage of bucket `key` (called whenever its rules change).
+    fn record_bucket_rules(&self, key: &str, st: &BucketState) {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let captured: Vec<PersistedRule> = st
+            .rules
+            .iter()
+            .map(|t| PersistedRule::capture(t, now, now_ms))
+            .collect();
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.bucket_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), captured);
+        self.write_snapshot(&guard);
     }
 
     fn record_route_policy(&self, route: &str, policy: &str) {
@@ -925,10 +1049,24 @@ impl RateLimiter {
     /// and restores them before the first HTTP request.
     pub fn load(cache_dir: PathBuf) -> Self {
         let path = cache_dir.join("ratelimit_deadlines.json");
-        let (persister, restored, route_policies) = DeadlinePersister::load(path);
+        let (persister, loaded) = DeadlinePersister::load(path);
+        let LoadedLimiterState {
+            deadlines: restored,
+            route_policies,
+            bucket_rules,
+        } = loaded;
         let registry = Arc::new(Registry::default());
         *registry.route_policy.lock().unwrap() = route_policies;
         let now = Instant::now();
+        let now_ms = now_unix_ms();
+        for (key, rules) in &bucket_rules {
+            let bucket = registry.bucket_by_key(key);
+            let mut st = bucket.state.lock().unwrap();
+            st.rules = rules.iter().map(|r| r.restore(now, now_ms)).collect();
+            if let Some(policy) = key.strip_prefix(POLICY_KEY_PREFIX) {
+                st.policy = Some(policy.to_string());
+            }
+        }
         // Restore the API-wide pause first so every bucket created below (or later) inherits it.
         for (persisted_key, rem) in &restored {
             if bucket_name_from_persisted_key(persisted_key) == GLOBAL_BUCKET {
@@ -1139,7 +1277,11 @@ impl RateLimiter {
         let bucket = self.registry.bucket_by_key(&key);
         let server_deadlines = {
             let mut st = bucket.state.lock().unwrap();
-            apply_headers_to_state(&mut st, headers, status_code, false)
+            let deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
+            if let Some(persister) = self.persister.as_ref() {
+                persister.record_bucket_rules(&key, &st);
+            }
+            deadlines
         };
         if let Some(persister) = self.persister.as_ref() {
             for (scope_key, rem) in server_deadlines {
@@ -1260,11 +1402,19 @@ fn apply_headers_to_state(
         (RateLimitScope::Account, "x-rate-limit-account"),
     ] {
         let state_key = format!("{prefix}-state");
-        if let (Some(limit_hdr), Some(state_hdr)) = (
+        match (
             headers.get(prefix).and_then(|v| v.to_str().ok()),
             headers.get(&state_key).and_then(|v| v.to_str().ok()),
         ) {
-            parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
+            (Some(limit_hdr), Some(state_hdr)) => {
+                parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
+            }
+            // GGG omitted the limit definition: the confirmed counters still apply to the windows
+            // we already know (matched by scope and period).
+            (None, Some(state_hdr)) => {
+                parsed_rules.extend(rules_from_state_only(scope, state_hdr, &state.rules));
+            }
+            _ => {}
         }
     }
     for (scope_label, dur) in state_header_penalties(headers) {
@@ -1571,6 +1721,36 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
 
 pub fn parse_ggg_rate_limit(limit_hdr: &str, state_hdr: &str) -> Vec<RateLimitRule> {
     parse_ggg_rate_limit_scoped(RateLimitScope::Ip, limit_hdr, state_hdr)
+}
+
+/// Build rules from a `*-State` header whose limit header is missing, reusing the limit of each
+/// already-known window with the same scope and period. Unknown windows are skipped (their limit
+/// cannot be inferred).
+fn rules_from_state_only(
+    scope: RateLimitScope,
+    state_hdr: &str,
+    known: &[TrackedRule],
+) -> Vec<RateLimitRule> {
+    state_hdr
+        .split(',')
+        .filter_map(|entry| {
+            let parts: Vec<&str> = entry.trim().split(':').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let hits = parts[0].parse::<u32>().ok()?;
+            let period = parts[1].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
+            let active_penalty = parts[2].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
+            let prev = known
+                .iter()
+                .find(|t| t.rule.scope == scope && t.rule.period_secs == period)?;
+            Some(RateLimitRule {
+                current_hits: hits,
+                active_penalty_secs: active_penalty,
+                ..prev.rule.clone()
+            })
+        })
+        .collect()
 }
 
 pub fn parse_ggg_rate_limit_scoped(
@@ -2612,6 +2792,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partially_used_quota_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-partial-quota-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let rl = RateLimiter::load(dir.clone());
+            rl.update_from_headers("route_known", &shared_policy_headers("5:60:60", "4:60:0"), 200);
+        }
+
+        let rl = RateLimiter::load(dir.clone());
+        assert!(!rl.status("route_known").throttled, "4/5 still has one slot");
+        {
+            // The last slot is used and the request times out without headers.
+            let mut p = rl.acquire("route_known").await;
+            assert!(p.mark_dispatched());
+        }
+        let status = rl.status("route_known");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "restored 4/5 + the headerless hit must exhaust the 60s window, not a 2s cold pause: {status:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn timed_out_probe_is_charged_to_every_known_policy() {
         let rl = RateLimiter::new();
         let mut h = HeaderMap::new();
@@ -2684,6 +2892,23 @@ mod tests {
         assert!(
             other.throttled && other.wait_secs > 50,
             "another route must stay paused for the 60s penalty, not the 10s Retry-After: {other:?}"
+        );
+    }
+
+    #[test]
+    fn state_header_without_limit_header_updates_known_window_counters() {
+        let rl = RateLimiter::new();
+        rl.update_from_headers("trade2_state_only", &ip_limit_headers("2:1:0"), 200);
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("5:1:0"),
+        );
+        rl.update_from_headers("trade2_state_only", &h, 200);
+        let status = rl.status("trade2_state_only");
+        assert!(
+            status.throttled,
+            "confirmed 5/5 from a state-only header must exhaust the known window: {status:?}"
         );
     }
 

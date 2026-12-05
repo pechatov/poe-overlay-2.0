@@ -719,8 +719,16 @@ fn run_wayland_session(
                                                     && ep_ref.load(Ordering::SeqCst) == epoch
                                                     && seq_ref.load(Ordering::SeqCst) == this_seq
                                                 {
-                                                    st_tx.send_modify(|s| {
-                                                        if s.epoch == epoch {
+                                                    // Re-checked inside the publication (the
+                                                    // watch lock orders publishers): a reader that
+                                                    // stalled after its pre-check must never
+                                                    // replace an already published newer event.
+                                                    st_tx.send_if_modified(|s| {
+                                                        let current = s.epoch == epoch
+                                                            && s.event.seq < this_seq
+                                                            && seq_ref.load(Ordering::SeqCst)
+                                                                == this_seq;
+                                                        if current {
                                                             s.event = ClipboardEvent {
                                                                 epoch,
                                                                 seq: this_seq,
@@ -728,6 +736,7 @@ fn run_wayland_session(
                                                                 text,
                                                             };
                                                         }
+                                                        current
                                                     });
                                                     debug!(
                                                         epoch,

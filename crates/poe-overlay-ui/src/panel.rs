@@ -209,7 +209,8 @@ impl PricePanel {
             )
         };
         let main_lbl = Label::new(Some(&main_text));
-        main_lbl.set_xalign(0.0);
+        // Wrappable so a long price + badges never forces the card wider than its budget.
+        configure_wrapping_label(&main_lbl, budget.max_width_chars);
         main_lbl.set_hexpand(true);
         main_lbl.add_css_class("poe-price-main");
         price_row.append(&main_lbl);
@@ -654,8 +655,12 @@ impl PricePanel {
     fn clamp_margins_to_actual_card(&self, placement: &OverlayPlacement) -> (i32, i32) {
         let (req_left, req_top) = (placement.margin_left, placement.margin_top);
         let budget = self.current_budget.get();
-        let (_, nat_w, _, _) = self.scroller.measure(Orientation::Horizontal, -1);
-        let width = nat_w.clamp(budget.card_width.min(160), budget.card_width);
+        let (min_w, nat_w, _, _) = self.scroller.measure(Orientation::Horizontal, -1);
+        // GTK never allocates less than the minimum width, so position by at least that much
+        // even if it exceeds the budget (e.g. large fonts on a narrow output).
+        let width = nat_w
+            .clamp(budget.card_width.min(160), budget.card_width)
+            .max(min_w);
         let (_, nat_h, _, _) = self.scroller.measure(Orientation::Vertical, width);
         let height = nat_h.clamp(80, budget.max_height);
 

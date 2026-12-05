@@ -724,15 +724,13 @@ async fn handle_price_check(
                     ev = &mut wait_fut => ev,
                     _ = state.gen_coord.invalidated(check_token) => {
                         // Disarm payload transfer immediately so no unrelated paste-once is read,
-                        // then drain any in-flight Ctrl+C selection (or remaining timeout) before
-                        // releasing `capture_lock`.
+                        // then hold `capture_lock` for the full remaining `copy_timeout` window
+                        // because an arbitrary intermediate Wayland event (e.g. `selection(NULL)`)
+                        // does not prove the game's in-flight Ctrl+C has already landed.
                         capture_arm.take();
                         let remaining = copy_timeout.saturating_sub(wait_started.elapsed());
                         if !remaining.is_zero() {
-                            let _ = state
-                                .clipboard
-                                .wait_for_any_selection_after(watch_epoch, seq_before, remaining)
-                                .await;
+                            tokio::time::sleep(remaining).await;
                         }
                         None
                     }

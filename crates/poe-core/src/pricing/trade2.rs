@@ -58,6 +58,7 @@ pub struct Trade2Pricer {
     rate_limiter: Arc<RateLimiter>,
     stats_store: Arc<Trade2StatsStore>,
     stats_ttl_secs: u64,
+    base_url: String,
 }
 
 impl Trade2Pricer {
@@ -72,6 +73,24 @@ impl Trade2Pricer {
             rate_limiter,
             stats_store,
             stats_ttl_secs,
+            base_url: TRADE2_BASE.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_base(
+        http: Client,
+        rate_limiter: Arc<RateLimiter>,
+        stats_store: Arc<Trade2StatsStore>,
+        stats_ttl_secs: u64,
+        base_url: String,
+    ) -> Self {
+        Self {
+            http,
+            rate_limiter,
+            stats_store,
+            stats_ttl_secs,
+            base_url,
         }
     }
 
@@ -372,7 +391,8 @@ impl Trade2Pricer {
         };
 
         let url = format!(
-            "{TRADE2_BASE}/search/{}/{}",
+            "{}/search/{}/{}",
+            self.base_url,
             url_encode(realm),
             url_encode(league)
         );
@@ -415,7 +435,8 @@ impl Trade2Pricer {
 
         let joined = ids.join(",");
         let url = format!(
-            "{TRADE2_BASE}/fetch/{joined}?query={}&realm={}",
+            "{}/fetch/{joined}?query={}&realm={}",
+            self.base_url,
             url_encode(query_id),
             url_encode(realm)
         );
@@ -539,7 +560,7 @@ impl Trade2Pricer {
         };
 
         info!("fetching trade2 stat definitions");
-        let url = format!("{TRADE2_BASE}/data/stats");
+        let url = format!("{}/data/stats", self.base_url);
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -548,15 +569,7 @@ impl Trade2Pricer {
             anyhow::bail!("trade2 data/stats HTTP {}", status.as_u16());
         }
         let body: TradeStatsResponse = resp.json().await?;
-
-        let mut entries = HashMap::new();
-        for group in body.result {
-            let group_id = group.id.to_ascii_lowercase();
-            for entry in group.entries {
-                let key = stat_lookup_key(&group_id, &entry.text);
-                entries.entry(key).or_insert(entry.id);
-            }
-        }
+        let entries = parse_stats_response(body)?;
 
         if let Some(parent) = self.stats_store.cache_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -1220,6 +1233,21 @@ struct TradeAccountRaw {
 struct TradePriceRaw {
     amount: f64,
     currency: String,
+}
+
+fn parse_stats_response(body: TradeStatsResponse) -> Result<HashMap<String, String>> {
+    let mut entries = HashMap::new();
+    for group in body.result {
+        let group_id = group.id.to_ascii_lowercase();
+        for entry in group.entries {
+            let key = stat_lookup_key(&group_id, &entry.text);
+            entries.entry(key).or_insert(entry.id);
+        }
+    }
+    if entries.is_empty() {
+        anyhow::bail!("trade2 data/stats returned an empty stat index");
+    }
+    Ok(entries)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2001,6 +2029,76 @@ Item Level: 82
         });
         assert!(pricer.fresh_in_memory_stats(1030, &fresh).is_some());
         assert!(pricer.fresh_in_memory_stats(1060, &fresh).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_stats_response_is_rejected_preserving_stale_index_and_skipping_cache() {
+        // An empty HTTP 200 `{"result": []}` must fail parsing before overwriting disk/memory.
+        let empty: TradeStatsResponse = serde_json::from_str(r#"{"result": []}"#).unwrap();
+        assert!(parse_stats_response(empty).is_err());
+
+        let missing: TradeStatsResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(parse_stats_response(missing).is_err());
+
+        // End-to-end check against a local mock `/data/stats` returning HTTP 200 `{"result": []}`:
+        // stale in-memory/disk index is retained and `stats_stale == true` (forcing `skip_cache`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"result\":[]}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-stats-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(Trade2StatsStore::new(dir.clone()));
+        let mut prev_entries = HashMap::new();
+        prev_entries.insert(
+            stat_lookup_key("explicit", "+# to maximum life"),
+            "explicit.stat_life".into(),
+        );
+        let stale_disk = StatIndexDisk {
+            fetched_at_unix: 1, // expired
+            entries: prev_entries.clone(),
+        };
+        fs::write(&store.cache_path, serde_json::to_string(&stale_disk).unwrap()).unwrap();
+        *store.index.write().await = Some(stale_disk);
+
+        let pricer = Trade2Pricer::new_with_base(
+            Client::new(),
+            Arc::new(RateLimiter::new()),
+            store.clone(),
+            60,
+            format!("http://{addr}"),
+        );
+
+        let (loaded, stats_stale) = pricer
+            .load_or_fetch_stats(&RequestCancel::never())
+            .await
+            .expect("stale index must be preserved when remote returns empty result");
+        assert!(
+            stats_stale,
+            "empty remote stats must mark result stale so pricing sets skip_cache"
+        );
+        assert_eq!(loaded, prev_entries);
+
+        // Disk cache must still contain the previous non-empty index.
+        let disk_after: StatIndexDisk =
+            serde_json::from_str(&fs::read_to_string(&store.cache_path).unwrap()).unwrap();
+        assert_eq!(disk_after.entries, prev_entries);
+
+        let _ = server.await;
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

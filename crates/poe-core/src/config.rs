@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tracing::warn;
@@ -252,12 +252,22 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)
+        let mut file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to open config at {}", path.display()));
+            }
+        };
+        // Inspect owner & permissions on the ALREADY-OPEN file descriptor (avoids TOCTOU).
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open config at {}", path.display()))?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw).map_err(|e| {
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| {
             // Never include `e.to_string()` or source snippets because they can echo `poesessid`.
             let loc = e
                 .span()
@@ -276,16 +286,19 @@ impl Config {
             .poesessid
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
-            && let Ok(meta) = fs::metadata(path)
         {
             let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+            let expected_uid = current_euid().ok();
+            let owner_ok = expected_uid.is_some_and(|uid| meta.uid() == uid);
+            if !owner_ok || (mode & 0o077 != 0) {
                 warn!(
                     path = %path.display(),
+                    owner_uid = meta.uid(),
                     mode = format_args!("{mode:04o}"),
-                    "config.toml contains POESESSID but is readable by group/others; run `chmod 600 {}`",
+                    "refusing to use POESESSID from config.toml with unsafe owner/permissions; run `chmod 600 {}`",
                     path.display()
                 );
+                cfg.poesessid = None;
             }
         }
         Ok(cfg)
@@ -491,6 +504,32 @@ mod tests {
             fs::read_to_string(&cfg_path).unwrap(),
             "league = \"Custom\"\n"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_from_ignores_poesessid_when_file_is_group_or_world_readable() {
+        let base = std::env::temp_dir().join(format!(
+            "poe-overlay-sess-perm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+
+        fs::write(&cfg_path, "poesessid = \"SECRET_TOKEN_XYZ\"\n").unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let insecure_cfg = Config::load_from(&cfg_path).unwrap();
+        assert!(
+            insecure_cfg.poesessid.is_none(),
+            "POESESSID must not be used when config.toml is readable by group/others (0644)"
+        );
+
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let secure_cfg = Config::load_from(&cfg_path).unwrap();
+        assert_eq!(secure_cfg.poesessid.as_deref(), Some("SECRET_TOKEN_XYZ"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -258,19 +258,60 @@ pub async fn get_cursor_pos() -> Result<CursorPos> {
     Ok(parsed)
 }
 
+#[derive(Debug)]
+pub enum SendShortcutError {
+    /// Hyprland explicitly rejected the dispatch (e.g. window disappeared or invalid address),
+    /// so no synthetic `Ctrl+C` was sent to the game.
+    Rejected(String),
+    /// Transport/timeout/process error where `Ctrl+C` may or may not have reached the game.
+    Uncertain(anyhow::Error),
+}
+
+impl std::fmt::Display for SendShortcutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) => write!(f, "hyprctl rejected sendshortcut: {msg}"),
+            Self::Uncertain(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for SendShortcutError {}
+
+fn parse_dispatch_reply(stdout: &[u8]) -> std::result::Result<(), String> {
+    let text = String::from_utf8_lossy(stdout).trim().to_string();
+    if text.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else if text.is_empty() {
+        Err("empty hyprctl dispatch reply".into())
+    } else {
+        Err(text)
+    }
+}
+
 /// Send `Ctrl+C` directly to a specific verified window address (`address:0x...`) so
 /// focus changes cannot accidentally dispatch to a different window of the same class.
-pub async fn send_copy_shortcut_to_address(window_address: &str) -> Result<()> {
+///
+/// Verifies that Hyprland explicitly confirmed `"ok"` (since `hyprctl dispatch` can exit 0 while
+/// printing a dispatcher error such as `"Window not found"`), distinguishing explicit rejection
+/// (`Rejected`) from transport/timeout failures (`Uncertain`).
+pub async fn send_copy_shortcut_to_address(
+    window_address: &str,
+) -> std::result::Result<(), SendShortcutError> {
     let addr = window_address.trim();
     if addr.is_empty()
         || !addr.starts_with("0x")
         || !addr[2..].chars().all(|c| c.is_ascii_hexdigit())
     {
-        anyhow::bail!("invalid Hyprland window address: {window_address:?}");
+        return Err(SendShortcutError::Rejected(format!(
+            "invalid Hyprland window address: {window_address:?}"
+        )));
     }
     let arg = format!("CTRL, C, address:{addr}");
-    run_hyprctl(&["dispatch", "sendshortcut", &arg]).await?;
-    Ok(())
+    let stdout = run_hyprctl(&["dispatch", "sendshortcut", &arg])
+        .await
+        .map_err(SendShortcutError::Uncertain)?;
+    parse_dispatch_reply(&stdout).map_err(SendShortcutError::Rejected)
 }
 
 #[cfg(test)]
@@ -404,5 +445,24 @@ mod tests {
         assert_eq!(p.monitor_name, "HDMI-A-1");
         assert_eq!(p.margin_left, 2752 - 420 - 12);
         assert_eq!(p.margin_top, 12);
+    }
+
+    #[test]
+    fn parse_dispatch_reply_requires_explicit_ok_confirmation() {
+        assert!(parse_dispatch_reply(b"ok\n").is_ok());
+        assert!(parse_dispatch_reply(b"OK").is_ok());
+        assert_eq!(
+            parse_dispatch_reply(b"Window not found\n").unwrap_err(),
+            "Window not found"
+        );
+        assert!(parse_dispatch_reply(b"   \n").is_err());
+    }
+
+    #[tokio::test]
+    async fn send_copy_shortcut_rejects_invalid_address_as_explicit_rejection() {
+        let err = send_copy_shortcut_to_address("not-an-address")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendShortcutError::Rejected(_)));
     }
 }

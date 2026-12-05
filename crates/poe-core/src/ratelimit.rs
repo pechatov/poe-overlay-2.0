@@ -147,8 +147,6 @@ const POLICY_KEY_PREFIX: &str = "policy:";
 /// never expires while the first HTTP request could still be running or just hitting GGG.
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;
 const COLD_POST_TIMEOUT_MARGIN_SECS: u64 = 2;
-const DEFAULT_COLD_DISPATCH_PAUSE_SECS: u64 =
-    DEFAULT_HTTP_TIMEOUT_SECS + COLD_POST_TIMEOUT_MARGIN_SECS;
 
 /// Buckets plus state shared across routes. Once a route reports its `X-Rate-Limit-Policy`, it is
 /// aliased to ONE bucket per policy, so routes sharing a GGG quota reserve slots atomically from
@@ -166,9 +164,9 @@ struct Registry {
     probe_active: AtomicBool,
     /// Set on daemon shutdown: no new reservations; already-dispatched requests may finish.
     shutting_down: AtomicBool,
-    /// Persistence duration (seconds) for the `cold_inflight` crash-protection marker, sized to
-    /// `http_timeout_secs + COLD_POST_TIMEOUT_MARGIN_SECS`.
-    cold_dispatch_pause_secs: AtomicU64,
+    /// Configured HTTP request timeout (seconds); used both to size cold-bucket crash pauses
+    /// (`http_timeout + 2s`) and to pad persisted in-flight window deadlines (`http_timeout + period`).
+    http_timeout_secs: AtomicU64,
 }
 
 impl Default for Registry {
@@ -179,7 +177,7 @@ impl Default for Registry {
             global_blocked_until: Mutex::new(None),
             probe_active: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            cold_dispatch_pause_secs: AtomicU64::new(DEFAULT_COLD_DISPATCH_PAUSE_SECS),
+            http_timeout_secs: AtomicU64::new(DEFAULT_HTTP_TIMEOUT_SECS),
         }
     }
 }
@@ -188,10 +186,19 @@ impl Default for Registry {
 const PROBE_POLL: Duration = Duration::from_millis(25);
 
 impl Registry {
+    fn http_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.http_timeout_secs
+                .load(Ordering::SeqCst)
+                .min(MAX_SERVER_DURATION_SECS),
+        )
+    }
+
     fn cold_dispatch_pause(&self) -> Duration {
         Duration::from_secs(
-            self.cold_dispatch_pause_secs
+            self.http_timeout_secs
                 .load(Ordering::SeqCst)
+                .saturating_add(COLD_POST_TIMEOUT_MARGIN_SECS)
                 .clamp(COLD_POST_TIMEOUT_MARGIN_SECS, MAX_SERVER_DURATION_SECS),
         )
     }
@@ -200,9 +207,8 @@ impl Registry {
         let secs = http_timeout
             .as_secs()
             .saturating_add(u64::from(http_timeout.subsec_nanos() > 0))
-            .saturating_add(COLD_POST_TIMEOUT_MARGIN_SECS)
-            .clamp(COLD_POST_TIMEOUT_MARGIN_SECS, MAX_SERVER_DURATION_SECS);
-        self.cold_dispatch_pause_secs.store(secs, Ordering::SeqCst);
+            .min(MAX_SERVER_DURATION_SECS);
+        self.http_timeout_secs.store(secs, Ordering::SeqCst);
     }
 
     fn bucket_by_key(&self, key: &str) -> Arc<Bucket> {
@@ -344,6 +350,7 @@ impl Registry {
                 .collect()
         };
         let now = Instant::now();
+        let http_timeout = self.http_timeout();
         for (key, bucket) in other_buckets {
             let st = bucket.state.lock().unwrap();
             if st.rules.is_empty() {
@@ -353,7 +360,10 @@ impl Registry {
                 let rem = active
                     .then(|| {
                         let mut projected = tracked.clone();
-                        let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                        let exp = now
+                            + Duration::from_secs(tracked.rule.period_secs)
+                                .saturating_add(http_timeout)
+                                .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
                         projected
                             .unconfirmed_expiries
                             .extend(std::iter::repeat_n(exp, st.in_flight as usize + 1));
@@ -443,7 +453,7 @@ impl Registry {
                 .insert(route.to_string(), policy.to_string());
             if let Some(p) = persister {
                 let now = Instant::now();
-                let inflight = compute_inflight_deadlines(&st, now);
+                let inflight = compute_inflight_deadlines(&st, now, self.http_timeout());
                 let cold = cold_inflight_pause_for(&st, self.cold_dispatch_pause());
                 p.commit_bucket_snapshot(
                     &policy_key,
@@ -543,10 +553,11 @@ impl Registry {
 
             if let Some(p) = persister {
                 let now = Instant::now();
+                let http_timeout = self.http_timeout();
                 let cold_pause = self.cold_dispatch_pause();
-                let old_inflight = compute_inflight_deadlines(&old_st, now);
+                let old_inflight = compute_inflight_deadlines(&old_st, now, http_timeout);
                 let old_cold = cold_inflight_pause_for(&old_st, cold_pause);
-                let new_inflight = compute_inflight_deadlines(&new_st, now);
+                let new_inflight = compute_inflight_deadlines(&new_st, now, http_timeout);
                 let new_cold = cold_inflight_pause_for(&new_st, cold_pause);
                 p.commit_policy_switch_snapshot(
                     old_key,
@@ -762,7 +773,8 @@ fn after_response(
                             apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
                         if let Some(p) = persister {
                             let now = Instant::now();
-                            let inflight = compute_inflight_deadlines(&st, now);
+                            let inflight =
+                                compute_inflight_deadlines(&st, now, registry.http_timeout());
                             let cold =
                                 cold_inflight_pause_for(&st, registry.cold_dispatch_pause());
                             p.commit_bucket_snapshot(
@@ -880,7 +892,11 @@ fn quota_allows_this_permit(st: &BucketState, now: Instant) -> bool {
     true
 }
 
-fn compute_inflight_deadlines(st: &BucketState, now: Instant) -> Vec<(String, Option<Duration>)> {
+fn compute_inflight_deadlines(
+    st: &BucketState,
+    now: Instant,
+    http_timeout: Duration,
+) -> Vec<(String, Option<Duration>)> {
     st.rules
         .iter()
         .map(|tracked| {
@@ -888,7 +904,12 @@ fn compute_inflight_deadlines(st: &BucketState, now: Instant) -> Vec<(String, Op
             let rem = (st.in_flight > 0)
                 .then(|| {
                     let mut projected = tracked.clone();
-                    let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                    // GGG may accept an in-flight request anywhere up to `http_timeout` after
+                    // local dispatch, so its server-side window can run until `now + http_timeout + period`.
+                    let exp = now
+                        + Duration::from_secs(tracked.rule.period_secs)
+                            .saturating_add(http_timeout)
+                            .min(Duration::from_secs(MAX_SERVER_DURATION_SECS));
                     projected
                         .unconfirmed_expiries
                         .extend(std::iter::repeat_n(exp, st.in_flight as usize));
@@ -932,7 +953,7 @@ impl RateLimitPermit {
                 .entry(self.route.clone())
                 .or_insert(0) += 1;
             if let Some(persister) = self.persister.as_ref() {
-                let inflight = compute_inflight_deadlines(&st, now);
+                let inflight = compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                 let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                 persister.commit_bucket_snapshot(
                     &self.bucket_name,
@@ -965,7 +986,8 @@ impl RateLimitPermit {
                 st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
                 decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
                 if let Some(persister) = self.persister.as_ref() {
-                    let inflight = compute_inflight_deadlines(&st, now);
+                    let inflight =
+                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &self.bucket_name,
@@ -1035,7 +1057,8 @@ impl RateLimitPermit {
                     apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
-                    let inflight = compute_inflight_deadlines(&st, now);
+                    let inflight =
+                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     // Atomically clear any cold-dispatch marker and publish newly learned rules,
                     // deadlines, and any global Retry-After pause in a single disk snapshot.
@@ -1129,7 +1152,8 @@ impl Drop for RateLimitPermit {
                 }
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
-                    let inflight = compute_inflight_deadlines(&st, now);
+                    let inflight =
+                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &self.bucket_name,
@@ -1290,6 +1314,9 @@ struct DeadlinePersister {
     lock: Mutex<HashMap<String, u64>>,
     route_policies: Mutex<HashMap<String, String>>,
     bucket_rules: Mutex<HashMap<String, Vec<PersistedRule>>>,
+    /// HTTP timeout (seconds) added to persisted in-flight window expiries (`http_timeout + period`)
+    /// so a request accepted late by GGG cannot appear expired after a crash/restart.
+    http_timeout_secs: AtomicU64,
 }
 
 impl DeadlinePersister {
@@ -1321,6 +1348,7 @@ impl DeadlinePersister {
                 lock: Mutex::new(active_ms),
                 route_policies: Mutex::new(route_policies.clone()),
                 bucket_rules: Mutex::new(bucket_rules.clone()),
+                http_timeout_secs: AtomicU64::new(DEFAULT_HTTP_TIMEOUT_SECS),
             },
             LoadedLimiterState {
                 deadlines: restored,
@@ -1352,12 +1380,28 @@ impl DeadlinePersister {
         self.write_snapshot_locked(deadlines, &route_policies, &bucket_rules);
     }
 
+    fn set_http_timeout(&self, http_timeout: Duration) {
+        let secs = http_timeout
+            .as_secs()
+            .saturating_add(u64::from(http_timeout.subsec_nanos() > 0))
+            .min(MAX_SERVER_DURATION_SECS);
+        self.http_timeout_secs.store(secs, Ordering::SeqCst);
+    }
+
+    fn http_timeout_ms(&self) -> u64 {
+        self.http_timeout_secs
+            .load(Ordering::SeqCst)
+            .min(MAX_SERVER_DURATION_SECS)
+            .saturating_mul(1000)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_bucket_to_maps(
         guard: &mut HashMap<String, u64>,
         bucket_rules: &mut HashMap<String, Vec<PersistedRule>>,
         now: Instant,
         now_ms: u64,
+        http_timeout_ms: u64,
         key: &str,
         st: &BucketState,
         extra_pending: u32,
@@ -1371,7 +1415,11 @@ impl DeadlinePersister {
             .iter()
             .map(|t| {
                 let mut r = PersistedRule::capture(t, now, now_ms);
-                let until = now_ms + t.rule.period_secs.saturating_mul(1000);
+                // Pad pending in-flight hits by `http_timeout` because GGG may count the request
+                // late in its network lifetime; normal completion immediately replaces this snapshot.
+                let until = now_ms
+                    .saturating_add(http_timeout_ms)
+                    .saturating_add(t.rule.period_secs.saturating_mul(1000));
                 r.unconfirmed_until_unix_ms
                     .extend(std::iter::repeat_n(until, pending as usize));
                 r
@@ -1459,6 +1507,7 @@ impl DeadlinePersister {
             &mut bucket_rules,
             now,
             now_ms,
+            self.http_timeout_ms(),
             key,
             st,
             extra_pending,
@@ -1498,11 +1547,13 @@ impl DeadlinePersister {
         route_policies.insert(route.to_string(), new_policy.to_string());
 
         let mut bucket_rules = self.bucket_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let http_timeout_ms = self.http_timeout_ms();
         Self::apply_bucket_to_maps(
             &mut guard,
             &mut bucket_rules,
             now,
             now_ms,
+            http_timeout_ms,
             old_key,
             old_st,
             0,
@@ -1515,6 +1566,7 @@ impl DeadlinePersister {
             &mut bucket_rules,
             now,
             now_ms,
+            http_timeout_ms,
             new_key,
             new_st,
             0,
@@ -1532,17 +1584,20 @@ impl DeadlinePersister {
 
     /// Like `record_bucket_rules`, with every dispatched-but-unanswered request of this bucket
     /// (plus `extra`, e.g. a probe that may have used this quota) saved as an unconfirmed hit
-    /// expiring one window from now.
+    /// expiring `http_timeout + period` from now.
     fn record_bucket_rules_with(&self, key: &str, st: &BucketState, extra: u32) {
         let now = Instant::now();
         let now_ms = now_unix_ms();
+        let http_timeout_ms = self.http_timeout_ms();
         let pending = st.dispatched_in_flight + extra;
         let captured: Vec<PersistedRule> = st
             .rules
             .iter()
             .map(|t| {
                 let mut r = PersistedRule::capture(t, now, now_ms);
-                let until = now_ms + t.rule.period_secs.saturating_mul(1000);
+                let until = now_ms
+                    .saturating_add(http_timeout_ms)
+                    .saturating_add(t.rule.period_secs.saturating_mul(1000));
                 r.unconfirmed_until_unix_ms
                     .extend(std::iter::repeat_n(until, pending as usize));
                 r
@@ -1637,10 +1692,13 @@ impl RateLimiter {
     }
 
     /// Configure the HTTP client timeout used to size cold-bucket crash-protection markers
-    /// (`http_timeout + 2s` safety margin) so a cold first request cannot lose its crash pause
-    /// while it is still running.
+    /// (`http_timeout + 2s` safety margin) and pad persisted in-flight window deadlines
+    /// (`http_timeout + period`) so an unanswered request cannot expire before GGG finishes counting it.
     pub fn set_http_timeout(&self, http_timeout: Duration) {
         self.registry.set_http_timeout(http_timeout);
+        if let Some(p) = self.persister.as_ref() {
+            p.set_http_timeout(http_timeout);
+        }
     }
 
     /// Load a rate limiter that persists server-confirmed `Retry-After`, active penalties, and
@@ -1907,7 +1965,8 @@ impl RateLimiter {
                 let server_deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
                 if let Some(persister) = self.persister.as_ref() {
                     let now = Instant::now();
-                    let inflight = compute_inflight_deadlines(&st, now);
+                    let inflight =
+                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
                         &key,
@@ -2031,19 +2090,14 @@ fn apply_headers_to_state(
         (RateLimitScope::Account, "x-rate-limit-account"),
     ] {
         let state_key = format!("{prefix}-state");
-        match (
-            joined_header_values(headers, prefix),
-            joined_header_values(headers, &state_key),
-        ) {
-            (Some(limit_hdr), Some(state_hdr)) => {
-                parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, &limit_hdr, &state_hdr));
-            }
-            // GGG omitted the limit definition: the confirmed counters still apply to the windows
-            // we already know (matched by scope and period).
-            (None, Some(state_hdr)) => {
-                parsed_rules.extend(rules_from_state_only(scope, &state_hdr, &state.rules));
-            }
-            _ => {}
+        if let Some(state_hdr) = joined_header_values(headers, &state_key) {
+            let limit_hdr = joined_header_values(headers, prefix);
+            parsed_rules.extend(parse_scope_rules_with_known(
+                scope,
+                limit_hdr.as_deref(),
+                &state_hdr,
+                &state.rules,
+            ));
         }
     }
     for (scope_label, dur) in state_header_penalties(headers) {
@@ -2352,34 +2406,59 @@ pub fn parse_ggg_rate_limit(limit_hdr: &str, state_hdr: &str) -> Vec<RateLimitRu
     parse_ggg_rate_limit_scoped(RateLimitScope::Ip, limit_hdr, state_hdr)
 }
 
-/// Build rules from a `*-State` header whose limit header is missing, reusing the limit of each
-/// already-known window with the same scope and period. Unknown windows are skipped (their limit
-/// cannot be inferred).
-fn rules_from_state_only(
+/// Parse all `(scope, period)` entries from `state_hdr`, matching against `limit_hdr` when
+/// provided and falling back per-(scope, period) to `known` rules whenever `limit_hdr` is absent
+/// OR partial (omits an already-known window whose confirmed state IS present in `state_hdr`).
+fn parse_scope_rules_with_known(
     scope: RateLimitScope,
+    limit_hdr: Option<&str>,
     state_hdr: &str,
     known: &[TrackedRule],
 ) -> Vec<RateLimitRule> {
-    state_hdr
-        .split(',')
-        .filter_map(|entry| {
-            let parts: Vec<&str> = entry.trim().split(':').collect();
-            if parts.len() != 3 {
-                return None;
-            }
-            let hits = parts[0].parse::<u32>().ok()?;
-            let period = parts[1].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
-            let active_penalty = parts[2].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
-            let prev = known
-                .iter()
-                .find(|t| t.rule.scope == scope && t.rule.period_secs == period)?;
-            Some(RateLimitRule {
+    let mut out = match limit_hdr {
+        Some(lh) => parse_ggg_rate_limit_scoped(scope, lh, state_hdr),
+        None => Vec::new(),
+    };
+
+    // Group remaining state entries by period (taking most conservative max hits/penalty per period)
+    // and match each omitted period against previously known rules for `(scope, period)`.
+    let mut state_by_period: HashMap<u64, (u32, u64)> = HashMap::new();
+    for entry in state_hdr.split(',') {
+        let parts: Vec<&str> = entry.trim().split(':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let (Ok(hits), Ok(period), Ok(active_penalty)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let period = period.min(MAX_SERVER_DURATION_SECS);
+        let active_penalty = active_penalty.min(MAX_SERVER_DURATION_SECS);
+        let slot = state_by_period.entry(period).or_insert((0, 0));
+        slot.0 = slot.0.max(hits);
+        slot.1 = slot.1.max(active_penalty);
+    }
+
+    for (period, (hits, active_penalty)) in state_by_period {
+        if out.iter().any(|r| r.scope == scope && r.period_secs == period) {
+            continue;
+        }
+        if let Some(prev) = known
+            .iter()
+            .find(|t| t.rule.scope == scope && t.rule.period_secs == period)
+        {
+            out.push(RateLimitRule {
                 current_hits: hits,
                 active_penalty_secs: active_penalty,
                 ..prev.rule.clone()
-            })
-        })
-        .collect()
+            });
+        }
+    }
+
+    out
 }
 
 pub fn parse_ggg_rate_limit_scoped(
@@ -4435,5 +4514,85 @@ mod tests {
         .expect("undispatched permit from old policy must not falsely block last free slot on new policy")
         .expect("not cancelled");
         drop(reacquired);
+    }
+
+    #[tokio::test]
+    async fn crashed_inflight_request_on_known_window_survives_past_local_period_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-known-inflight-timeout-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("1:1:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("0:1:0"),
+        );
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            rl1.set_http_timeout(Duration::from_secs(4));
+            rl1.update_from_headers("trade2_known_short", &h, 200);
+
+            // Dispatch a request that fills the 1-second window and crash before any response.
+            let mut p = rl1.acquire("trade2_known_short").await;
+            assert!(p.mark_dispatched());
+            std::mem::forget(p);
+        }
+
+        // Wait PAST the local 1-second window (`period_secs = 1`), while still well within the
+        // `http_timeout (4s) + period (1s)` conservative server-side window.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        let rl2 = RateLimiter::load(dir.clone());
+        let st = rl2.status("trade2_known_short");
+        assert!(
+            st.throttled && st.wait_secs >= 2,
+            "persisted in-flight request must remain active past local 1s period until http_timeout + period elapses: got {:?}",
+            st
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_limit_header_still_applies_confirmed_state_for_known_omitted_window() {
+        let rl = RateLimiter::new();
+        let mut init = HeaderMap::new();
+        init.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60,15:60:300"),
+        );
+        init.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0,1:60:0"),
+        );
+        rl.update_from_headers("trade2_search", &init, 200);
+
+        // Server omits the 60s limit definition from X-Rate-Limit-Ip, but X-Rate-Limit-Ip-State
+        // confirms 15/15 on the already-known 60s window!
+        let mut partial = HeaderMap::new();
+        partial.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60"),
+        );
+        partial.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("2:10:0,15:60:0"),
+        );
+        rl.update_from_headers("trade2_search", &partial, 200);
+
+        let st = rl.status("trade2_search");
+        assert!(
+            st.throttled && st.wait_secs >= 55,
+            "confirmed 15/15 state for omitted 60s window must throttle immediately: got {:?}",
+            st
+        );
     }
 }

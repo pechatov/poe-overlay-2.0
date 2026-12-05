@@ -801,12 +801,17 @@ async fn handle_price_check(
                 let mut capture_arm = Some(state.clipboard.arm_capture());
                 let dispatch_start_mono_ms = now_monotonic_ms();
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
-                    state.send_shortcut_guard.lock().unwrap().record_outcome(
-                        target_address.clone(),
-                        text_seq_before,
-                        state.clipboard.text_offer_seq(),
-                        false,
-                    );
+                    // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
+                    // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.
+                    // Only transport/timeout failures (`Uncertain`) leave a potentially pending Ctrl+C.
+                    if matches!(e, hypr::SendShortcutError::Uncertain(_)) {
+                        state.send_shortcut_guard.lock().unwrap().record_outcome(
+                            target_address.clone(),
+                            text_seq_before,
+                            state.clipboard.text_offer_seq(),
+                            false,
+                        );
+                    }
                     return ClientResponse::Error {
                         message: format!("sendshortcut failed: {e}"),
                     };

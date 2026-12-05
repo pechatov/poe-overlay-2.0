@@ -414,7 +414,7 @@ impl Trade2Pricer {
             .json()
             .await
             .context("failed to decode trade2 search JSON")?;
-        Ok(parsed)
+        validate_search_response(parsed)
     }
 
     async fn fetch_listings(
@@ -1056,10 +1056,21 @@ fn truncate(s: &str, max: usize) -> &str {
 #[derive(Debug, Deserialize)]
 struct TradeSearchResponse {
     id: String,
-    #[serde(default)]
     result: Vec<String>,
-    #[serde(default)]
     total: usize,
+}
+
+fn validate_search_response(parsed: TradeSearchResponse) -> Result<TradeSearchResponse> {
+    if parsed.id.trim().is_empty() {
+        anyhow::bail!("trade2 search response has empty query id");
+    }
+    if parsed.result.is_empty() && parsed.total > 0 {
+        anyhow::bail!(
+            "trade2 search response is inconsistent: empty result with total={}",
+            parsed.total
+        );
+    }
+    Ok(parsed)
 }
 
 /// Parse an explicit fractional pricing note such as `~b/o 100/10 exalted` or `~price 50/5 divine`.
@@ -2388,5 +2399,28 @@ Mirrored"#;
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_or_contradictory_trade2_search_response_errors_instead_of_empty_market() {
+        // Missing `result` must fail decoding rather than defaulting to empty market.
+        assert!(serde_json::from_str::<TradeSearchResponse>(r#"{"id":"q1","total":5}"#).is_err());
+        // Missing `total` must also fail decoding.
+        assert!(serde_json::from_str::<TradeSearchResponse>(r#"{"id":"q1","result":[]}"#).is_err());
+
+        // Contradictory empty `result` with positive `total` must error instead of returning
+        // a cacheable "No matching listings found".
+        let bad: TradeSearchResponse =
+            serde_json::from_str(r#"{"id":"q1","result":[],"total":42}"#).unwrap();
+        assert!(validate_search_response(bad).is_err());
+
+        // Legitimate empty market (`total == 0`, `result == []`) and populated result succeed.
+        let empty_ok: TradeSearchResponse =
+            serde_json::from_str(r#"{"id":"q1","result":[],"total":0}"#).unwrap();
+        assert!(validate_search_response(empty_ok).is_ok());
+
+        let populated_ok: TradeSearchResponse =
+            serde_json::from_str(r#"{"id":"q1","result":["abc"],"total":1}"#).unwrap();
+        assert!(validate_search_response(populated_ok).is_ok());
     }
 }

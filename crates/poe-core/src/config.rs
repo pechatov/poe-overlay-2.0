@@ -196,10 +196,16 @@ impl Config {
         Self::config_dir().join("config.toml")
     }
 
-    pub fn cache_dir() -> PathBuf {
-        dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("poe-overlay")
+    /// Per-user cache directory, created/verified private (`0700`, owned by us, not a symlink) so
+    /// quotes and rate-limit deadlines cannot be planted or redirected by other users. Without an
+    /// XDG cache dir it falls back to the per-user `XDG_RUNTIME_DIR`, never a shared `/tmp` path.
+    pub fn cache_dir() -> Result<PathBuf> {
+        let dir = match dirs::cache_dir() {
+            Some(base) => base.join("poe-overlay"),
+            None => Self::runtime_dir()?.join("cache"),
+        };
+        ensure_private_dir(&dir)?;
+        Ok(dir)
     }
 
     /// Resolve a user-private runtime directory for IPC sockets and lockfiles.

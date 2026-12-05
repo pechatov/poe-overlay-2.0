@@ -186,12 +186,8 @@ impl Trade2Pricer {
             None
         };
 
-        // Auto-widen if Narrow produced too few listings on a Rare item or rolled Unique.
         if !cancel.is_cancelled()
-            && mode == SearchMode::Narrow
-            && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Unique)
-            && search.result.len() < config.pricing.min_listings_before_widen
-            && built.matched_mods > 0
+            && should_auto_widen(item, mode, search.result.len(), built.matched_mods, config)
         {
             let wide = build_search_query(item, &stats_map, config, SearchMode::Wide);
             if wide.has_comparability {
@@ -346,9 +342,9 @@ impl Trade2Pricer {
         payload: &Value,
         cancel: &RequestCancel,
     ) -> Result<TradeSearchResponse> {
-        let Some(mut permit) = self
+        let Some(permit) = self
             .rate_limiter
-            .acquire_cancellable("trade2_search", cancel)
+            .acquire_dispatch("trade2_search", cancel)
             .await
         else {
             return Err(PricingError::Cancelled.into());
@@ -360,7 +356,6 @@ impl Trade2Pricer {
             url_encode(league)
         );
         debug!(%url, "POST trade2 search");
-        permit.mark_dispatched();
         let resp = self.http.post(&url).json(payload).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -389,9 +384,9 @@ impl Trade2Pricer {
         is_stackable: bool,
         cancel: &RequestCancel,
     ) -> Result<Vec<Listing>> {
-        let Some(mut permit) = self
+        let Some(permit) = self
             .rate_limiter
-            .acquire_cancellable("trade2_fetch", cancel)
+            .acquire_dispatch("trade2_fetch", cancel)
             .await
         else {
             return Err(PricingError::Cancelled.into());
@@ -404,7 +399,6 @@ impl Trade2Pricer {
             url_encode(realm)
         );
         debug!(count = ids.len(), "GET trade2 fetch");
-        permit.mark_dispatched();
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -515,9 +509,9 @@ impl Trade2Pricer {
         now: u64,
         cancel: &RequestCancel,
     ) -> Result<HashMap<String, String>> {
-        let Some(mut permit) = self
+        let Some(permit) = self
             .rate_limiter
-            .acquire_cancellable("trade2_data", cancel)
+            .acquire_dispatch("trade2_data", cancel)
             .await
         else {
             return Err(PricingError::Cancelled.into());
@@ -525,7 +519,6 @@ impl Trade2Pricer {
 
         info!("fetching trade2 stat definitions");
         let url = format!("{TRADE2_BASE}/data/stats");
-        permit.mark_dispatched();
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         permit.finish_with_headers(resp.headers(), status.as_u16());
@@ -576,15 +569,14 @@ pub async fn discover_active_league(
     realm: &str,
     cancel: &RequestCancel,
 ) -> Result<String> {
-    let Some(mut permit) = rate_limiter
-        .acquire_cancellable("trade2_data", cancel)
+    let Some(permit) = rate_limiter
+        .acquire_dispatch("trade2_data", cancel)
         .await
     else {
         return Err(PricingError::Cancelled.into());
     };
 
     let url = format!("{TRADE2_BASE}/data/leagues");
-    permit.mark_dispatched();
     let (status, body) = send_detached(permit, http.get(&url), cancel).await?;
 
     if !status.is_success() {
@@ -1049,6 +1041,25 @@ fn parse_fractional_note_ratio(note: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// Auto-widen a Narrow search that returned fewer than `min_listings_before_widen` results for
+/// a Rare, Magic or rolled Unique item whose query matched at least one mod (the Wide query is
+/// still checked for comparability before it is sent).
+fn should_auto_widen(
+    item: &ParsedItem,
+    mode: SearchMode,
+    narrow_results: usize,
+    matched_mods: usize,
+    config: &Config,
+) -> bool {
+    mode == SearchMode::Narrow
+        && matches!(
+            item.rarity,
+            ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Unique
+        )
+        && narrow_results < config.pricing.min_listings_before_widen
+        && matched_mods > 0
+}
+
 /// Parse a whole-number-or-decimal note price such as `~b/o 50 exalted` (no `a/b` ratio).
 fn parse_plain_note_amount(note: &str) -> Option<f64> {
     let mut tokens = note.split_whitespace();
@@ -1494,6 +1505,37 @@ Item Level: 80
             "false"
         );
         assert_eq!(built.matched_mods, 1);
+    }
+
+    #[test]
+    fn empty_narrow_search_auto_widens_magic_items_with_comparable_wide_query() {
+        let raw = r#"Item Class: Tablets
+Rarity: Magic
+Teeming Breach Precursor Tablet of Radiance
+--------
+Item Level: 80
+--------
+10% increased Quantity of Items found in your Maps"#;
+        let item = parse_item(raw).unwrap();
+        let mut stats = HashMap::new();
+        stats.insert(
+            stat_lookup_key("explicit", "#% increased quantity of items found in your maps"),
+            "explicit.stat_tablet_iiq".into(),
+        );
+        let cfg = Config::default();
+        let narrow = build_search_query(&item, &stats, &cfg, SearchMode::Narrow);
+        assert!(should_auto_widen(&item, SearchMode::Narrow, 0, narrow.matched_mods, &cfg));
+        let wide = build_search_query(&item, &stats, &cfg, SearchMode::Wide);
+        assert!(wide.has_comparability, "Magic tablet must have a sendable Wide query");
+
+        assert!(!should_auto_widen(&item, SearchMode::Wide, 0, narrow.matched_mods, &cfg));
+        assert!(!should_auto_widen(
+            &item,
+            SearchMode::Narrow,
+            cfg.pricing.min_listings_before_widen,
+            narrow.matched_mods,
+            &cfg
+        ));
     }
 
     #[test]

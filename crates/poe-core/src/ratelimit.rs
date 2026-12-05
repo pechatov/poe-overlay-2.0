@@ -164,6 +164,24 @@ impl Registry {
         }
     }
 
+    /// Longest wait of any known policy bucket. A route whose policy is still unknown (cold and
+    /// unaliased) may share one of them, so its first request conservatively waits for all.
+    /// Called while holding a route bucket's lock; lock order route -> policy is safe.
+    fn max_policy_delay(&self) -> Option<Duration> {
+        let policy_buckets: Vec<Arc<Bucket>> = {
+            let guard = self.buckets.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(key, _)| key.starts_with(POLICY_KEY_PREFIX))
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
+        policy_buckets
+            .iter()
+            .filter_map(|b| compute_delay(&b.state.lock().unwrap()))
+            .max()
+    }
+
     fn global_delay(&self, now: Instant) -> Option<Duration> {
         self.global_blocked_until
             .lock()
@@ -402,12 +420,20 @@ impl RateLimitPermit {
     ///
     /// If in-flight requests fill any tracked window, a conservative deadline is persisted BEFORE
     /// dispatch so a daemon crash before the response cannot reopen the exhausted window.
-    pub fn mark_dispatched(&mut self) {
-        self.dispatched = true;
+    ///
+    /// Returns `false` (leaving the permit undispatched, so dropping it consumes no quota) when an
+    /// API-wide pause was published after this permit was issued: the global check runs last,
+    /// after the possibly slow disk write, right before the caller sends.
+    pub fn mark_dispatched(&mut self) -> bool {
         if let Some(persister) = self.persister.as_ref() {
             let st = self.state.lock().unwrap();
             sync_inflight_deadlines(&st, &self.bucket_name, persister);
         }
+        if self.registry.global_delay(Instant::now()).is_some() {
+            return false;
+        }
+        self.dispatched = true;
+        true
     }
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
@@ -753,6 +779,22 @@ impl RateLimiter {
             .expect("never-cancelling acquire cannot cancel")
     }
 
+    /// Acquire a permit already marked dispatched: if an API-wide pause lands between issuing the
+    /// permit and dispatch, the unused permit is released and the wait starts over.
+    pub async fn acquire_dispatch(
+        &self,
+        bucket_name: &str,
+        cancel: &RequestCancel,
+    ) -> Option<RateLimitPermit> {
+        loop {
+            let mut permit = self.acquire_cancellable(bucket_name, cancel).await?;
+            if permit.mark_dispatched() {
+                return Some(permit);
+            }
+            debug!(bucket = bucket_name, "API paused before dispatch; waiting again");
+        }
+    }
+
     /// Wait until this bucket allows another request, or return `None` immediately if `cancel` triggers.
     pub async fn acquire_cancellable(
         &self,
@@ -788,7 +830,14 @@ impl RateLimiter {
                     // lock; it is published before any disk write or bucket visit), so no route
                     // can slip a request through after a `Retry-After` was received.
                     let now = Instant::now();
-                    match compute_delay(&st).max(self.registry.global_delay(now)) {
+                    let unknown_policy_delay = (st.rules.is_empty()
+                        && !key.starts_with(POLICY_KEY_PREFIX))
+                    .then(|| self.registry.max_policy_delay())
+                    .flatten();
+                    match compute_delay(&st)
+                        .max(self.registry.global_delay(now))
+                        .max(unknown_policy_delay)
+                    {
                         Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
                         _ => {
                             st.in_flight = st.in_flight.saturating_add(1);
@@ -2097,6 +2146,56 @@ mod tests {
         assert!(
             status.throttled,
             "the earlier 1/2 observation plus the headerless hit must exhaust the policy bucket: {status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_published_after_permit_issue_blocks_dispatch() {
+        let rl = Arc::new(RateLimiter::new());
+        let mut permit = rl.acquire("trade2_search").await;
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("60"),
+        );
+        rl.update_from_headers("trade2_data", &h, 429);
+
+        assert!(
+            !permit.mark_dispatched(),
+            "a 429 received between permit issue and send must stop the send"
+        );
+        drop(permit);
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(150),
+            rl.acquire_dispatch("trade2_search", &RequestCancel::never()),
+        )
+        .await;
+        assert!(blocked.is_err(), "acquire_dispatch must wait out the pause");
+    }
+
+    #[tokio::test]
+    async fn first_request_of_unknown_policy_route_waits_for_exhausted_policy() {
+        let rl = RateLimiter::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-shared-policy"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("2:60:0"),
+        );
+        rl.update_from_headers("route_known", &h, 200);
+
+        let first = tokio::time::timeout(Duration::from_millis(150), rl.acquire("route_new")).await;
+        assert!(
+            first.is_err(),
+            "a route of still-unknown policy must not bypass an exhausted known policy"
         );
     }
 

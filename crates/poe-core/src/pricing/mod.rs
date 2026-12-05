@@ -128,7 +128,7 @@ pub struct PricingEngine {
 
 impl PricingEngine {
     pub fn new(config: Config) -> Result<Self> {
-        let cache_dir = Config::cache_dir();
+        let cache_dir = Config::cache_dir()?;
         Self::new_with_shared(
             config,
             Arc::new(RateLimiter::load(cache_dir.clone())),

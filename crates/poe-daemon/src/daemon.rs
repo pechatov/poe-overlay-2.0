@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -30,6 +30,12 @@ const UI_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const UI_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reply line the UI writes from its GTK main loop for every `Ping`.
 const UI_PONG: &str = "pong";
+
+/// Control-socket limits so a misbehaving local client cannot exhaust tasks or memory and
+/// starve `status`/`hide`: one JSON request line per connection (raw item text included).
+const MAX_IPC_CLIENTS: usize = 32;
+const MAX_IPC_REQUEST_BYTES: u64 = 256 * 1024;
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckToken {
@@ -169,6 +175,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
 
     let ctl_listener = UnixListener::bind(&ctl_path)
         .with_context(|| format!("failed to bind {}", ctl_path.display()))?;
+    let ipc_slots = Arc::new(tokio::sync::Semaphore::new(MAX_IPC_CLIENTS));
     let ui_listener = UnixListener::bind(&ui_path)
         .with_context(|| format!("failed to bind {}", ui_path.display()))?;
 
@@ -180,7 +187,7 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
         "poe-overlay headless daemon started"
     );
 
-    let cache_dir = Config::cache_dir();
+    let cache_dir = Config::cache_dir()?;
     let rate_limiter = Arc::new(RateLimiter::load(cache_dir.clone()));
     let cache = Arc::new(PriceCache::load(cache_dir.clone()));
     let stats_store = Arc::new(Trade2StatsStore::new(cache_dir));
@@ -247,8 +254,13 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
             accepted = ctl_listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(slot) = ipc_slots.clone().try_acquire_owned() else {
+                            warn!("too many concurrent IPC clients; dropping connection");
+                            continue;
+                        };
                         let st = state.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             if let Err(e) = handle_client(stream, st).await {
                                 warn!(error = %e, "IPC client handler error");
                             }
@@ -296,9 +308,13 @@ fn acquire_exclusive_daemon_lock(lock_path: &Path) -> Result<File> {
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let Some(line) = lines.next_line().await? else {
-        return Ok(());
+    let line = match read_bounded_request_line(reader).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(message) => {
+            write_response(&mut writer, &ClientResponse::Error { message }).await?;
+            return Ok(());
+        }
     };
 
     let req: ClientRequest = match serde_json::from_str(&line) {
@@ -404,6 +420,25 @@ async fn reload_config(state: &DaemonState) -> ClientResponse {
 
     ClientResponse::Ok {
         message: Some("config reloaded".into()),
+    }
+}
+
+/// Read one newline-terminated request within `MAX_IPC_REQUEST_BYTES` and `IPC_READ_TIMEOUT`.
+/// `Ok(None)` means the client closed (or stalled) without sending a request.
+async fn read_bounded_request_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+) -> std::result::Result<Option<String>, String> {
+    let mut limited = BufReader::new(reader.take(MAX_IPC_REQUEST_BYTES));
+    let mut line = String::new();
+    let read = tokio::time::timeout(IPC_READ_TIMEOUT, limited.read_line(&mut line)).await;
+    match read {
+        Err(_) => Ok(None),
+        Ok(Err(e)) => Err(format!("failed to read request: {e}")),
+        Ok(Ok(0)) => Ok(None),
+        Ok(Ok(n)) if !line.ends_with('\n') && n as u64 >= MAX_IPC_REQUEST_BYTES => Err(format!(
+            "request exceeds {MAX_IPC_REQUEST_BYTES} bytes"
+        )),
+        Ok(Ok(_)) => Ok(Some(line)),
     }
 }
 
@@ -609,23 +644,33 @@ async fn handle_price_check(
             let maybe_event = {
                 let _capture_arm = state.clipboard.arm_capture();
                 let dispatch_start_mono_ms = now_monotonic_ms();
-                if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
-                    return ClientResponse::Error {
-                        message: format!("sendshortcut failed: {e}"),
-                    };
-                }
-
-                // Abort on `Hide`/newer hotkey right away: this drops the capture arm (no unrelated
-                // one-shot copy gets read) and releases `capture_lock` for the next check.
-                tokio::select! {
+                let capture = async {
+                    hypr::send_copy_shortcut_to_address(&target_address)
+                        .await
+                        .map_err(|e| format!("sendshortcut failed: {e}"))?;
+                    Ok::<_, String>(
+                        state
+                            .clipboard
+                            .wait_for_fresh_event(
+                                watch_epoch,
+                                seq_before,
+                                dispatch_start_mono_ms,
+                                Duration::from_millis(cfg.clipboard.copy_timeout_ms),
+                            )
+                            .await,
+                    )
+                };
+                // The whole armed section (slow `hyprctl` included) aborts on `Hide`/newer hotkey:
+                // this drops the capture arm, so no unrelated one-shot copy is read, and releases
+                // `capture_lock` for the next check.
+                let outcome = tokio::select! {
                     biased;
-                    _ = state.gen_coord.invalidated(check_token) => None,
-                    ev = state.clipboard.wait_for_fresh_event(
-                        watch_epoch,
-                        seq_before,
-                        dispatch_start_mono_ms,
-                        Duration::from_millis(cfg.clipboard.copy_timeout_ms),
-                    ) => ev,
+                    _ = state.gen_coord.invalidated(check_token) => Ok(None),
+                    res = capture => res,
+                };
+                match outcome {
+                    Ok(ev) => ev,
+                    Err(message) => return ClientResponse::Error { message },
                 }
             };
 
@@ -1054,6 +1099,9 @@ impl UiSupervisor {
 
                         let (reader, mut writer) = stream.into_split();
                         let sup_cleanup = supervisor.clone();
+                        // The child that owns this connection; recovery must never touch a
+                        // replacement spawned later (e.g. by ReloadConfig).
+                        let child_at_accept = supervisor.child.lock().await.as_ref().map(|c| c.id);
 
                         tokio::spawn(async move {
                             let mut read_lines = BufReader::new(reader).lines();
@@ -1129,9 +1177,15 @@ impl UiSupervisor {
                                 }
                             }
                             if unresponsive {
-                                // Kills the hung child (Quit is not processed by a stuck main loop)
-                                // and respawns; the live card is replayed on reconnect.
-                                sup_cleanup.restart_child().await;
+                                // Force-kill only the child behind this connection (a stuck main
+                                // loop never processes Quit), then respawn unless a healthy
+                                // replacement is already connected; the live card is replayed.
+                                if let Some(child_id) = child_at_accept {
+                                    sup_cleanup.stop_child_by_id(child_id, true).await;
+                                }
+                                if !sup_cleanup.shutting_down.load(Ordering::SeqCst) {
+                                    sup_cleanup.ensure_running().await;
+                                }
                             }
                         });
                     }
@@ -1448,6 +1502,30 @@ mod tests {
         assert!(second.is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_request_reader_enforces_size_and_newline() {
+        let ok = read_bounded_request_line(&b"{\"Status\":null}\n"[..]).await;
+        assert_eq!(ok.unwrap().as_deref(), Some("{\"Status\":null}\n"));
+
+        assert_eq!(read_bounded_request_line(&b""[..]).await.unwrap(), None);
+
+        let huge = vec![b'a'; (MAX_IPC_REQUEST_BYTES + 10) as usize];
+        let err = read_bounded_request_line(&huge[..]).await.unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ipc_request_reader_gives_up_on_stalled_client() {
+        let (_client, server) = tokio::io::duplex(64);
+        let read = tokio::time::timeout(
+            IPC_READ_TIMEOUT + Duration::from_secs(1),
+            read_bounded_request_line(server),
+        )
+        .await
+        .expect("reader must give up on its own deadline");
+        assert_eq!(read.unwrap(), None);
     }
 
     #[tokio::test]

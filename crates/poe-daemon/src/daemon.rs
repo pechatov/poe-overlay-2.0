@@ -188,10 +188,6 @@ fn offer_confirms_dispatch(
 }
 
 impl SendShortcutGuard {
-    fn has_pending(&self) -> bool {
-        self.unconfirmed.is_some()
-    }
-
     fn check_and_clear_for_dispatch(
         &mut self,
         target_address: &str,
@@ -257,7 +253,7 @@ struct DaemonState {
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
 
-pub async fn run(no_preload_ui: bool) -> Result<()> {
+pub async fn run(no_preload_ui: bool) -> Result<File> {
     let config = Config::load()?;
     let _ = config.save_default_if_missing();
 
@@ -432,11 +428,14 @@ pub async fn run(no_preload_ui: bool) -> Result<()> {
             .rate_limiter
             .persist_unanswered_pause(SHUTDOWN_UNANSWERED_MIN_PAUSE.max(http_timeout));
     }
+    // Seal rate-limit disk persistence before exiting so no lingering background task can
+    // overwrite `ratelimit_deadlines.json` once `main` shuts down the runtime and releases `daemon_lock`.
+    state.rate_limiter.seal_persistence();
     state.clipboard.disable().await;
     state.ui.shutdown().await;
     let _ = fs::remove_file(&ctl_path);
     let _ = fs::remove_file(&ui_path);
-    Ok(())
+    Ok(daemon_lock)
 }
 
 /// Bound graceful shutdown draining so the daemon always finishes and persists a conservative
@@ -1040,12 +1039,24 @@ async fn handle_price_check(
             // `send_shortcut` is best-effort: event ordering narrows, but cannot prove, that the
             // captured selection came from the game. `copy_mode = "manual"` is the strict mode.
             //
-            // If an earlier `send_shortcut` to this same window timed out without any subsequent
-            // post-barrier text clipboard offer, flush the Wayland socket once to check whether
-            // that delayed copy has since landed; if not, refuse auto-copy and prompt manual Ctrl+C.
-            if state.send_shortcut_guard.lock().unwrap().has_pending() {
-                let _ = state.clipboard.sync_checkpoint().await;
-            }
+            // 1. Run a bounded `wl_display::sync` barrier while disarmed so every pre-existing
+            //    compositor selection (including partial/split wire messages) is flushed and
+            //    destroyed without calling `offer.receive`.
+            let Some((watch_epoch, _seq_after_barrier)) = state
+                .clipboard
+                .sync_checkpoint_within(MAX_PRE_DISPATCH_BARRIER)
+                .await
+            else {
+                warn!("clipboard subscriber sync failed or timed out; skipping sendshortcut");
+                return ClientResponse::Ok {
+                    message: Some(
+                        "clipboard subscriber unavailable or busy; press Ctrl+C manually".into(),
+                    ),
+                };
+            };
+
+            // 2. If an earlier `send_shortcut` to this same window timed out without any
+            //    subsequent post-dispatch text offer, refuse auto-copy and prompt manual Ctrl+C.
             if state
                 .send_shortcut_guard
                 .lock()
@@ -1078,8 +1089,10 @@ async fn handle_price_check(
                     ),
                 };
             }
-            // Hyprland has no atomic "send only if focused" dispatch, so re-check the active
-            // window right before the Wayland sync-and-arm barrier and Ctrl+C injection.
+
+            // 3. Hyprland has no atomic "send only if focused" dispatch, so run the final focus
+            //    verification AFTER the Wayland sync barrier, as the VERY LAST await before
+            //    arming capture and injecting Ctrl+C, then re-check request validity.
             if !cfg.ignore_focus_guard {
                 match verify_focus_unchanged(&target_address).await {
                     Ok(true) => {}
@@ -1101,34 +1114,28 @@ async fn handle_price_check(
                 };
             }
 
-            // Synchronize with the Wayland subscriber thread via `wl_display::sync` and arm
-            // `offer.receive` strictly AFTER `wl_callback::done` in the compositor's FIFO byte
-            // stream: every pre-barrier selection (including partial/split messages already in
-            // the reader's buffer) is destroyed unarmed and numbered `<= seq_before`.
+            // 4. Synchronously arm capture RIGHT at dispatch (zero awaits between focus verification
+            //    and `sendshortcut`): any selection processed between `wl_callback::done` and now
+            //    (e.g. during focus check) has `seq <= seq_before_dispatch` and was already
+            //    destroyed unarmed, so it can never be accepted when the game does not reply.
             //
             // Separate display cancellation from capture completion: once Ctrl+C has been handed
             // to `hyprctl`, hold `capture_lock` until either the game's selection arrives (and is
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let Some((capture_arm, watch_epoch, seq_before)) = state
-                    .clipboard
-                    .arm_capture_synced(MAX_PRE_DISPATCH_BARRIER)
-                    .await
+                let Some((capture_arm, seq_before_dispatch)) =
+                    state.clipboard.arm_capture_at_dispatch(watch_epoch)
                 else {
-                    warn!("clipboard subscriber sync/arm failed or timed out; skipping sendshortcut");
+                    warn!("clipboard subscriber reconnected before dispatch; skipping sendshortcut");
                     return ClientResponse::Ok {
                         message: Some(
-                            "clipboard subscriber unavailable or busy; press Ctrl+C manually".into(),
+                            "clipboard subscriber reconnected; try again or press Ctrl+C manually"
+                                .into(),
                         ),
                     };
                 };
                 let mut capture_arm = Some(capture_arm);
-                if !state.gen_coord.is_check_still_valid(check_token) {
-                    return ClientResponse::Ok {
-                        message: Some("cancelled".into()),
-                    };
-                }
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.
@@ -1137,7 +1144,7 @@ async fn handle_price_check(
                         state.send_shortcut_guard.lock().unwrap().record_outcome(
                             target_address.clone(),
                             watch_epoch,
-                            seq_before,
+                            seq_before_dispatch,
                             state.clipboard.latest_text_offer(),
                             false,
                         );
@@ -1150,7 +1157,7 @@ async fn handle_price_check(
                 let wait_started = Instant::now();
                 let mut wait_fut = std::pin::pin!(state.clipboard.wait_for_fresh_event(
                     watch_epoch,
-                    seq_before,
+                    seq_before_dispatch,
                     copy_timeout,
                 ));
                 let result = tokio::select! {
@@ -1172,7 +1179,7 @@ async fn handle_price_check(
                 state.send_shortcut_guard.lock().unwrap().record_outcome(
                     target_address.clone(),
                     watch_epoch,
-                    seq_before,
+                    seq_before_dispatch,
                     state.clipboard.latest_text_offer(),
                     result.is_some(),
                 );

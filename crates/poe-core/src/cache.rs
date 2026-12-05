@@ -33,6 +33,10 @@ pub struct PriceCache {
 }
 
 impl PriceCache {
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
     pub fn load(cache_dir: PathBuf) -> Self {
         let path = cache_dir.join("price_cache.json");
         let now = now_unix();

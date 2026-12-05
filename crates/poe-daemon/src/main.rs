@@ -95,15 +95,31 @@ enum ConfigAction {
     Path,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Daemon { no_preload_ui } => {
             init_logging();
-            daemon::run(no_preload_ui).await
+            let rt = tokio::runtime::Runtime::new()?;
+            let daemon_lock = rt.block_on(daemon::run(no_preload_ui))?;
+            // Shut down the Tokio runtime (cancelling and waiting for background tasks) BEFORE
+            // dropping `daemon_lock`, so no lingering task from this process can outlive the
+            // exclusive lock or race with a successor daemon.
+            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            drop(daemon_lock);
+            Ok(())
         }
+        other => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(run_cli_command(other))
+        }
+    }
+}
+
+async fn run_cli_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Daemon { .. } => unreachable!("handled directly in main"),
         Commands::Ipc { action } => {
             let req = match action {
                 IpcAction::PriceCheck {

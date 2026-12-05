@@ -51,6 +51,11 @@ struct BuiltQuery {
     matched_mods: usize,
     has_dps_filter: bool,
     has_comparability: bool,
+    /// True when `SearchMode::Narrow` could not match an exact base type (e.g. an affixed Magic
+    /// Body Armour whose canonical base was not resolved) and had to fall back to a slot-wide
+    /// category filter; surfaced explicitly on the overlay card so it is never mistaken for an
+    /// exact-base Narrow estimate.
+    category_fallback_in_narrow: bool,
 }
 
 pub struct Trade2Pricer {
@@ -212,6 +217,8 @@ impl Trade2Pricer {
             } else {
                 "unique (unrolled)".to_string()
             }
+        } else if built.category_fallback_in_narrow {
+            format!("narrow category ({} mods)", built.matched_mods)
         } else {
             match mode {
                 SearchMode::Narrow => format!("narrow ({} mods)", built.matched_mods),
@@ -227,6 +234,8 @@ impl Trade2Pricer {
             Some("Base unique price (rolls not filtered)".into())
         } else if stats_degraded && built.matched_mods == 0 && built.has_dps_filter {
             Some("Mods not filtered (stat index unavailable); DPS only".into())
+        } else if built.category_fallback_in_narrow {
+            Some("Base type unresolved; estimated across slot category".into())
         } else {
             None
         };
@@ -967,11 +976,14 @@ fn build_search_query(
         "sort": { "price": "asc" }
     });
 
+    let category_fallback_in_narrow =
+        mode == SearchMode::Narrow && has_category_filter && !has_base_or_name;
     BuiltQuery {
         payload,
         matched_mods,
         has_dps_filter,
         has_comparability,
+        category_fallback_in_narrow,
     }
 }
 
@@ -2550,6 +2562,40 @@ Item Level: 80
                 .any(|f| f["id"] == "explicit.stat_1050105434"),
             "explicit affix must be included in Wide search query: {:?}",
             filters
+        );
+    }
+
+    #[test]
+    fn unknown_base_magic_body_armour_in_narrow_is_explicitly_marked_as_category_fallback() {
+        let raw = "\
+Item Class: Body Armours
+Rarity: Magic
+Vigorous Expert Waxed Jacket of the Kiln
+--------
+Item Level: 78
+--------
++85 to Maximum Life
++35% to Fire Resistance
+";
+        let item = crate::item::parse_item(raw).expect("magic body armour should parse");
+        assert!(
+            !item.base_type_exact,
+            "affixed magic body armour without known base table should have base_type_exact=false"
+        );
+        let mut stats_map = HashMap::new();
+        stats_map.insert(
+            stat_lookup_key("explicit", "+# to Maximum Life"),
+            "explicit.stat_3299347043".into(),
+        );
+        let built = build_search_query(&item, &stats_map, &Config::default(), SearchMode::Narrow);
+        assert!(built.has_comparability);
+        assert!(
+            built.category_fallback_in_narrow,
+            "Narrow query falling back to slot category armour.chest must flag category_fallback_in_narrow"
+        );
+        assert_eq!(
+            built.payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "armour.chest"
         );
     }
 }

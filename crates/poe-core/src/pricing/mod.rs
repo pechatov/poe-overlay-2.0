@@ -9,6 +9,10 @@ use anyhow::Result;
 use reqwest::Client;
 use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -117,7 +121,12 @@ pub struct PricingEngine {
     /// HTTP client dedicated to official pathofexile.com endpoints (attaches POESESSID if set).
     trade2_http: Client,
     config: Config,
-    resolved_league: RwLock<Option<(String, Instant)>>,
+    /// `(league_name, Option<in_memory_fetched_at>)`. `Some(t)` was confirmed in this process
+    /// (fresh until `LEAGUE_DISCOVERY_TTL`); `None` was loaded from `resolved_leagues.json` on
+    /// disk so an offline restart with `league = "auto"` can still read fresh `PriceCache` entries
+    /// (marked `league_stale = true`) if online refresh fails.
+    resolved_league: RwLock<Option<(String, Option<Instant>)>>,
+    league_cache_path: Option<PathBuf>,
     /// Coalesces concurrent league auto-discovery calls into a single network request.
     league_fetch_lock: Mutex<()>,
     rate_limiter: Arc<RateLimiter>,
@@ -173,11 +182,22 @@ impl PricingEngine {
             http_timeout,
         );
 
+        let league_cache_path = cache.cache_dir().map(|d| d.join("resolved_leagues.json"));
+        let persisted_league = if config.league.eq_ignore_ascii_case("auto") || config.league.is_empty() {
+            league_cache_path
+                .as_deref()
+                .and_then(|p| load_persisted_league_for_realm(p, &config.realm))
+                .map(|name| (name, None))
+        } else {
+            None
+        };
+
         Ok(Self {
             public_http,
             trade2_http,
             config,
-            resolved_league: RwLock::new(None),
+            resolved_league: RwLock::new(persisted_league),
+            league_cache_path,
             league_fetch_lock: Mutex::new(()),
             rate_limiter,
             cache,
@@ -192,7 +212,7 @@ impl PricingEngine {
 
     /// Snapshot the confirmed auto-detected league and its discovery timestamp so an `ipc reload`
     /// that keeps the same `(realm, league)` setting can carry it over without hitting the network.
-    pub async fn export_resolved_league(&self) -> Option<(String, String, String, Instant)> {
+    pub async fn export_resolved_league(&self) -> Option<(String, String, String, Option<Instant>)> {
         let guard = self.resolved_league.read().await;
         guard.as_ref().map(|(name, fetched_at)| {
             (
@@ -207,13 +227,20 @@ impl PricingEngine {
     /// Restore a previously confirmed auto-detected league when `(realm, league)` is unchanged.
     pub async fn import_resolved_league(
         &self,
-        prev: Option<(String, String, String, Instant)>,
+        prev: Option<(String, String, String, Option<Instant>)>,
     ) {
         if let Some((prev_realm, prev_league_cfg, resolved_name, fetched_at)) = prev
             && prev_realm.eq_ignore_ascii_case(&self.config.realm)
             && prev_league_cfg.eq_ignore_ascii_case(&self.config.league)
         {
             *self.resolved_league.write().await = Some((resolved_name, fetched_at));
+        }
+    }
+
+    async fn record_confirmed_league(&self, league: &str) {
+        *self.resolved_league.write().await = Some((league.to_string(), Some(Instant::now())));
+        if let Some(ref path) = self.league_cache_path {
+            save_persisted_league_for_realm(path, &self.config.realm, league);
         }
     }
 
@@ -227,7 +254,7 @@ impl PricingEngine {
             return self.config.league.clone();
         }
         match *self.resolved_league.read().await {
-            Some((ref name, fetched_at)) if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL => {
+            Some((ref name, Some(fetched_at))) if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL => {
                 name.clone()
             }
             Some((ref name, _)) => format!("{name} (stale)"),
@@ -246,7 +273,7 @@ impl PricingEngine {
                 stale: false,
             });
         }
-        if let Some((ref name, fetched_at)) = *self.resolved_league.read().await
+        if let Some((ref name, Some(fetched_at))) = *self.resolved_league.read().await
             && fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL
         {
             return Ok(ResolvedLeague {
@@ -264,7 +291,7 @@ impl PricingEngine {
         let stale_fallback = {
             let guard = self.resolved_league.read().await;
             if let Some((ref name, fetched_at)) = *guard {
-                if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL {
+                if fetched_at.is_some_and(|t| t.elapsed() < LEAGUE_DISCOVERY_TTL) {
                     return Ok(ResolvedLeague {
                         name: name.clone(),
                         stale: false,
@@ -289,7 +316,7 @@ impl PricingEngine {
             };
             if let Ok(league) = ninja_res {
                 info!(league = %league, "auto-detected active PoE 2 league via poe.ninja");
-                *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
+                self.record_confirmed_league(&league).await;
                 return Ok(ResolvedLeague {
                     name: league,
                     stale: false,
@@ -310,7 +337,7 @@ impl PricingEngine {
         {
             Ok(league) => {
                 info!(league = %league, "auto-detected active PoE 2 league via trade2");
-                *self.resolved_league.write().await = Some((league.clone(), Instant::now()));
+                self.record_confirmed_league(&league).await;
                 Ok(ResolvedLeague {
                     name: league,
                     stale: false,
@@ -417,6 +444,36 @@ fn apply_stack_total(result: &mut PriceResult, stack_size: Option<u32>) {
     } else {
         None
     };
+}
+
+fn load_persisted_league_for_realm(path: &Path, realm: &str) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+    let key = realm.trim().to_ascii_lowercase();
+    map.get(&key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_persisted_league_for_realm(path: &Path, realm: &str, league: &str) {
+    let mut map: HashMap<String, String> = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    map.insert(realm.trim().to_ascii_lowercase(), league.trim().to_string());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(&map)
+        && fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            warn!(error = %e, path = %path.display(), "failed to persist resolved league");
+        }
+    }
 }
 
 /// Build a cache key incorporating all search-affecting config settings so `ReloadConfig`
@@ -684,7 +741,7 @@ mod tests {
         let engine1 =
             PricingEngine::new_with_shared(cfg1.clone(), rl.clone(), cache.clone(), stats.clone())
                 .unwrap();
-        *engine1.resolved_league.write().await = Some(("Runes of Aldur".into(), Instant::now()));
+        engine1.record_confirmed_league("Runes of Aldur").await;
 
         let item = crate::item::parse_item(
             "Item Class: Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20",
@@ -742,13 +799,42 @@ mod tests {
         assert_eq!(res.league.as_deref(), Some("Runes of Aldur"));
 
         // If `realm` changes on reload, the previous league must NOT be imported.
-        let mut cfg3 = cfg1;
+        let mut cfg3 = cfg1.clone();
         cfg3.realm = "sony".into();
-        let engine3 = PricingEngine::new_with_shared(cfg3, rl, cache, stats).unwrap();
+        let engine3 = PricingEngine::new_with_shared(cfg3, rl.clone(), cache.clone(), stats.clone()).unwrap();
         engine3
             .import_resolved_league(engine1.export_resolved_league().await)
             .await;
         assert!(engine3.resolved_league.read().await.is_none());
+
+        // Simulating a full daemon restart WITHOUT `import_resolved_league` and WITHOUT network:
+        // a brand-new PricingEngine loads the persisted realm league from disk and serves the
+        // fresh disk PriceCache entry marked `league_stale = true`.
+        let mut restarted = PricingEngine::new_with_shared(
+            cfg1,
+            Arc::new(RateLimiter::new()),
+            Arc::new(PriceCache::load(dir.clone())),
+            Arc::new(trade2::Trade2StatsStore::new(dir.clone())),
+        )
+        .unwrap();
+        let offline2 = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        restarted.public_http = offline2.clone();
+        restarted.trade2_http = offline2;
+
+        let res_restart = restarted
+            .price_item(&item, None, &RequestCancel::never())
+            .await
+            .expect("offline restart with league = \"auto\" must still serve fresh disk cache");
+        assert!(res_restart.cached);
+        assert_eq!(res_restart.league.as_deref(), Some("Runes of Aldur"));
+        assert!(
+            res_restart.league_stale,
+            "persisted league reused after offline refresh failure must be marked league_stale"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

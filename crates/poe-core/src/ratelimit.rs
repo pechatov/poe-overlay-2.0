@@ -1713,6 +1713,10 @@ struct DeadlinePersister {
     lock: Mutex<HashMap<String, u64>>,
     route_policies: Mutex<HashMap<String, String>>,
     bucket_rules: Mutex<HashMap<String, Vec<PersistedRule>>>,
+    /// Set to `true` (under `lock`) right before the daemon releases `daemon.lock` on shutdown,
+    /// guaranteeing no lingering background task can overwrite `ratelimit_deadlines.json` after a
+    /// successor daemon may have taken ownership of the file.
+    sealed: AtomicBool,
 }
 
 impl DeadlinePersister {
@@ -1744,6 +1748,7 @@ impl DeadlinePersister {
                 lock: Mutex::new(active_ms),
                 route_policies: Mutex::new(route_policies.clone()),
                 bucket_rules: Mutex::new(bucket_rules.clone()),
+                sealed: AtomicBool::new(false),
             },
             LoadedLimiterState {
                 deadlines: restored,
@@ -1753,12 +1758,20 @@ impl DeadlinePersister {
         )
     }
 
+    fn seal(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
     fn write_snapshot_locked(
         &self,
         deadlines: &HashMap<String, u64>,
         route_policies: &HashMap<String, String>,
         bucket_rules: &HashMap<String, Vec<PersistedRule>>,
     ) -> std::io::Result<()> {
+        if self.sealed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let snapshot = PersistedDeadlinesFile {
             deadlines_unix_ms: deadlines.clone(),
             route_policies: route_policies.clone(),
@@ -2428,6 +2441,15 @@ impl RateLimiter {
         let pause = longest_window.max(min);
         if let Some(p) = self.persister.as_ref() {
             p.record_deadline(GLOBAL_BUCKET, "shutdown_unanswered", pause);
+        }
+    }
+
+    /// Permanently prevent any further writes to `ratelimit_deadlines.json` (synchronizing with
+    /// any currently running disk write). Called on daemon shutdown before releasing `daemon.lock`
+    /// so no lingering task can overwrite a successor daemon's persisted quotas or `Retry-After`.
+    pub fn seal_persistence(&self) {
+        if let Some(p) = self.persister.as_ref() {
+            p.seal();
         }
     }
 
@@ -5820,6 +5842,61 @@ mod tests {
             st_q.throttled && st_q.wait_secs >= 55,
             "policy-q must persist unconfirmed timeout hit across restart: got {:?}",
             st_q
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sealed_rate_limiter_refuses_further_disk_writes_after_shutdown_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-seal-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rl_old = RateLimiter::load(dir.clone());
+        let mut permit = rl_old.acquire("trade2_search").await;
+        assert!(permit.mark_dispatched());
+
+        // Shutdown drain gave up: persist shutdown pause, then seal persistence BEFORE releasing lock.
+        rl_old.begin_shutdown();
+        rl_old.persist_unanswered_pause(Duration::from_secs(60));
+        rl_old.seal_persistence();
+
+        // Successor daemon starts and records a longer 120s Retry-After on disk.
+        let rl_new = RateLimiter::load(dir.clone());
+        let mut h_120 = HeaderMap::new();
+        h_120.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("120"),
+        );
+        rl_new.update_from_headers("trade2_search", &h_120, 429);
+
+        // Lingering old task finishes with an old HTTP 200: must NOT overwrite the successor's 120s file!
+        let mut h_200 = HeaderMap::new();
+        h_200.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("trade-search"),
+        );
+        h_200.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:60:60"),
+        );
+        h_200.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:60:0"),
+        );
+        permit.finish_with_headers(&h_200, 200);
+
+        // Reloading from disk must still preserve the successor's 120s Retry-After!
+        let reloaded = RateLimiter::load(dir.clone());
+        let st = reloaded.status("trade2_search");
+        assert!(
+            st.throttled && st.wait_secs >= 115,
+            "sealed old limiter must not overwrite successor's 120s Retry-After: got {:?}",
+            st
         );
 
         let _ = fs::remove_dir_all(&dir);

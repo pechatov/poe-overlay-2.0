@@ -382,8 +382,10 @@ fn run_wayland_watcher_loop(
 ) {
     info!("starting native Wayland data-control clipboard subscriber (send_shortcut mode)");
 
+    let mut last_epoch = None;
     while !stop.load(Ordering::SeqCst) {
         let epoch = current_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        last_epoch = Some(epoch);
         state_tx.send_modify(|s| {
             s.epoch = epoch;
             s.ready = false;
@@ -403,7 +405,7 @@ fn run_wayland_watcher_loop(
             Err(e) => {
                 // Fail any pending sync_checkpoint callers immediately on disconnect.
                 drain_sync_queue_as_none(&sync_queue);
-                state_tx.send_modify(|s| s.ready = false);
+                mark_unready_if_current(&state_tx, epoch);
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -420,8 +422,22 @@ fn run_wayland_watcher_loop(
     }
 
     drain_sync_queue_as_none(&sync_queue);
-    state_tx.send_modify(|s| s.ready = false);
+    if let Some(epoch) = last_epoch {
+        mark_unready_if_current(&state_tx, epoch);
+    }
     info!("stopped native Wayland clipboard subscriber");
+}
+
+/// A detached subscriber that finishes late must not clear the readiness of a newer one.
+fn mark_unready_if_current(state_tx: &watch::Sender<WatcherState>, epoch: u64) {
+    state_tx.send_if_modified(|s| {
+        if s.epoch == epoch && s.ready {
+            s.ready = false;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,10 +572,17 @@ fn run_wayland_session(
         }
 
         recv_into_buf(sock_fd, &mut read_buf)?;
+        // Selections are stamped with the READ time, not the (later) parse time, so an event
+        // already received before Ctrl+C can never look newer than `dispatch_start_mono_ms`.
+        let recv_mono_ms = now_monotonic_ms();
         // A detached (timed-out) subscriber must never publish over a newer one.
         if stop.load(Ordering::SeqCst) || current_epoch.load(Ordering::SeqCst) != epoch {
             return Ok(());
         }
+        // `sync_checkpoint` replies are released only after every complete message from this read
+        // is parsed, so a `selection` received in the same buffer as `wl_callback::done` is
+        // always numbered at or below the returned barrier seq.
+        let mut completed_syncs: Vec<SyncReply> = Vec::new();
         while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
             if obj_id == WL_DISPLAY_ID && opcode == 0 {
                 let err_msg = parse_display_error(&payload);
@@ -586,8 +609,7 @@ fn run_wayland_session(
             if opcode == 0
                 && let Some(reply_tx) = pending_syncs.remove(&obj_id)
             {
-                let seq_now = assigned_seq.load(Ordering::SeqCst);
-                let _ = reply_tx.send(Some((epoch, seq_now)));
+                completed_syncs.push(reply_tx);
                 continue;
             }
             if obj_id == DATA_CONTROL_DEV_ID {
@@ -619,7 +641,7 @@ fn run_wayland_session(
 
                         // Record exact monotonic arrival timestamp and sequence number
                         // synchronously on the Wayland subscriber socket BEFORE data transfer.
-                        let selection_mono_ms = now_monotonic_ms();
+                        let selection_mono_ms = recv_mono_ms;
                         let this_seq = assigned_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
                         if offer_id == 0 {
@@ -756,6 +778,12 @@ fn run_wayland_session(
                 if let Some(mime) = decode_wl_str(&payload, &mut off) {
                     mime_list.push(mime);
                 }
+            }
+        }
+        if !completed_syncs.is_empty() {
+            let seq_now = assigned_seq.load(Ordering::SeqCst);
+            for reply_tx in completed_syncs {
+                let _ = reply_tx.send(Some((epoch, seq_now)));
             }
         }
     }
@@ -1177,6 +1205,18 @@ mod tests {
             .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
+    }
+
+    #[test]
+    fn stale_subscriber_shutdown_does_not_clear_newer_readiness() {
+        let watcher = ClipboardWatcher::new();
+        watcher.set_ready_for_test(5, 1, 1000, "item");
+
+        mark_unready_if_current(&watcher.tx, 4);
+        assert_eq!(watcher.ready_checkpoint(), Some((5, 1)));
+
+        mark_unready_if_current(&watcher.tx, 5);
+        assert_eq!(watcher.ready_checkpoint(), None);
     }
 
     #[tokio::test]

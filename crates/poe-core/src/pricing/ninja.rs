@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommodityQuote {
@@ -33,13 +32,17 @@ struct CategorySnapshot {
 /// Bulk commodity pricer backed by poe.ninja PoE 2 exchange API.
 pub struct CommodityPricer {
     http: Client,
+    /// Equals `cache.currency_ttl_secs`; snapshot age bounds quote age, so results are never
+    /// re-cached in `PriceCache` (which would extend a quote past its configured lifetime).
+    snapshot_ttl: Duration,
     snapshots: RwLock<HashMap<(String, String), CategorySnapshot>>,
 }
 
 impl CommodityPricer {
-    pub fn new(http: Client) -> Self {
+    pub fn new(http: Client, snapshot_ttl: Duration) -> Self {
         Self {
             http,
+            snapshot_ttl,
             snapshots: RwLock::new(HashMap::new()),
         }
     }
@@ -132,7 +135,7 @@ impl CommodityPricer {
             mode_used: "commodity".into(),
             cached: false,
             unpriced: false,
-            skip_cache: false,
+            skip_cache: true,
             note,
             league: Some(league.to_string()),
             league_stale: false,
@@ -143,7 +146,7 @@ impl CommodityPricer {
         let guard = self.snapshots.read().await;
         guard
             .get(&(league.to_string(), category.to_string()))
-            .is_some_and(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL)
+            .is_some_and(|s| s.fetched_at.elapsed() < self.snapshot_ttl)
     }
 
     async fn fresh_quote_in_category(
@@ -155,7 +158,7 @@ impl CommodityPricer {
         let guard = self.snapshots.read().await;
         guard
             .get(&(league.to_string(), category.to_string()))
-            .filter(|snap| snap.fetched_at.elapsed() < SNAPSHOT_TTL)
+            .filter(|snap| snap.fetched_at.elapsed() < self.snapshot_ttl)
             .and_then(|snap| snap.quotes.get(key))
             .cloned()
     }
@@ -445,6 +448,33 @@ pub fn url_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    const TEST_TTL: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn snapshot_respects_configured_ttl_and_results_are_not_recached() {
+        let pricer = CommodityPricer::new(Client::new(), Duration::from_millis(80));
+        pricer
+            .replace_category_snapshot(
+                "Runes of Aldur",
+                "Currency",
+                vec![("divine orb".into(), dummy_quote(500.0))],
+            )
+            .await;
+        assert!(pricer.is_category_fresh("Runes of Aldur", "Currency").await);
+
+        let raw = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20";
+        let item = crate::item::parse_item(raw).unwrap();
+        let res = pricer
+            .lookup(&item, "Runes of Aldur", &RequestCancel::never())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.skip_cache, "snapshot quotes must not be re-cached past their TTL");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!pricer.is_category_fresh("Runes of Aldur", "Currency").await);
+    }
+
     fn dummy_quote(ex: f64) -> CommodityQuote {
         CommodityQuote {
             primary_currency: "divine".into(),
@@ -458,7 +488,7 @@ mod tests {
 
     #[tokio::test]
     async fn category_snapshots_are_independent_and_replace_stale_quotes() {
-        let pricer = CommodityPricer::new(Client::new());
+        let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         pricer
             .replace_category_snapshot(
                 "Runes of Aldur",
@@ -493,7 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_snapshot_is_not_served_as_fresh() {
-        let pricer = CommodityPricer::new(Client::new());
+        let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         {
             let mut map = HashMap::new();
             map.insert("divine orb".into(), dummy_quote(500.0));
@@ -501,7 +531,7 @@ mod tests {
             guard.insert(
                 ("Runes of Aldur".into(), "Currency".into()),
                 CategorySnapshot {
-                    fetched_at: Instant::now() - SNAPSHOT_TTL - Duration::from_secs(5),
+                    fetched_at: Instant::now() - TEST_TTL - Duration::from_secs(5),
                     quotes: map,
                 },
             );
@@ -510,13 +540,13 @@ mod tests {
         let guard = pricer.snapshots.read().await;
         let fresh = guard
             .get(&("Runes of Aldur".into(), "Currency".into()))
-            .filter(|s| s.fetched_at.elapsed() < SNAPSHOT_TTL);
+            .filter(|s| s.fetched_at.elapsed() < pricer.snapshot_ttl);
         assert!(fresh.is_none());
     }
 
     #[tokio::test]
     async fn small_unit_price_preserves_precision_for_stack_total() {
-        let pricer = CommodityPricer::new(Client::new());
+        let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         pricer
             .replace_category_snapshot(
                 "Runes of Aldur",
@@ -562,7 +592,7 @@ mod tests {
         // Must NOT synthesize fake "divine orb = 1 ex".
         assert!(!parsed.iter().any(|(k, _)| k == "divine orb"));
 
-        let pricer = CommodityPricer::new(Client::new());
+        let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         pricer
             .replace_category_snapshot("Runes of Aldur", "Currency", parsed)
             .await;
@@ -609,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_commodity_lookup_aborts_immediately() {
-        let pricer = CommodityPricer::new(Client::new());
+        let pricer = CommodityPricer::new(Client::new(), TEST_TTL);
         let (tx, rx) = tokio::sync::watch::channel(2u64);
         let cancel = RequestCancel::new(1, rx);
         let _ = tx;
@@ -629,6 +659,7 @@ mod tests {
                 .timeout(Duration::from_millis(50))
                 .build()
                 .unwrap(),
+            TEST_TTL,
         );
         pricer
             .replace_category_snapshot(

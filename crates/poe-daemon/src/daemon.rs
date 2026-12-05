@@ -715,7 +715,14 @@ async fn handle_price_check(
         opacity: cfg.overlay.opacity,
         auto_hide_secs: cfg.overlay.auto_hide_secs,
     };
-    state.ui.deliver_for_gen(req_gen, loading_cmd, None).await;
+    // The loading card obeys the same auto-hide deadline (also on replay after a UI restart), so a
+    // long Retry-After backoff never pins the overlay above the game.
+    let loading_expires_at = (cfg.overlay.auto_hide_secs > 0)
+        .then(|| Instant::now() + Duration::from_secs(cfg.overlay.auto_hide_secs));
+    state
+        .ui
+        .deliver_for_gen(req_gen, loading_cmd, loading_expires_at)
+        .await;
 
     let title_for_resp = item.display_title();
 

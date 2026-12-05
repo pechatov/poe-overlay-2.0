@@ -157,7 +157,10 @@ impl PricingEngine {
             .timeout(Duration::from_secs(config.pricing.http_timeout_secs))
             .build()?;
 
-        let ninja = ninja::CommodityPricer::new(public_http.clone());
+        let ninja = ninja::CommodityPricer::new(
+            public_http.clone(),
+            Duration::from_secs(config.cache.currency_ttl_secs),
+        );
         let trade2 = trade2::Trade2Pricer::new(
             trade2_http.clone(),
             rate_limiter.clone(),

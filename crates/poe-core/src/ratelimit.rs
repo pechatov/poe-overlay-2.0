@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -130,76 +129,71 @@ pub struct RateLimitPermit {
     state: Arc<Mutex<BucketState>>,
     released: Arc<tokio::sync::Notify>,
     persister: Option<Arc<DeadlinePersister>>,
-    id: u64,
     dispatched: bool,
     settled: bool,
-    /// Persisted keys of conservative pre-dispatch deadlines written by `mark_dispatched`.
-    /// They survive a crash before the response, and are removed once the permit settles.
-    provisional_keys: Vec<String>,
 }
-
-static NEXT_PERMIT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl RateLimitPermit {
     /// Mark that the HTTP request has been handed to the network layer. If the permit is
     /// later dropped without response headers (e.g. network timeout), the quota is accounted
     /// conservatively because GGG may already have counted the request.
     ///
-    /// If this request fills any tracked window, a conservative deadline is persisted BEFORE
+    /// If in-flight requests fill any tracked window, a conservative deadline is persisted BEFORE
     /// dispatch so a daemon crash before the response cannot reopen the exhausted window.
     pub fn mark_dispatched(&mut self) {
         self.dispatched = true;
-        let Some(persister) = self.persister.clone() else {
-            return;
-        };
-        let provisional: Vec<(String, Duration)> = {
-            let st = self.state.lock().unwrap();
-            let now = Instant::now();
-            st.rules
-                .iter()
-                .filter_map(|tracked| {
-                    let mut projected = tracked.clone();
-                    let exp = now + Duration::from_secs(tracked.rule.period_secs);
-                    projected
-                        .unconfirmed_expiries
-                        .extend(std::iter::repeat_n(exp, st.in_flight as usize));
-                    exhausted_rule_deadline(&projected, now)
-                })
-                .collect()
-        };
-        for (scope_key, rem) in provisional {
-            let key = format!("{scope_key}_inflight_{}", self.id);
-            persister.record_deadline(&self.bucket_name, &key, rem);
-            self.provisional_keys.push(key);
-        }
-    }
-
-    fn clear_provisional_deadlines(&mut self) {
-        if self.provisional_keys.is_empty() {
-            return;
-        }
-        let keys = std::mem::take(&mut self.provisional_keys);
         if let Some(persister) = self.persister.as_ref() {
-            persister.clear_deadlines(&self.bucket_name, &keys);
+            let st = self.state.lock().unwrap();
+            sync_inflight_deadlines(&st, &self.bucket_name, persister);
         }
     }
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
-        let server_deadlines = {
+        {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
-            apply_headers_to_state(&mut st, headers, status_code, self.dispatched)
-        };
-        if let Some(persister) = self.persister.as_ref() {
-            for (scope_key, rem) in server_deadlines {
-                persister.record_deadline(&self.bucket_name, &scope_key, rem);
+            let server_deadlines =
+                apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
+            if let Some(persister) = self.persister.as_ref() {
+                for (scope_key, rem) in server_deadlines {
+                    persister.record_deadline(&self.bucket_name, &scope_key, rem);
+                }
+                sync_inflight_deadlines(&st, &self.bucket_name, persister);
             }
         }
-        self.clear_provisional_deadlines();
         self.settled = true;
         self.released.notify_waiters();
     }
+}
+
+/// Persist (or clear) one conservative deadline per tracked window that accounts for EVERY request
+/// still in flight, recomputed under the bucket lock on each dispatch/settle. A settled permit can
+/// therefore never erase crash protection that another in-flight request still needs.
+fn sync_inflight_deadlines(st: &BucketState, bucket: &str, persister: &DeadlinePersister) {
+    let now = Instant::now();
+    for tracked in &st.rules {
+        let key = format!("{}_inflight", rule_scope_key(&tracked.rule));
+        let rem = (st.in_flight > 0)
+            .then(|| {
+                let mut projected = tracked.clone();
+                let exp = now + Duration::from_secs(tracked.rule.period_secs);
+                projected
+                    .unconfirmed_expiries
+                    .extend(std::iter::repeat_n(exp, st.in_flight as usize));
+                exhausted_rule_deadline(&projected, now).map(|(_, rem)| rem)
+            })
+            .flatten();
+        persister.replace_deadline(bucket, &key, rem);
+    }
+}
+
+fn rule_scope_key(rule: &RateLimitRule) -> String {
+    let scope_label = match rule.scope {
+        RateLimitScope::Ip => "ip",
+        RateLimitScope::Account => "account",
+    };
+    format!("{scope_label}_{}_{}", rule.max_hits, rule.period_secs)
 }
 
 impl Drop for RateLimitPermit {
@@ -237,13 +231,13 @@ impl Drop for RateLimitPermit {
                         }
                     }
                 }
-            }
-            if let Some(persister) = self.persister.as_ref() {
-                for (scope_key, rem) in persisted_deadlines {
-                    persister.record_deadline(&self.bucket_name, &scope_key, rem);
+                if let Some(persister) = self.persister.as_ref() {
+                    for (scope_key, rem) in persisted_deadlines {
+                        persister.record_deadline(&self.bucket_name, &scope_key, rem);
+                    }
+                    sync_inflight_deadlines(&st, &self.bucket_name, persister);
                 }
             }
-            self.clear_provisional_deadlines();
             self.released.notify_waiters();
         }
     }
@@ -282,17 +276,7 @@ fn exhausted_rule_deadline(tracked: &TrackedRule, now: Instant) -> Option<(Strin
         .map(|t| t.saturating_duration_since(now))
         .filter(|d| !d.is_zero())
         .unwrap_or(period);
-    let scope_label = match tracked.rule.scope {
-        RateLimitScope::Ip => "ip",
-        RateLimitScope::Account => "account",
-    };
-    Some((
-        format!(
-            "{scope_label}_{}_{}",
-            tracked.rule.max_hits, tracked.rule.period_secs
-        ),
-        rem,
-    ))
+    Some((rule_scope_key(&tracked.rule), rem))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -353,17 +337,28 @@ impl DeadlinePersister {
         }
     }
 
-    fn clear_deadlines(&self, bucket: &str, scope_keys: &[String]) {
+    /// Set (or remove, with `None`) a recomputed deadline exactly, unlike the monotonic
+    /// `record_deadline`; used for the in-flight projection, which may legitimately shrink.
+    fn replace_deadline(&self, bucket: &str, scope_key: &str, remaining: Option<Duration>) {
         let now_ms = now_unix_ms();
+        let key = format!("{bucket}::{scope_key}");
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        for scope_key in scope_keys {
-            guard.remove(&format!("{bucket}::{scope_key}"));
-        }
-        guard.retain(|_, &mut exp| exp > now_ms);
-        if guard.len() == before {
+        let previous = guard.get(&key).copied();
+        let next = remaining
+            .filter(|d| !d.is_zero())
+            .map(|d| now_ms.saturating_add(d.as_millis() as u64));
+        if previous == next {
             return;
         }
+        match next {
+            Some(deadline_ms) => {
+                guard.insert(key, deadline_ms);
+            }
+            None => {
+                guard.remove(&key);
+            }
+        }
+        guard.retain(|_, &mut exp| exp > now_ms);
         let snapshot = PersistedDeadlinesFile {
             deadlines_unix_ms: guard.clone(),
         };
@@ -505,10 +500,8 @@ impl RateLimiter {
                         state: bucket.state.clone(),
                         released: bucket.released.clone(),
                         persister: self.persister.clone(),
-                        id: NEXT_PERMIT_ID.fetch_add(1, Ordering::Relaxed),
                         dispatched: false,
                         settled: false,
-                        provisional_keys: Vec::new(),
                     });
                 }
             }
@@ -619,7 +612,6 @@ fn apply_headers_to_state(
     }
 
     let mut parsed_rules = Vec::new();
-    let mut reported_scopes = Vec::new();
     for (scope, prefix) in [
         (RateLimitScope::Ip, "x-rate-limit-ip"),
         (RateLimitScope::Account, "x-rate-limit-account"),
@@ -629,11 +621,7 @@ fn apply_headers_to_state(
             headers.get(prefix).and_then(|v| v.to_str().ok()),
             headers.get(&state_key).and_then(|v| v.to_str().ok()),
         ) {
-            let rules = parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr);
-            if !rules.is_empty() {
-                reported_scopes.push(scope);
-                parsed_rules.extend(rules);
-            }
+            parsed_rules.extend(parse_ggg_rate_limit_scoped(scope, limit_hdr, state_hdr));
         }
     }
 
@@ -708,37 +696,28 @@ fn apply_headers_to_state(
         next_rules.push(tracked);
     }
 
-    // Preserve previously known rules this response did not report (omitted scope, 503 without
-    // X-Rate-Limit-*, or a partial header listing only some windows of a scope), adding an
-    // unconfirmed hit with its own expiry. A rule missing from a reported scope is dropped only
-    // once its window is idle, so a still-exhausted 60s window can't be reset by a 10s-only header.
+    // Preserve every previously known rule this response did not report (omitted scope, 503
+    // without X-Rate-Limit-*, or a partial header listing only some windows of a scope), adding
+    // an unconfirmed hit with its own expiry, even when its window is currently idle: this request
+    // may be the first hit of a new long window. A known window is replaced only when the server
+    // explicitly reports the same (scope, period) again, i.e. a stated policy change.
     for prev in &state.rules {
-        let reported = next_rules.iter().any(|t| {
-            t.rule.scope == prev.rule.scope
-                && t.rule.max_hits == prev.rule.max_hits
-                && t.rule.period_secs == prev.rule.period_secs
+        let reported_window = next_rules.iter().any(|t| {
+            t.rule.scope == prev.rule.scope && t.rule.period_secs == prev.rule.period_secs
         });
-        if reported {
+        if reported_window {
             continue;
         }
-        let period = Duration::from_secs(prev.rule.period_secs);
-        let window_active = prev
-            .observations
-            .iter()
-            .any(|o| now.duration_since(o.observed_at) < period)
-            || prev.unconfirmed_expiries.iter().any(|&exp| exp > now);
-        if !reported_scopes.contains(&prev.rule.scope) || window_active {
-            let mut kept = prev.clone();
-            kept.unconfirmed_expiries.retain(|&exp| exp > now);
-            if was_dispatched {
-                let exp = now + Duration::from_secs(kept.rule.period_secs);
-                kept.unconfirmed_expiries.push(exp);
-            }
-            if let Some((scope_key, rem)) = exhausted_rule_deadline(&kept, now) {
-                persisted_deadlines.push((scope_key, rem));
-            }
-            next_rules.push(kept);
+        let mut kept = prev.clone();
+        kept.unconfirmed_expiries.retain(|&exp| exp > now);
+        if was_dispatched {
+            let exp = now + Duration::from_secs(kept.rule.period_secs);
+            kept.unconfirmed_expiries.push(exp);
         }
+        if let Some((scope_key, rem)) = exhausted_rule_deadline(&kept, now) {
+            persisted_deadlines.push((scope_key, rem));
+        }
+        next_rules.push(kept);
     }
 
     if !next_rules.is_empty() {
@@ -1636,6 +1615,89 @@ mod tests {
         assert!(
             status.throttled && status.wait_secs > 50,
             "10s-only header must not reset the exhausted 60s window: {status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_permit_keeps_crash_protection_for_other_in_flight_request() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-two-inflight-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let limit_2 = |state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:60:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+
+        {
+            let rl1 = RateLimiter::load(dir.clone());
+            rl1.update_from_headers("trade2_ab", &limit_2("0:60:0"), 200);
+            let mut a = rl1.acquire("trade2_ab").await;
+            a.mark_dispatched();
+            let mut b = rl1.acquire("trade2_ab").await;
+            b.mark_dispatched();
+            // B answers first with 1/2; A is still in flight and may be counted by GGG.
+            b.finish_with_headers(&limit_2("1:60:0"), 200);
+            // Simulated crash before A's response.
+            std::mem::forget(a);
+        }
+
+        let rl2 = RateLimiter::load(dir.clone());
+        let status = rl2.status("trade2_ab");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "B settling must not erase the deadline still required by in-flight A: {status:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn partial_header_after_idle_keeps_long_window_and_counts_new_hits() {
+        let rl = RateLimiter::new();
+        let mut full = HeaderMap::new();
+        full.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:1:60,2:2:60"),
+        );
+        full.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:1:0,1:2:0"),
+        );
+        rl.update_from_headers("trade2_idle", &full, 200);
+
+        // Let both windows go idle.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+
+        let mut short_only = HeaderMap::new();
+        short_only.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:1:60"),
+        );
+        short_only.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:1:0"),
+        );
+        for _ in 0..2 {
+            let mut p = rl.acquire("trade2_idle").await;
+            p.mark_dispatched();
+            p.finish_with_headers(&short_only, 200);
+        }
+        let status = rl.status("trade2_idle");
+        assert!(
+            status.throttled,
+            "two dispatched hits must exhaust the idle-but-known 2/2s window: {status:?}"
         );
     }
 

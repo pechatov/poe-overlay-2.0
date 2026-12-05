@@ -282,8 +282,10 @@ impl Trade2Pricer {
             });
         };
 
+        // Completeness counts every usable fetched listing in any currency; listings in other
+        // currencies were fetched fine and are disclosed separately via `secondary_note`.
         let (sample_incomplete, sample_note) =
-            assess_sample_completeness(amounts.len(), ids.len());
+            assess_sample_completeness(listings.len(), ids.len());
         if sample_incomplete {
             skip_cache = true;
         }
@@ -922,7 +924,11 @@ fn select_primary_currency_group(listings: &[Listing]) -> Option<(String, Vec<f6
     let secondary_note = if secondary_parts.is_empty() {
         None
     } else {
-        Some(format!("also {}", secondary_parts.join(", ")))
+        Some(format!(
+            "median of {}× {primary_cur}; also {}",
+            primary_vals.len(),
+            secondary_parts.join(", ")
+        ))
     };
 
     Some((primary_cur, primary_vals, secondary_note))
@@ -1018,7 +1024,7 @@ fn assess_sample_completeness(
         (
             true,
             Some(format!(
-                "partial sample ({usable_prices}/{expected_sample} priced)"
+                "partial sample ({usable_prices}/{expected_sample} usable listings)"
             )),
         )
     } else {
@@ -1574,7 +1580,31 @@ Unidentified"#;
         let (cur, vals, note) = select_primary_currency_group(&listings).unwrap();
         assert_eq!(cur, "divine");
         assert_eq!(vals, vec![1.0]);
-        assert_eq!(note.as_deref(), Some("also 1× 550 exalted"));
+        assert_eq!(
+            note.as_deref(),
+            Some("median of 1× divine; also 1× 550 exalted")
+        );
+    }
+
+    #[test]
+    fn listings_split_across_currencies_are_not_reported_as_partial_sample() {
+        let listing = |amount: f64, currency: &str| Listing {
+            amount,
+            currency: currency.into(),
+            account: "a".into(),
+            indexed: String::new(),
+            stack_size: None,
+        };
+        let mut listings = Vec::new();
+        listings.extend((0..4).map(|_| listing(1.0, "divine")));
+        listings.extend((0..3).map(|_| listing(500.0, "exalted")));
+        listings.extend((0..3).map(|_| listing(3.0, "chaos")));
+
+        let (_, primary, _) = select_primary_currency_group(&listings).unwrap();
+        assert_eq!(primary.len(), 4);
+        let (incomplete, note) = assess_sample_completeness(listings.len(), 10);
+        assert!(!incomplete);
+        assert!(note.is_none());
     }
 
     #[test]
@@ -1730,7 +1760,7 @@ Item Level: 82
     fn incomplete_fetched_sample_marks_skip_cache_and_reports_usable_count() {
         let (skip, note) = assess_sample_completeness(1, 10);
         assert!(skip);
-        assert_eq!(note.as_deref(), Some("partial sample (1/10 priced)"));
+        assert_eq!(note.as_deref(), Some("partial sample (1/10 usable listings)"));
 
         let (skip_ok, note_ok) = assess_sample_completeness(8, 10);
         assert!(!skip_ok);

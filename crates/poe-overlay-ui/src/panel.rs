@@ -155,9 +155,9 @@ impl PricePanel {
 
         self.append_mods(item, budget.max_mods, budget.max_width_chars);
         self.fit_card_to_budget(budget);
-        // Do not start auto-hide countdown while still loading; start it once ShowPrice/ShowError arrives.
-        let _ = auto_hide_secs;
-        self.present_at(request_id, placement, target_mon, opacity, 0);
+        // ShowPrice/ShowError restart this countdown; without it a long backoff would keep the
+        // loading card over the game indefinitely.
+        self.present_at(request_id, placement, target_mon, opacity, auto_hide_secs);
     }
 
     pub fn show_price(

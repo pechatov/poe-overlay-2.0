@@ -1,0 +1,27 @@
+# Systemd user service for poe-overlay on Hyprland.
+#
+# IMPORTANT: `graphical-session.target` alone does not import Hyprland's runtime
+# environment into `systemd --user`. If you do not use UWSM (`hyprland-session.target`),
+# import WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE from ~/.config/hypr/hyprland.conf
+# before starting this unit:
+#   exec-once = systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP && systemctl --user restart poe-overlay.service
+
+[Unit]
+Description=poe-overlay headless daemon for Path of Exile 2 on Hyprland
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/poe-overlay daemon
+# Cap graceful GGG request drain well below TimeoutStopSec so the daemon always persists a
+# conservative unanswered-request pause before systemd can SIGKILL it (even if pricing.http_timeout_secs
+# is configured higher than 25s). Keep TimeoutStopSec at least 10s above this cap if raising either.
+Environment=POE_OVERLAY_SHUTDOWN_DRAIN_MAX_SECS=25
+TimeoutStopSec=35s
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

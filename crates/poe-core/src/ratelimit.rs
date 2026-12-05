@@ -109,6 +109,8 @@ struct BucketState {
     last_acquired: Option<Instant>,
     /// Set when a 429 / Retry-After occurs so only one probe runs until headers confirm recovery.
     recovering_from_backoff: bool,
+    /// Server `X-Rate-Limit-Policy` last reported for this route; routes sharing a policy share quota.
+    policy: Option<String>,
 }
 
 #[derive(Debug)]
@@ -128,12 +130,148 @@ impl Default for Bucket {
     }
 }
 
+/// Persisted pseudo-bucket for the official-API-wide pause.
+const GLOBAL_BUCKET: &str = "global";
+
+/// Route buckets plus state shared across them: GGG may assign several routes one
+/// `X-Rate-Limit-Policy`, and the scope of a `Retry-After`/429 is unknown, so both must reach
+/// sibling routes (including ones first used later).
+#[derive(Debug, Default)]
+struct Registry {
+    buckets: Mutex<HashMap<String, Arc<Bucket>>>,
+    global_blocked_until: Mutex<Option<Instant>>,
+}
+
+impl Registry {
+    fn bucket(&self, name: &str) -> Arc<Bucket> {
+        let global = *self.global_blocked_until.lock().unwrap();
+        let mut guard = self.buckets.lock().unwrap();
+        guard
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                let bucket = Bucket::default();
+                if let Some(until) = global.filter(|&u| u > Instant::now()) {
+                    let mut st = bucket.state.lock().unwrap();
+                    st.blocked_until = Some(until);
+                    st.recovering_from_backoff = true;
+                }
+                Arc::new(bucket)
+            })
+            .clone()
+    }
+
+    fn siblings(&self, origin: &str) -> Vec<(String, Arc<Bucket>)> {
+        let guard = self.buckets.lock().unwrap();
+        guard
+            .iter()
+            .filter(|(name, _)| name.as_str() != origin)
+            .map(|(name, b)| (name.clone(), b.clone()))
+            .collect()
+    }
+}
+
+/// Server-requested pause from this response (`Retry-After`, or 10s for a bare 429).
+fn response_backoff(headers: &HeaderMap, status_code: u16) -> Option<Duration> {
+    let retry = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_retry_after(s, SystemTime::now()));
+    match retry {
+        Some(d) if !d.is_zero() => Some(d),
+        Some(_) => None,
+        None if status_code == 429 => Some(Duration::from_secs(10)),
+        None => None,
+    }
+}
+
+fn header_policy(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-rate-limit-policy")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// After a response was applied to `origin` (whose lock must already be released): pause every
+/// route for a `Retry-After`/429 of unknown scope, and apply the same quota headers to routes
+/// sharing its `X-Rate-Limit-Policy`. Never holds two bucket locks at once.
+fn propagate_response(
+    registry: &Registry,
+    persister: Option<&DeadlinePersister>,
+    origin: &str,
+    headers: &HeaderMap,
+    status_code: u16,
+) {
+    let backoff = response_backoff(headers, status_code);
+    let policy = header_policy(headers);
+    if backoff.is_none() && policy.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    if let Some(d) = backoff {
+        let until = now + d;
+        let mut global = registry.global_blocked_until.lock().unwrap();
+        if global.is_none_or(|prev| prev < until) {
+            *global = Some(until);
+        }
+        drop(global);
+        if let Some(p) = persister {
+            p.record_deadline(GLOBAL_BUCKET, "retry_after", d);
+        }
+    }
+    for (name, bucket) in registry.siblings(origin) {
+        let deadlines = {
+            let mut st = bucket.state.lock().unwrap();
+            if policy.is_some() && st.policy == policy {
+                apply_headers_to_state(&mut st, headers, status_code, false)
+            } else if let Some(d) = backoff {
+                let until = now + d;
+                if st.blocked_until.is_none_or(|prev| prev < until) {
+                    st.blocked_until = Some(until);
+                }
+                st.recovering_from_backoff = true;
+                Vec::new()
+            } else {
+                continue;
+            }
+        };
+        if let Some(p) = persister {
+            for (scope_key, rem) in deadlines {
+                p.record_deadline(&name, &scope_key, rem);
+            }
+        }
+        bucket.released.notify_waiters();
+    }
+}
+
+/// A dispatched request that never got headers may have been counted against its policy: add the
+/// same conservative unconfirmed hit to every sibling route sharing that policy.
+fn propagate_unconfirmed(registry: &Registry, origin: &str, policy: Option<String>) {
+    let Some(policy) = policy else {
+        return;
+    };
+    let now = Instant::now();
+    for (_, bucket) in registry.siblings(origin) {
+        let mut st = bucket.state.lock().unwrap();
+        if st.policy.as_deref() != Some(policy.as_str()) {
+            continue;
+        }
+        for tracked in &mut st.rules {
+            tracked.unconfirmed_expiries.retain(|&exp| exp > now);
+            tracked
+                .unconfirmed_expiries
+                .push(now + Duration::from_secs(tracked.rule.period_secs));
+        }
+    }
+}
+
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
     bucket_name: String,
     state: Arc<Mutex<BucketState>>,
     released: Arc<tokio::sync::Notify>,
     persister: Option<Arc<DeadlinePersister>>,
+    registry: Arc<Registry>,
     dispatched: bool,
     settled: bool,
 }
@@ -167,6 +305,13 @@ impl RateLimitPermit {
                 sync_inflight_deadlines(&st, &self.bucket_name, persister);
             }
         }
+        propagate_response(
+            &self.registry,
+            self.persister.as_deref(),
+            &self.bucket_name,
+            headers,
+            status_code,
+        );
         self.settled = true;
         self.released.notify_waiters();
     }
@@ -205,8 +350,12 @@ impl Drop for RateLimitPermit {
     fn drop(&mut self) {
         if !self.settled {
             let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
+            let mut unconfirmed_policy = None;
             {
                 let mut st = self.state.lock().unwrap();
+                if self.dispatched {
+                    unconfirmed_policy = st.policy.clone();
+                }
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
                     // Request reached the network but no response headers arrived (timeout/reset):
@@ -243,6 +392,7 @@ impl Drop for RateLimitPermit {
                     sync_inflight_deadlines(&st, &self.bucket_name, persister);
                 }
             }
+            propagate_unconfirmed(&self.registry, &self.bucket_name, unconfirmed_policy);
             self.released.notify_waiters();
         }
     }
@@ -405,7 +555,7 @@ fn write_deadlines_atomic(path: &Path, data: &PersistedDeadlinesFile) -> std::io
 /// protection, disk-persisted server deadlines across daemon restarts, and immediate cancellation.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, Arc<Bucket>>>,
+    registry: Arc<Registry>,
     persister: Option<Arc<DeadlinePersister>>,
 }
 
@@ -420,13 +570,24 @@ impl RateLimiter {
     pub fn load(cache_dir: PathBuf) -> Self {
         let path = cache_dir.join("ratelimit_deadlines.json");
         let (persister, restored) = DeadlinePersister::load(path);
-        let mut buckets: HashMap<String, Arc<Bucket>> = HashMap::new();
+        let registry = Arc::new(Registry::default());
         let now = Instant::now();
+        // Restore the API-wide pause first so every bucket created below (or later) inherits it.
+        for (persisted_key, rem) in &restored {
+            if bucket_name_from_persisted_key(persisted_key) == GLOBAL_BUCKET {
+                let until = now + *rem;
+                let mut global = registry.global_blocked_until.lock().unwrap();
+                if global.is_none_or(|prev| prev < until) {
+                    *global = Some(until);
+                }
+            }
+        }
         for (persisted_key, rem) in restored {
-            let bucket_name = bucket_name_from_persisted_key(&persisted_key).to_string();
-            let bucket = buckets
-                .entry(bucket_name)
-                .or_insert_with(|| Arc::new(Bucket::default()));
+            let bucket_name = bucket_name_from_persisted_key(&persisted_key);
+            if bucket_name == GLOBAL_BUCKET {
+                continue;
+            }
+            let bucket = registry.bucket(bucket_name);
             let until = now + rem;
             let mut st = bucket.state.lock().unwrap();
             st.blocked_until = Some(match st.blocked_until {
@@ -436,17 +597,13 @@ impl RateLimiter {
             st.recovering_from_backoff = true;
         }
         Self {
-            buckets: Mutex::new(buckets),
+            registry,
             persister: Some(Arc::new(persister)),
         }
     }
 
     fn bucket(&self, name: &str) -> Arc<Bucket> {
-        let mut guard = self.buckets.lock().unwrap();
-        guard
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(Bucket::default()))
-            .clone()
+        self.registry.bucket(name)
     }
 
     pub async fn acquire(&self, bucket_name: &str) -> RateLimitPermit {
@@ -508,6 +665,7 @@ impl RateLimiter {
                         state: bucket.state.clone(),
                         released: bucket.released.clone(),
                         persister: self.persister.clone(),
+                        registry: self.registry.clone(),
                         dispatched: false,
                         settled: false,
                     });
@@ -527,18 +685,33 @@ impl RateLimiter {
                 persister.record_deadline(bucket_name, &scope_key, rem);
             }
         }
+        propagate_response(
+            &self.registry,
+            self.persister.as_deref(),
+            bucket_name,
+            headers,
+            status_code,
+        );
     }
 
     pub fn status(&self, bucket_name: &str) -> RateLimitStatus {
         let bucket = {
-            let guard = self.buckets.lock().unwrap();
+            let guard = self.registry.buckets.lock().unwrap();
             guard.get(bucket_name).cloned()
         };
         let Some(bucket) = bucket else {
+            let global_wait = self
+                .registry
+                .global_blocked_until
+                .lock()
+                .unwrap()
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .unwrap_or_default();
+            let wait_secs = global_wait.as_secs() + u64::from(global_wait.subsec_nanos() > 0);
             return RateLimitStatus {
-                wait_secs: 0,
-                summary: "ready".into(),
-                throttled: false,
+                wait_secs,
+                summary: if wait_secs > 0 { "api paused".into() } else { "ready".into() },
+                throttled: wait_secs > 0,
             };
         };
 
@@ -585,6 +758,9 @@ fn apply_headers_to_state(
 ) -> Vec<(String, Duration)> {
     let now = Instant::now();
     let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
+    if let Some(policy) = header_policy(headers) {
+        state.policy = Some(policy);
+    }
 
     if let Some(retry_dur) = headers
         .get("retry-after")
@@ -1583,6 +1759,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_one_route_pauses_every_route_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-global-pause-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("60"),
+        );
+        {
+            let rl = RateLimiter::load(dir.clone());
+            let mut p = rl.acquire("trade2_data").await;
+            p.mark_dispatched();
+            p.finish_with_headers(&h, 429);
+            // `trade2_search` was never used before the 429 on `/data/stats`.
+            let status = rl.status("trade2_search");
+            assert!(status.throttled && status.wait_secs > 50, "{status:?}");
+            let bucket = rl.bucket("trade2_search");
+            assert!(compute_delay(&bucket.state.lock().unwrap()).is_some());
+        }
+
+        let restarted = RateLimiter::load(dir.clone());
+        let bucket = restarted.bucket("trade2_fetch");
+        let delay = compute_delay(&bucket.state.lock().unwrap()).unwrap_or_default();
+        assert!(delay > Duration::from_secs(50), "global pause lost on restart: {delay:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_sharing_a_policy_share_quota() {
+        let rl = RateLimiter::new();
+        let policy_headers = |state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static("trade-shared-policy"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("3:60:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+        rl.update_from_headers("route_a", &policy_headers("1:60:0"), 200);
+        rl.update_from_headers("route_b", &policy_headers("2:60:0"), 200);
+        assert!(!rl.status("route_b").throttled);
+
+        rl.update_from_headers("route_a", &policy_headers("3:60:0"), 200);
+        let status = rl.status("route_b");
+        assert!(
+            status.throttled && status.wait_secs > 50,
+            "exhausting the shared policy via route_a must block route_b: {status:?}"
+        );
+
+        rl.update_from_headers("route_c", &HeaderMap::new(), 200);
+        assert!(!rl.status("route_c").throttled);
     }
 
     #[test]

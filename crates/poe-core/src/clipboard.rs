@@ -453,7 +453,7 @@ fn run_wayland_session(
     capture_armed: &Arc<AtomicBool>,
 ) -> Result<()> {
     let sock_path = resolve_wayland_socket_path()?;
-    let mut stream = UnixStream::connect(&sock_path)
+    let mut stream = connect_unix_with_deadline(&sock_path, wake_read_fd, stop, WAYLAND_IO_TIMEOUT)
         .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
     // A hung compositor must surface as an error (and a reconnect that re-checks `stop`) instead
     // of blocking this thread forever inside `recv`/`write_all`.
@@ -927,6 +927,82 @@ fn send_offer_receive(sock_fd: RawFd, offer_id: u32, mime: &str, pass_fd: RawFd)
     }
 }
 
+/// Connect without ever blocking indefinitely: a hung compositor with a full accept backlog makes
+/// a non-blocking AF_UNIX `connect` fail with `EAGAIN` (it cannot be polled for completion), so
+/// retry until `deadline`, waking early on the stop pipe. Returns a blocking stream on success.
+fn connect_unix_with_deadline(
+    path: &std::path::Path,
+    wake_fd: RawFd,
+    stop: &AtomicBool,
+    deadline: Duration,
+) -> Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        bail!("Wayland socket path too long");
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `socket` just returned this descriptor; `owned` closes it on every error path.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let started = std::time::Instant::now();
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) | Some(libc::EINPROGRESS) => {}
+            _ => return Err(err.into()),
+        }
+        if stop.load(Ordering::SeqCst) {
+            bail!("clipboard subscriber stopping");
+        }
+        if started.elapsed() >= deadline {
+            bail!("timed out connecting to Wayland socket");
+        }
+        let mut pfd = libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+    }
+
+    let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(UnixStream::from(owned))
+}
+
 fn poll_readable_pair(
     sock_fd: RawFd,
     wake_fd: RawFd,
@@ -1206,6 +1282,69 @@ mod tests {
             .wait_for_fresh_event(epoch, seq_before, dispatch_start_ms, Duration::from_millis(40))
             .await;
         assert!(ev.is_none());
+    }
+
+    #[test]
+    fn connect_with_deadline_gives_up_on_unaccepting_socket_and_honors_stop() {
+        let dir = std::env::temp_dir().join(format!("poe-overlay-wl-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wayland-test");
+
+        // Bound + listening with a zero backlog, never accepting: once the tiny queue fills,
+        // a non-blocking connect returns EAGAIN.
+        let listener = {
+            use std::os::unix::ffi::OsStrExt;
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(fd >= 0);
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (dst, &src) in addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+                *dst = src as libc::c_char;
+            }
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(unsafe { libc::listen(fd, 0) }, 0);
+            owned
+        };
+        let mut held = Vec::new();
+        let stop = AtomicBool::new(false);
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        for _ in 0..64 {
+            match connect_unix_with_deadline(&path, pipe_fds[0], &stop, Duration::from_millis(200)) {
+                Ok(s) => held.push(s),
+                Err(e) => {
+                    assert!(e.to_string().contains("timed out"), "unexpected error: {e}");
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        assert!(timed_out, "full backlog must time out instead of blocking");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        stop.store(true, Ordering::SeqCst);
+        let err = connect_unix_with_deadline(&path, pipe_fds[0], &stop, Duration::from_secs(10))
+            .unwrap_err();
+        assert!(err.to_string().contains("stopping"));
+
+        drop(listener);
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -86,13 +86,15 @@ impl Trade2Pricer {
             return Err(PricingError::Cancelled.into());
         }
 
-        let mut unique_stats_degraded = false;
+        let mut stats_degraded = false;
         let stats_map = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
             && !item.mods.is_empty()
         {
             // Propagate errors (instead of silently falling back to an empty index) so transient
             // `/data/stats` timeouts or 429s are never cached as "No listings".
-            self.load_or_fetch_stats(cancel).await?
+            let (map, stale) = self.load_or_fetch_stats(cancel).await?;
+            stats_degraded = stale;
+            map
         } else if item.rarity == ItemRarity::Unique
             && !item.unidentified
             && item.name.is_some()
@@ -102,11 +104,14 @@ impl Trade2Pricer {
             // For identified Uniques in Narrow mode, try loading stats to filter high-value rolls;
             // if stats fail transiently, mark skip_cache so the degraded unrolled result is not cached.
             match self.load_or_fetch_stats(cancel).await {
-                Ok(m) => m,
+                Ok((m, stale)) => {
+                    stats_degraded = stale;
+                    m
+                }
                 Err(e) if e.is::<PricingError>() => return Err(e),
                 Err(e) => {
                     warn!(error = %e, "could not load stats for unique roll filtering; pricing unrolled (uncached)");
-                    unique_stats_degraded = true;
+                    stats_degraded = true;
                     HashMap::new()
                 }
             }
@@ -168,7 +173,7 @@ impl Trade2Pricer {
             }
         };
 
-        let mut skip_cache = unique_stats_degraded;
+        let mut skip_cache = stats_degraded;
         let mut extra_note: Option<String> = if item.rarity == ItemRarity::Unique
             && built.matched_mods == 0
             && !item.mods.is_empty()
@@ -298,6 +303,11 @@ impl Trade2Pricer {
         }
         if let Some(s) = sample_note {
             note_parts.push(s);
+        }
+        if is_stackable {
+            // trade2 sorts by lot price before per-unit normalization, so a big cheap-per-unit
+            // stack can fall outside the sample; say so instead of implying cheapest-per-unit.
+            note_parts.push("sampled by lot price".to_string());
         }
         if let Some(b) = secondary_note {
             note_parts.push(b);
@@ -429,12 +439,17 @@ impl Trade2Pricer {
         })
     }
 
-    async fn load_or_fetch_stats(&self, cancel: &RequestCancel) -> Result<HashMap<String, String>> {
+    /// Returns the stat index and whether it is a STALE fallback (refresh failed): results built
+    /// from it may miss newly added mods and must not be cached.
+    async fn load_or_fetch_stats(
+        &self,
+        cancel: &RequestCancel,
+    ) -> Result<(HashMap<String, String>, bool)> {
         let now = now_unix();
         {
             let guard = self.stats_store.index.read().await;
             if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
-                return Ok(mem);
+                return Ok((mem, false));
             }
         }
 
@@ -450,7 +465,7 @@ impl Trade2Pricer {
         {
             let guard = self.stats_store.index.read().await;
             if let Some(mem) = self.fresh_in_memory_stats(now, &guard) {
-                return Ok(mem);
+                return Ok((mem, false));
             }
             if let Some(prev) = guard.as_ref()
                 && !prev.entries.is_empty()
@@ -467,7 +482,7 @@ impl Trade2Pricer {
             if now.saturating_sub(disk.fetched_at_unix) < self.stats_ttl_secs {
                 let entries = disk.entries.clone();
                 *self.stats_store.index.write().await = Some(disk);
-                return Ok(entries);
+                return Ok((entries, false));
             }
             if stale_fallback.is_none() {
                 stale_fallback = Some(disk.entries);
@@ -476,15 +491,15 @@ impl Trade2Pricer {
 
         let fetch_res = self.fetch_stats_remote(now, cancel).await;
         match fetch_res {
-            Ok(entries) => Ok(entries),
+            Ok(entries) => Ok((entries, false)),
             Err(e) if e.is::<PricingError>() => Err(e),
             Err(e) => {
                 if let Some(fallback) = stale_fallback {
                     warn!(
                         error = %e,
-                        "failed to refresh trade2 data/stats; reusing stale cached stat index"
+                        "failed to refresh trade2 data/stats; reusing stale cached stat index (uncached results)"
                     );
-                    Ok(fallback)
+                    Ok((fallback, true))
                 } else {
                     Err(e).context("trade2 stat definitions unavailable")
                 }
@@ -1659,6 +1674,43 @@ Item Level: 82
 
         let wide = build_search_query(&item, &empty_stats, &cfg, SearchMode::Wide);
         assert!(!wide.has_comparability);
+    }
+
+    #[tokio::test]
+    async fn failed_stats_refresh_reports_stale_fallback_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-stale-stats-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Every request fails fast (closed local port), so `/data/stats` refresh errors out.
+        let offline = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let store = Arc::new(Trade2StatsStore::new(dir.clone()));
+        let mut entries = HashMap::new();
+        entries.insert(
+            "explicit::+# to maximum life".into(),
+            "explicit.stat_1".into(),
+        );
+        *store.index.write().await = Some(StatIndexDisk {
+            fetched_at_unix: 0,
+            entries,
+        });
+        let pricer = Trade2Pricer::new(offline, Arc::new(RateLimiter::new()), store, 60);
+
+        let (index, stale) = pricer
+            .load_or_fetch_stats(&RequestCancel::never())
+            .await
+            .unwrap();
+        assert_eq!(index.len(), 1);
+        assert!(stale, "stale fallback index must be flagged so results skip the cache");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

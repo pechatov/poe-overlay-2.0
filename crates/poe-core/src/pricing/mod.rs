@@ -13,13 +13,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
 const LEAGUE_DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+/// Process-wide lock serializing read-modify-write of `resolved_leagues.json` across `PricingEngine`
+/// generations (e.g. an older generation finishing discovery during/after `ipc reload`).
+static LEAGUE_FILE_LOCK: StdMutex<()> = StdMutex::new(());
+static LEAGUE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum PricingError {
@@ -348,6 +353,30 @@ impl PricingEngine {
         }
     }
 
+    /// Return any locally known league (explicit config, fresh in-memory, or persisted on disk)
+    /// WITHOUT performing network requests or waiting on rate limits.
+    async fn local_known_league(&self) -> Option<ResolvedLeague> {
+        if !self.config.league.eq_ignore_ascii_case("auto") && !self.config.league.is_empty() {
+            return Some(ResolvedLeague {
+                name: self.config.league.clone(),
+                stale: false,
+            });
+        }
+        match *self.resolved_league.read().await {
+            Some((ref name, Some(fetched_at))) if fetched_at.elapsed() < LEAGUE_DISCOVERY_TTL => {
+                Some(ResolvedLeague {
+                    name: name.clone(),
+                    stale: false,
+                })
+            }
+            Some((ref name, _)) => Some(ResolvedLeague {
+                name: name.clone(),
+                stale: true,
+            }),
+            None => None,
+        }
+    }
+
     pub async fn price_item(
         &self,
         item: &ParsedItem,
@@ -364,6 +393,21 @@ impl PricingEngine {
         } else {
             self.config.cache.gear_ttl_secs
         };
+
+        // Fast path: if we already know a league locally (explicit, fresh in memory, or persisted
+        // on disk from a previous run), check `PriceCache` BEFORE triggering network league
+        // discovery so a fresh local quote is served immediately even while offline or during a
+        // restored GGG `Retry-After` pause.
+        if let Some(local) = self.local_known_league().await {
+            let local_key = pricing_cache_key(&self.config, &local.name, &item.hash, mode);
+            if let Some(mut hit) = self.cache.get_with_ttl(&local_key, ttl) {
+                hit.league = Some(local.name);
+                hit.league_stale = local.stale;
+                apply_stack_total(&mut hit, item.stack_size);
+                return Ok(hit);
+            }
+        }
+
         let resolved_league = self.active_league_cancellable(cancel).await?;
         let league = resolved_league.name;
         let league_stale = resolved_league.stale;
@@ -447,6 +491,7 @@ fn apply_stack_total(result: &mut PriceResult, stack_size: Option<u32>) {
 }
 
 fn load_persisted_league_for_realm(path: &Path, realm: &str) -> Option<String> {
+    let _guard = LEAGUE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let raw = fs::read_to_string(path).ok()?;
     let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
     let key = realm.trim().to_ascii_lowercase();
@@ -456,6 +501,7 @@ fn load_persisted_league_for_realm(path: &Path, realm: &str) -> Option<String> {
 }
 
 fn save_persisted_league_for_realm(path: &Path, realm: &str, league: &str) {
+    let _guard = LEAGUE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map: HashMap<String, String> = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -464,10 +510,14 @@ fn save_persisted_league_for_realm(path: &Path, realm: &str, league: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec(&map)
-        && fs::write(&tmp, bytes).is_ok()
-    {
+    let seq = LEAGUE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        if let Err(e) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            warn!(error = %e, path = %path.display(), "failed to write resolved league temp file");
+            return;
+        }
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
@@ -807,12 +857,21 @@ mod tests {
             .await;
         assert!(engine3.resolved_league.read().await.is_none());
 
-        // Simulating a full daemon restart WITHOUT `import_resolved_league` and WITHOUT network:
-        // a brand-new PricingEngine loads the persisted realm league from disk and serves the
-        // fresh disk PriceCache entry marked `league_stale = true`.
+        // Simulating a full daemon restart WITHOUT `import_resolved_league`, WITHOUT network, AND
+        // WITH a restored 60s GGG `Retry-After` active: a brand-new PricingEngine must serve the
+        // fresh disk PriceCache entry IMMEDIATELY (without waiting for the 60s pause) marked
+        // `league_stale = true`.
+        let paused_rl = Arc::new(RateLimiter::new());
+        let mut h429 = HeaderMap::new();
+        h429.insert(
+            reqwest::header::HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("60"),
+        );
+        paused_rl.update_from_headers("trade2_data", &h429, 429);
+
         let mut restarted = PricingEngine::new_with_shared(
             cfg1,
-            Arc::new(RateLimiter::new()),
+            paused_rl,
             Arc::new(PriceCache::load(dir.clone())),
             Arc::new(trade2::Trade2StatsStore::new(dir.clone())),
         )
@@ -825,15 +884,21 @@ mod tests {
         restarted.public_http = offline2.clone();
         restarted.trade2_http = offline2;
 
+        let started = Instant::now();
         let res_restart = restarted
             .price_item(&item, None, &RequestCancel::never())
             .await
-            .expect("offline restart with league = \"auto\" must still serve fresh disk cache");
+            .expect("offline restart with league = \"auto\" must immediately serve fresh disk cache");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fresh disk cache must not wait for 60s Retry-After during league refresh: {:?}",
+            started.elapsed()
+        );
         assert!(res_restart.cached);
         assert_eq!(res_restart.league.as_deref(), Some("Runes of Aldur"));
         assert!(
             res_restart.league_stale,
-            "persisted league reused after offline refresh failure must be marked league_stale"
+            "persisted league reused before refresh must be marked league_stale"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

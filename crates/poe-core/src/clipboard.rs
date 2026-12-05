@@ -60,6 +60,12 @@ struct WatcherState {
 
 type SyncReply = oneshot::Sender<Option<(u64, u64)>>;
 
+struct ArmDrainRequest {
+    expected_epoch: u64,
+    arm_id: u64,
+    reply: oneshot::Sender<Option<u64>>,
+}
+
 #[derive(Debug, Default)]
 struct CaptureGate {
     /// Sequence number of the last Wayland `selection` event processed by the subscriber thread.
@@ -78,6 +84,7 @@ struct WatcherControl {
     /// handle and a possibly detached thread are gone (no leak, no POLLHUP spin meanwhile).
     wake_write: Arc<OwnedFd>,
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Disconnects (or receives) when the subscriber thread exits.
     done_rx: std::sync::mpsc::Receiver<()>,
@@ -100,6 +107,20 @@ impl WatcherControl {
         {
             let mut q = self.sync_queue.lock().unwrap_or_else(|e| e.into_inner());
             q.push(tx);
+        }
+        self.wake();
+        rx
+    }
+
+    fn request_arm_drain(&self, expected_epoch: u64, arm_id: u64) -> oneshot::Receiver<Option<u64>> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut q = self.arm_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(ArmDrainRequest {
+                expected_epoch,
+                arm_id,
+                reply: tx,
+            });
         }
         self.wake();
         rx
@@ -134,11 +155,18 @@ impl Drop for WatcherControl {
 /// `offer.receive`; dropping this guard immediately disarms capture.
 pub struct CaptureArmGuard {
     gate: Arc<StdMutex<CaptureGate>>,
+    active_arm_id: Arc<AtomicU64>,
     arm_id: u64,
 }
 
 impl Drop for CaptureArmGuard {
     fn drop(&mut self) {
+        let _ = self.active_arm_id.compare_exchange(
+            self.arm_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((id, _, _)) = g.armed
             && id == self.arm_id
@@ -154,14 +182,10 @@ impl Drop for CaptureArmGuard {
 /// Compared to spawning `wl-paste --watch`:
 /// - Zero child processes (no `fork+exec` latency, no orphan processes on `SIGKILL`).
 /// - Never calls `offer.receive` outside a dispatch-gated capture window, preserving one-shot
-///   clipboards (`wl-copy --paste-once`) and rejecting both pre-barrier offers and any offer
-///   received or partially buffered before `arm_capture_at_dispatch`.
-/// - Exact FIFO ordering via `wl_display::sync` barriers plus an atomic `CaptureGate`:
-///   - `sync_checkpoint_within()` flushes all prior compositor events (including split messages)
-///     while disarmed so every pre-barrier selection is destroyed without calling `offer.receive`.
-///   - Immediately before `hyprctl dispatch sendshortcut` (AFTER the final focus check),
-///     `arm_capture_at_dispatch()` atomically snapshots `assigned_seq` and arms `offer.receive`
-///     only for new wire messages becoming readable strictly after dispatch begins.
+///   clipboards (`wl-copy --paste-once`) and rejecting pre-barrier offers, offers already buffered
+///   in the kernel Wayland socket at dispatch time, and partial/split messages started while disarmed.
+/// - Exact FIFO ordering via `wl_display::sync` barriers plus subscriber-side non-blocking socket
+///   draining (`MSG_DONTWAIT`) before arming `CaptureGate`.
 #[derive(Clone)]
 pub struct ClipboardWatcher {
     tx: Arc<watch::Sender<WatcherState>>,
@@ -171,6 +195,7 @@ pub struct ClipboardWatcher {
     /// Newest post-handshake text selection offer `(epoch, seq)` so timeout-recovery guards apply
     /// the exact same dispatch sequence boundary as `wait_for_fresh_event`.
     latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
+    active_arm_id: Arc<AtomicU64>,
     next_arm_id: Arc<AtomicU64>,
     control: Arc<Mutex<Option<WatcherControl>>>,
 }
@@ -189,33 +214,38 @@ impl ClipboardWatcher {
             rx,
             gate: Arc::new(StdMutex::new(CaptureGate::default())),
             latest_text_offer: Arc::new(StdMutex::new(None)),
+            active_arm_id: Arc::new(AtomicU64::new(0)),
             next_arm_id: Arc::new(AtomicU64::new(0)),
             control: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Synchronously snapshot `assigned_seq` and arm `offer.receive` right at `sendshortcut`
-    /// dispatch (AFTER `sync_checkpoint_within` and `verify_focus_unchanged`).
+    /// Wake the local Wayland subscriber thread to drain ALL events already readable in the kernel
+    /// Wayland socket buffer (non-blocking `MSG_DONTWAIT`, zero compositor roundtrip) while still
+    /// disarmed, destroy any buffered pre-dispatch offers without calling `offer.receive`, and
+    /// ONLY THEN arm `offer.receive` and return the post-drain `seq_before_dispatch`.
     ///
-    /// Any selection processed by the subscriber between `wl_callback::done` and this call has
-    /// `seq <= returned_seq` and was already destroyed unarmed; any partial message already
-    /// readable in the subscriber before this call carries an earlier origin and is also
-    /// destroyed unarmed. Returns `None` if the subscriber reconnected (`epoch != expected_epoch`).
-    pub fn arm_capture_at_dispatch(&self, expected_epoch: u64) -> Option<(CaptureArmGuard, u64)> {
-        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if g.epoch != expected_epoch {
-            return None;
-        }
-        let seq_before_dispatch = g.assigned_seq;
+    /// Returns `None` if the subscriber is not running, reconnected (`epoch != expected_epoch`),
+    /// or failed to respond within `max_wait`.
+    pub async fn arm_capture_at_dispatch(
+        &self,
+        expected_epoch: u64,
+        max_wait: Duration,
+    ) -> Option<(CaptureArmGuard, u64)> {
         let arm_id = self.next_arm_id.fetch_add(1, Ordering::SeqCst) + 1;
-        g.armed = Some((arm_id, expected_epoch, seq_before_dispatch));
-        Some((
-            CaptureArmGuard {
-                gate: self.gate.clone(),
-                arm_id,
-            },
-            seq_before_dispatch,
-        ))
+        self.active_arm_id.store(arm_id, Ordering::SeqCst);
+        let guard = CaptureArmGuard {
+            gate: self.gate.clone(),
+            active_arm_id: self.active_arm_id.clone(),
+            arm_id,
+        };
+        let rx = {
+            let ctrl_guard = self.control.lock().await;
+            let ctrl = ctrl_guard.as_ref()?;
+            ctrl.request_arm_drain(expected_epoch, arm_id)
+        };
+        let seq_before_dispatch = timeout(max_wait, rx).await.ok()?.ok()??;
+        Some((guard, seq_before_dispatch))
     }
 
     /// Start the native Wayland clipboard subscriber and wait briefly for its initial
@@ -242,12 +272,15 @@ impl ClipboardWatcher {
 
         let stop = Arc::new(AtomicBool::new(false));
         let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>> = Arc::new(StdMutex::new(Vec::new()));
 
         let state_tx = self.tx.clone();
         let gate = self.gate.clone();
         let latest_text_offer = self.latest_text_offer.clone();
+        let active_arm_id = self.active_arm_id.clone();
         let stop_bg = stop.clone();
         let sync_queue_bg = sync_queue.clone();
+        let arm_queue_bg = arm_queue.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         let thread = match std::thread::Builder::new()
@@ -259,9 +292,11 @@ impl ClipboardWatcher {
                     wake_read_fd,
                     stop_bg,
                     sync_queue_bg,
+                    arm_queue_bg,
                     state_tx,
                     gate,
                     latest_text_offer,
+                    active_arm_id,
                 );
                 unsafe {
                     libc::close(wake_read_fd);
@@ -281,6 +316,7 @@ impl ClipboardWatcher {
             stop,
             wake_write,
             sync_queue,
+            arm_queue,
             thread: Some(thread),
             done_rx,
         });
@@ -416,13 +452,16 @@ fn classify_wait_state(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wayland_watcher_loop(
     wake_read_fd: RawFd,
     stop: Arc<AtomicBool>,
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
+    arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>>,
     state_tx: Arc<watch::Sender<WatcherState>>,
     gate: Arc<StdMutex<CaptureGate>>,
     latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
+    active_arm_id: Arc<AtomicU64>,
 ) {
     info!("starting native Wayland data-control clipboard subscriber (send_shortcut mode)");
 
@@ -445,14 +484,17 @@ fn run_wayland_watcher_loop(
             wake_read_fd,
             &stop,
             &sync_queue,
+            &arm_queue,
             &state_tx,
             &gate,
             &latest_text_offer,
+            &active_arm_id,
         ) {
             Ok(()) => break,
             Err(e) => {
-                // Fail any pending sync_checkpoint callers immediately on disconnect.
+                // Fail any pending sync_checkpoint / arm_drain callers immediately on disconnect.
                 drain_sync_queue_as_none(&sync_queue);
+                drain_arm_queue_as_none(&arm_queue);
                 mark_unready_if_current(&state_tx, epoch);
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -470,6 +512,7 @@ fn run_wayland_watcher_loop(
     }
 
     drain_sync_queue_as_none(&sync_queue);
+    drain_arm_queue_as_none(&arm_queue);
     if let Some(epoch) = last_epoch {
         mark_unready_if_current(&state_tx, epoch);
     }
@@ -494,9 +537,11 @@ fn run_wayland_session(
     wake_read_fd: RawFd,
     stop: &Arc<AtomicBool>,
     sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    arm_queue: &Arc<StdMutex<Vec<ArmDrainRequest>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     gate: &Arc<StdMutex<CaptureGate>>,
     latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
+    active_arm_id: &Arc<AtomicU64>,
 ) -> Result<()> {
     let sock_path = resolve_wayland_socket_path()?;
     run_wayland_session_at(
@@ -507,9 +552,11 @@ fn run_wayland_session(
         wake_read_fd,
         stop,
         sync_queue,
+        arm_queue,
         state_tx,
         gate,
         latest_text_offer,
+        active_arm_id,
     )
 }
 
@@ -522,9 +569,11 @@ fn run_wayland_session_at(
     wake_read_fd: RawFd,
     stop: &Arc<AtomicBool>,
     sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    arm_queue: &Arc<StdMutex<Vec<ArmDrainRequest>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     gate: &Arc<StdMutex<CaptureGate>>,
     latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
+    active_arm_id: &Arc<AtomicU64>,
 ) -> Result<()> {
     let mut stream = connect_unix_with_deadline(sock_path, wake_read_fd, stop, WAYLAND_IO_TIMEOUT)
         .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
@@ -622,14 +671,14 @@ fn run_wayland_session_at(
             return Ok(());
         }
 
-        // Flush any sync_checkpoint requests queued while ready.
+        // Flush any sync_checkpoint AND arm-drain requests queued while ready.
         if ready {
-            let queued: Vec<SyncReply> = {
+            let queued_sync: Vec<SyncReply> = {
                 let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
             };
             let reply_deadline = Instant::now() + sync_reply_timeout;
-            for reply_tx in queued {
+            for reply_tx in queued_sync {
                 let cb_id = free_client_ids.pop().unwrap_or_else(|| {
                     let id = next_cb_id;
                     next_cb_id = next_cb_id.saturating_add(1);
@@ -637,6 +686,55 @@ fn run_wayland_session_at(
                 });
                 write_wl_msg(&mut stream, WL_DISPLAY_ID, 0, &cb_id.to_ne_bytes())?;
                 pending_syncs.insert(cb_id, (reply_tx, reply_deadline));
+            }
+
+            let queued_arms: Vec<ArmDrainRequest> = {
+                let mut q = arm_queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
+            for req in queued_arms {
+                if req.expected_epoch != epoch
+                    || active_arm_id.load(Ordering::SeqCst) != req.arm_id
+                {
+                    let _ = req.reply.send(None);
+                    continue;
+                }
+                // Clear any prior armed window, drain EVERY byte already sitting in the kernel
+                // Wayland socket receive buffer (`MSG_DONTWAIT`, zero compositor roundtrip), and
+                // process all complete pre-arm messages unarmed BEFORE opening the new arm window.
+                gate.lock().unwrap_or_else(|e| e.into_inner()).armed = None;
+                drain_socket_nonblocking(sock_fd, &mut read_buf)?;
+                if stop.load(Ordering::SeqCst)
+                    || gate.lock().unwrap_or_else(|e| e.into_inner()).epoch != epoch
+                {
+                    let _ = req.reply.send(None);
+                    return Ok(());
+                }
+                process_buffered_wayland_messages(
+                    sock_fd,
+                    &mut stream,
+                    &mut read_buf,
+                    &mut offers,
+                    &mut pending_syncs,
+                    &mut free_client_ids,
+                    &mut ready,
+                    &mut has_partial,
+                    &mut partial_origin_arm_id,
+                    None,
+                    epoch,
+                    &dc_iface,
+                    state_tx,
+                    gate,
+                    latest_text_offer,
+                )?;
+                let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+                if g.epoch == epoch && active_arm_id.load(Ordering::SeqCst) == req.arm_id {
+                    let seq_before_dispatch = g.assigned_seq;
+                    g.armed = Some((req.arm_id, epoch, seq_before_dispatch));
+                    let _ = req.reply.send(Some(seq_before_dispatch));
+                } else {
+                    let _ = req.reply.send(None);
+                }
             }
         }
 
@@ -677,9 +775,7 @@ fn run_wayland_session_at(
         }
 
         // Snapshot which `arm_id` (if any) was active BEFORE reading bytes that are ALREADY
-        // readable on the Wayland socket: if this thread was preempted between `poll` and `recv`
-        // while `arm_capture_at_dispatch` armed a new window, `readable_arm_id` stays `None` (or
-        // the older arm ID), so already-readable pre-dispatch offers can never be accepted.
+        // readable on the Wayland socket.
         let readable_arm_id = gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -693,254 +789,291 @@ fn run_wayland_session_at(
         {
             return Ok(());
         }
-        while let Some((obj_id, opcode, payload)) = next_wl_msg(&mut read_buf) {
-            let msg_arm_id = if has_partial {
-                has_partial = false;
-                partial_origin_arm_id.take()
-            } else {
-                readable_arm_id
-            };
-            if obj_id == WL_DISPLAY_ID && opcode == 0 {
-                let err_msg = parse_display_error(&payload);
-                bail!("Wayland display error: {err_msg}");
-            }
-            if obj_id == WL_DISPLAY_ID && opcode == 1 {
-                // wl_display::delete_id — recycle freed client object IDs per libwayland rules.
-                if let Some(freed) = read_u32(&payload, 0)
-                    && freed >= FIRST_DYNAMIC_ID
-                {
-                    free_client_ids.push(freed);
-                }
-                continue;
-            }
-            if obj_id == INITIAL_DEV_SYNC_ID && opcode == 0 {
-                ready = true;
-                state_tx.send_modify(|s| {
-                    s.epoch = epoch;
-                    s.ready = true;
-                });
-                debug!(epoch, iface = %dc_iface, "Wayland clipboard subscriber ready");
-                continue;
-            }
-            if opcode == 0
-                && let Some((reply_tx, _deadline)) = pending_syncs.remove(&obj_id)
+        process_buffered_wayland_messages(
+            sock_fd,
+            &mut stream,
+            &mut read_buf,
+            &mut offers,
+            &mut pending_syncs,
+            &mut free_client_ids,
+            &mut ready,
+            &mut has_partial,
+            &mut partial_origin_arm_id,
+            readable_arm_id,
+            epoch,
+            &dc_iface,
+            state_tx,
+            gate,
+            latest_text_offer,
+        )?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_buffered_wayland_messages(
+    sock_fd: RawFd,
+    stream: &mut UnixStream,
+    read_buf: &mut Vec<u8>,
+    offers: &mut HashMap<u32, Vec<String>>,
+    pending_syncs: &mut HashMap<u32, (SyncReply, Instant)>,
+    free_client_ids: &mut Vec<u32>,
+    ready: &mut bool,
+    has_partial: &mut bool,
+    partial_origin_arm_id: &mut Option<u64>,
+    readable_arm_id: Option<u64>,
+    epoch: u64,
+    dc_iface: &str,
+    state_tx: &Arc<watch::Sender<WatcherState>>,
+    gate: &Arc<StdMutex<CaptureGate>>,
+    latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
+) -> Result<()> {
+    while let Some((obj_id, opcode, payload)) = next_wl_msg(read_buf) {
+        let msg_arm_id = if *has_partial {
+            *has_partial = false;
+            partial_origin_arm_id.take()
+        } else {
+            readable_arm_id
+        };
+        if obj_id == WL_DISPLAY_ID && opcode == 0 {
+            let err_msg = parse_display_error(&payload);
+            bail!("Wayland display error: {err_msg}");
+        }
+        if obj_id == WL_DISPLAY_ID && opcode == 1 {
+            // wl_display::delete_id — recycle freed client object IDs per libwayland rules.
+            if let Some(freed) = read_u32(&payload, 0)
+                && freed >= FIRST_DYNAMIC_ID
             {
-                let seq_at_done = gate.lock().unwrap_or_else(|e| e.into_inner()).assigned_seq;
-                let _ = reply_tx.send(Some((epoch, seq_at_done)));
-                continue;
+                free_client_ids.push(freed);
             }
-            if obj_id == DATA_CONTROL_DEV_ID {
-                match opcode {
-                    0 => {
-                        // data_offer(new_id)
-                        if let Some(offer_id) = read_u32(&payload, 0) {
-                            offers.insert(offer_id, Vec::new());
-                        }
+            continue;
+        }
+        if obj_id == INITIAL_DEV_SYNC_ID && opcode == 0 {
+            *ready = true;
+            state_tx.send_modify(|s| {
+                s.epoch = epoch;
+                s.ready = true;
+            });
+            debug!(epoch, iface = %dc_iface, "Wayland clipboard subscriber ready");
+            continue;
+        }
+        if opcode == 0
+            && let Some((reply_tx, _deadline)) = pending_syncs.remove(&obj_id)
+        {
+            let seq_at_done = gate.lock().unwrap_or_else(|e| e.into_inner()).assigned_seq;
+            let _ = reply_tx.send(Some((epoch, seq_at_done)));
+            continue;
+        }
+        if obj_id == DATA_CONTROL_DEV_ID {
+            match opcode {
+                0 => {
+                    // data_offer(new_id)
+                    if let Some(offer_id) = read_u32(&payload, 0) {
+                        offers.insert(offer_id, Vec::new());
                     }
-                    1 => {
-                        // selection(offer_id)
-                        let offer_id = read_u32(&payload, 0).unwrap_or(0);
-                        let mimes = if offer_id != 0 {
-                            offers.remove(&offer_id).unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
+                }
+                1 => {
+                    // selection(offer_id)
+                    let offer_id = read_u32(&payload, 0).unwrap_or(0);
+                    let mimes = if offer_id != 0 {
+                        offers.remove(&offer_id).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
 
-                        if !ready {
-                            // Startup pre-existing selection: destroy offer without calling
-                            // `receive` so one-shot clipboards are never consumed.
-                            if offer_id != 0 {
-                                let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
+                    if !*ready {
+                        // Startup pre-existing selection: destroy offer without calling
+                        // `receive` so one-shot clipboards are never consumed.
+                        if offer_id != 0 {
+                            let _ = write_wl_msg(stream, offer_id, 1, &[]);
+                        }
+                        debug!(epoch, offer_id, "discarded initial Wayland selection offer");
+                        continue;
+                    }
+
+                    // Atomically advance `assigned_seq` and verify BOTH sequence ordering AND
+                    // that this selection message became readable strictly after the current
+                    // `arm_capture_at_dispatch` window opened (never pre-dispatch or split).
+                    let (this_seq, is_armed_for_selection) = {
+                        let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+                        g.assigned_seq = g.assigned_seq.saturating_add(1);
+                        let seq = g.assigned_seq;
+                        let armed = match g.armed {
+                            Some((id, ep, min_seq)) => {
+                                ep == epoch && seq > min_seq && msg_arm_id == Some(id)
                             }
-                            debug!(epoch, offer_id, "discarded initial Wayland selection offer");
-                            continue;
-                        }
-
-                        // Atomically advance `assigned_seq` and verify BOTH sequence ordering AND
-                        // that this selection message became readable strictly after the current
-                        // `arm_capture_at_dispatch` window opened (never pre-dispatch or split).
-                        let (this_seq, is_armed_for_selection) = {
-                            let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            g.assigned_seq = g.assigned_seq.saturating_add(1);
-                            let seq = g.assigned_seq;
-                            let armed = match g.armed {
-                                Some((id, ep, min_seq)) => {
-                                    ep == epoch && seq > min_seq && msg_arm_id == Some(id)
-                                }
-                                None => false,
-                            };
-                            (seq, armed)
+                            None => false,
                         };
+                        (seq, armed)
+                    };
 
-                        if offer_id == 0 {
-                            state_tx.send_modify(|s| {
-                                s.epoch = epoch;
-                                s.ready = true;
-                                s.event = ClipboardEvent {
-                                    epoch,
-                                    seq: this_seq,
-                                    text: String::new(),
-                                };
-                            });
-                            continue;
-                        }
-
-                        // Record `(epoch, seq)` for every genuine non-null text selection offer
-                        // (even while unarmed, e.g. manual Ctrl+C or delayed game Ctrl+C) so the
-                        // daemon applies the exact same sequence boundary as capture.
-                        let text_mime = select_best_text_mime(&mimes);
-                        if text_mime.is_some() {
-                            *latest_text_offer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(TextOfferStamp {
+                    if offer_id == 0 {
+                        state_tx.send_modify(|s| {
+                            s.epoch = epoch;
+                            s.ready = true;
+                            s.event = ClipboardEvent {
                                 epoch,
                                 seq: this_seq,
-                            });
-                        }
+                                text: String::new(),
+                            };
+                        });
+                        continue;
+                    }
 
-                        // Outside an active post-dispatch capture window (or for any message that
-                        // became readable / started buffering before `arm_capture_at_dispatch`),
-                        // track the sequence change but destroy the offer WITHOUT calling `receive`
-                        // so one-shot clipboards (`wl-copy --paste-once`) are never consumed.
-                        if !is_armed_for_selection {
-                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
-                            state_tx.send_modify(|s| {
-                                s.epoch = epoch;
-                                s.ready = true;
-                                s.event = ClipboardEvent {
-                                    epoch,
-                                    seq: this_seq,
-                                    text: String::new(),
-                                };
-                            });
-                            debug!(
+                    // Record `(epoch, seq)` for every genuine non-null text selection offer
+                    // (even while unarmed, e.g. manual Ctrl+C or delayed game Ctrl+C) so the
+                    // daemon applies the exact same sequence boundary as capture.
+                    let text_mime = select_best_text_mime(&mimes);
+                    if text_mime.is_some() {
+                        *latest_text_offer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(TextOfferStamp {
+                            epoch,
+                            seq: this_seq,
+                        });
+                    }
+
+                    // Outside an active post-dispatch capture window (or for any message that
+                    // was already buffered / started before `arm_capture_at_dispatch`), track the
+                    // sequence change but destroy the offer WITHOUT calling `receive` so one-shot
+                    // clipboards (`wl-copy --paste-once`) are never consumed.
+                    if !is_armed_for_selection {
+                        let _ = write_wl_msg(stream, offer_id, 1, &[]);
+                        state_tx.send_modify(|s| {
+                            s.epoch = epoch;
+                            s.ready = true;
+                            s.event = ClipboardEvent {
                                 epoch,
-                                seq = this_seq,
-                                "observed selection change outside armed dispatch window; skipped receive"
-                            );
-                            continue;
-                        }
+                                seq: this_seq,
+                                text: String::new(),
+                            };
+                        });
+                        debug!(
+                            epoch,
+                            seq = this_seq,
+                            "observed selection change outside armed dispatch window; skipped receive"
+                        );
+                        continue;
+                    }
 
-                        if let Some(mime) = text_mime {
-                            match new_offer_pipe() {
-                                Ok((read_end, write_end)) => {
-                                    let send_res = send_offer_receive(
-                                        sock_fd,
-                                        offer_id,
-                                        mime,
-                                        write_end.as_raw_fd(),
-                                    );
-                                    drop(write_end);
-                                    let _ = write_wl_msg(&mut stream, offer_id, 1, &[]); // destroy offer
-                                    if send_res.is_ok() {
-                                        let st_tx = state_tx.clone();
-                                        let gate_ref = gate.clone();
-                                        // `read_end` is owned by the closure: it is closed when the
-                                        // reader finishes, or when `spawn` fails and drops it.
-                                        let spawned = std::thread::Builder::new()
-                                            .name("poe-wl-offer-read".into())
-                                            .spawn(move || {
-                                                let text = read_fd_with_deadline(
-                                                    read_end.as_raw_fd(),
-                                                    Duration::from_millis(OFFER_RECEIVE_TIMEOUT_MS),
-                                                );
-                                                drop(read_end);
-                                                if let Some(text) = text {
-                                                    let still_current = {
+                    if let Some(mime) = text_mime {
+                        match new_offer_pipe() {
+                            Ok((read_end, write_end)) => {
+                                let send_res = send_offer_receive(
+                                    sock_fd,
+                                    offer_id,
+                                    mime,
+                                    write_end.as_raw_fd(),
+                                );
+                                drop(write_end);
+                                let _ = write_wl_msg(stream, offer_id, 1, &[]); // destroy offer
+                                if send_res.is_ok() {
+                                    let st_tx = state_tx.clone();
+                                    let gate_ref = gate.clone();
+                                    // `read_end` is owned by the closure: it is closed when the
+                                    // reader finishes, or when `spawn` fails and drops it.
+                                    let spawned = std::thread::Builder::new()
+                                        .name("poe-wl-offer-read".into())
+                                        .spawn(move || {
+                                            let text = read_fd_with_deadline(
+                                                read_end.as_raw_fd(),
+                                                Duration::from_millis(OFFER_RECEIVE_TIMEOUT_MS),
+                                            );
+                                            drop(read_end);
+                                            if let Some(text) = text {
+                                                let still_current = {
+                                                    let g = gate_ref
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    g.epoch == epoch && g.assigned_seq == this_seq
+                                                };
+                                                if still_current {
+                                                    // Re-checked inside the publication (the
+                                                    // watch lock orders publishers): a reader
+                                                    // that stalled after its pre-check must
+                                                    // never replace an already published newer
+                                                    // event.
+                                                    st_tx.send_if_modified(|s| {
                                                         let g = gate_ref
                                                             .lock()
                                                             .unwrap_or_else(|e| e.into_inner());
-                                                        g.epoch == epoch
-                                                            && g.assigned_seq == this_seq
-                                                    };
-                                                    if still_current {
-                                                        // Re-checked inside the publication (the
-                                                        // watch lock orders publishers): a reader
-                                                        // that stalled after its pre-check must
-                                                        // never replace an already published newer
-                                                        // event.
-                                                        st_tx.send_if_modified(|s| {
-                                                            let g = gate_ref
-                                                                .lock()
-                                                                .unwrap_or_else(|e| e.into_inner());
-                                                            let current = s.epoch == epoch
-                                                                && s.event.seq < this_seq
-                                                                && g.epoch == epoch
-                                                                && g.assigned_seq == this_seq;
-                                                            if current {
-                                                                s.event = ClipboardEvent {
-                                                                    epoch,
-                                                                    seq: this_seq,
-                                                                    text,
-                                                                };
-                                                            }
-                                                            current
-                                                        });
-                                                        debug!(
-                                                            epoch,
-                                                            seq = this_seq,
-                                                            "Wayland selection payload captured"
-                                                        );
-                                                    }
+                                                        let current = s.epoch == epoch
+                                                            && s.event.seq < this_seq
+                                                            && g.epoch == epoch
+                                                            && g.assigned_seq == this_seq;
+                                                        if current {
+                                                            s.event = ClipboardEvent {
+                                                                epoch,
+                                                                seq: this_seq,
+                                                                text,
+                                                            };
+                                                        }
+                                                        current
+                                                    });
+                                                    debug!(
+                                                        epoch,
+                                                        seq = this_seq,
+                                                        "Wayland selection payload captured"
+                                                    );
                                                 }
-                                            });
-                                        if let Err(e) = spawned {
-                                            warn!(error = %e, "failed to spawn clipboard payload reader");
-                                        }
+                                            }
+                                        });
+                                    if let Err(e) = spawned {
+                                        warn!(error = %e, "failed to spawn clipboard payload reader");
                                     }
                                 }
-                                Err(e) => {
-                                    warn!(error = %e, "failed to create clipboard payload pipe");
-                                    let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
-                                }
                             }
-                        } else {
-                            // Non-text selection (e.g. image): destroy offer and advance seq.
-                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
-                            state_tx.send_modify(|s| {
-                                s.epoch = epoch;
-                                s.ready = true;
-                                s.event = ClipboardEvent {
-                                    epoch,
-                                    seq: this_seq,
-                                    text: String::new(),
-                                };
-                            });
+                            Err(e) => {
+                                warn!(error = %e, "failed to create clipboard payload pipe");
+                                let _ = write_wl_msg(stream, offer_id, 1, &[]);
+                            }
                         }
+                    } else {
+                        // Non-text selection (e.g. image): destroy offer and advance seq.
+                        let _ = write_wl_msg(stream, offer_id, 1, &[]);
+                        state_tx.send_modify(|s| {
+                            s.epoch = epoch;
+                            s.ready = true;
+                            s.event = ClipboardEvent {
+                                epoch,
+                                seq: this_seq,
+                                text: String::new(),
+                            };
+                        });
                     }
-                    2 => {
-                        // finished
-                        bail!("Wayland data-control device finished");
-                    }
-                    3 => {
-                        // primary_selection(offer_id) — unused; destroy to avoid leaking offer IDs.
-                        let offer_id = read_u32(&payload, 0).unwrap_or(0);
-                        if offer_id != 0 {
-                            offers.remove(&offer_id);
-                            let _ = write_wl_msg(&mut stream, offer_id, 1, &[]);
-                        }
-                    }
-                    _ => {}
                 }
-                continue;
-            }
-            if opcode == 0
-                && let Some(mime_list) = offers.get_mut(&obj_id)
-            {
-                let mut off = 0usize;
-                if let Some(mime) = decode_wl_str(&payload, &mut off) {
-                    mime_list.push(mime);
+                2 => {
+                    // finished
+                    bail!("Wayland data-control device finished");
                 }
+                3 => {
+                    // primary_selection(offer_id) — unused; destroy to avoid leaking offer IDs.
+                    let offer_id = read_u32(&payload, 0).unwrap_or(0);
+                    if offer_id != 0 {
+                        offers.remove(&offer_id);
+                        let _ = write_wl_msg(stream, offer_id, 1, &[]);
+                    }
+                }
+                _ => {}
             }
+            continue;
         }
-        if read_buf.is_empty() {
-            has_partial = false;
-            partial_origin_arm_id = None;
-        } else if !has_partial {
-            has_partial = true;
-            partial_origin_arm_id = readable_arm_id;
+        if opcode == 0
+            && let Some(mime_list) = offers.get_mut(&obj_id)
+        {
+            let mut off = 0usize;
+            if let Some(mime) = decode_wl_str(&payload, &mut off) {
+                mime_list.push(mime);
+            }
         }
     }
+    if read_buf.is_empty() {
+        *has_partial = false;
+        *partial_origin_arm_id = None;
+    } else if !*has_partial {
+        *has_partial = true;
+        *partial_origin_arm_id = readable_arm_id;
+    }
+    Ok(())
 }
 
 fn select_best_text_mime(mimes: &[String]) -> Option<&str> {
@@ -1195,6 +1328,38 @@ fn poll_readable_pair(
     }
 }
 
+fn drain_socket_nonblocking(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
+    const MAX_DRAIN_BYTES: usize = 1024 * 1024;
+    let mut chunk = [0u8; 4096];
+    let mut total = 0usize;
+    while total < MAX_DRAIN_BYTES {
+        let n = unsafe {
+            libc::recv(
+                sock_fd,
+                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            let n = n as usize;
+            buf.extend_from_slice(&chunk[..n]);
+            total += n;
+            continue;
+        }
+        if n == 0 {
+            bail!("Wayland compositor closed connection");
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => break,
+            _ => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn recv_into_buf(sock_fd: RawFd, buf: &mut Vec<u8>) -> Result<()> {
     let mut chunk = [0u8; 4096];
     loop {
@@ -1334,6 +1499,16 @@ fn drain_sync_queue_as_none(sync_queue: &Arc<StdMutex<Vec<SyncReply>>>) {
     };
     for tx in pending {
         let _ = tx.send(None);
+    }
+}
+
+fn drain_arm_queue_as_none(arm_queue: &Arc<StdMutex<Vec<ArmDrainRequest>>>) {
+    let pending: Vec<ArmDrainRequest> = {
+        let mut q = arm_queue.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for req in pending {
+        let _ = req.reply.send(None);
     }
 }
 
@@ -1638,46 +1813,244 @@ mod tests {
 
     #[test]
     fn capture_arm_guard_disarms_matching_arm_id_on_drop() {
-        let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(3, 10, "old");
-        let (guard, seq_before_dispatch) = watcher
-            .arm_capture_at_dispatch(3)
-            .expect("matching epoch should arm");
-        assert_eq!(seq_before_dispatch, 10);
-        assert!(watcher.gate.lock().unwrap().armed.is_some());
-        drop(guard);
-        assert!(watcher.gate.lock().unwrap().armed.is_none());
-        assert!(
-            watcher.arm_capture_at_dispatch(2).is_none(),
-            "stale epoch must refuse to arm"
-        );
+        let gate = Arc::new(StdMutex::new(CaptureGate {
+            assigned_seq: 10,
+            epoch: 3,
+            armed: Some((7, 3, 10)),
+        }));
+        let active_arm_id = Arc::new(AtomicU64::new(7));
+        {
+            let _guard = CaptureArmGuard {
+                gate: gate.clone(),
+                active_arm_id: active_arm_id.clone(),
+                arm_id: 7,
+            };
+            assert!(gate.lock().unwrap().armed.is_some());
+            assert_eq!(active_arm_id.load(Ordering::SeqCst), 7);
+        }
+        assert!(gate.lock().unwrap().armed.is_none());
+        assert_eq!(active_arm_id.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn offer_between_sync_barrier_and_dispatch_is_rejected_without_game_reply() {
+    async fn buffered_socket_selection_before_arm_is_drained_and_rejected_without_game_reply() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "poe-overlay-wl-buffered-arm-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let stray_offer: u32 = 0xff00_0009;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<(u32, u16)>>();
+        let (offer_written_tx, offer_written_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 512];
+            let mut wire = Vec::new();
+            let mut got_reg_sync = false;
+            while !got_reg_sync {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, payload)) = next_wl_msg(&mut wire) {
+                    if obj == WL_DISPLAY_ID
+                        && opcode == 0
+                        && read_u32(&payload, 0) == Some(INITIAL_REG_SYNC_ID)
+                    {
+                        got_reg_sync = true;
+                    }
+                }
+            }
+
+            let mut seat_payload = Vec::new();
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            encode_wl_str(&mut seat_payload, "wl_seat");
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &seat_payload));
+
+            let mut dc_payload = Vec::new();
+            dc_payload.extend_from_slice(&2u32.to_ne_bytes());
+            encode_wl_str(&mut dc_payload, "zwlr_data_control_manager_v1");
+            dc_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &dc_payload));
+            let _ = conn.write_all(&build_wl_msg(
+                INITIAL_REG_SYNC_ID,
+                0,
+                &0u32.to_ne_bytes(),
+            ));
+            let _ = conn.flush();
+
+            let mut got_dev_sync = false;
+            while !got_dev_sync {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, payload)) = next_wl_msg(&mut wire) {
+                    if obj == WL_DISPLAY_ID
+                        && opcode == 0
+                        && read_u32(&payload, 0) == Some(INITIAL_DEV_SYNC_ID)
+                    {
+                        got_dev_sync = true;
+                    }
+                }
+            }
+
+            // Deliver INITIAL_DEV_SYNC_ID done + a COMPLETE stray `selection(stray_offer)` into
+            // the Wayland socket BEFORE arming opens, then stay completely silent (game does NOT
+            // reply to Ctrl+C).
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&build_wl_msg(
+                INITIAL_DEV_SYNC_ID,
+                0,
+                &0u32.to_ne_bytes(),
+            ));
+            combined.extend_from_slice(&build_wl_msg(
+                DATA_CONTROL_DEV_ID,
+                0,
+                &stray_offer.to_ne_bytes(),
+            ));
+            let mut mime_payload = Vec::new();
+            encode_wl_str(&mut mime_payload, "text/plain;charset=utf-8");
+            combined.extend_from_slice(&build_wl_msg(stray_offer, 0, &mime_payload));
+            combined.extend_from_slice(&build_wl_msg(
+                DATA_CONTROL_DEV_ID,
+                1,
+                &stray_offer.to_ne_bytes(),
+            ));
+            let _ = conn.write_all(&combined);
+            let _ = conn.flush();
+            let _ = offer_written_tx.send(());
+
+            // Read client operations on `stray_offer` and hold socket open without any new offer.
+            let mut ops = Vec::new();
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
+            while let Ok(n) = conn.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+                while let Some((obj, opcode, _)) = next_wl_msg(&mut wire) {
+                    if obj == stray_offer {
+                        ops.push((obj, opcode));
+                    }
+                }
+                if !ops.is_empty() {
+                    break;
+                }
+            }
+            let _ = seen_tx.send(ops);
+            std::thread::sleep(Duration::from_millis(150));
+        });
+
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
         let watcher = ClipboardWatcher::new();
-        watcher.set_ready_for_test(1, 10, "old item");
+        {
+            let mut g = watcher.gate.lock().unwrap();
+            g.epoch = 1;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>> = Arc::new(StdMutex::new(Vec::new()));
 
-        // Sync barrier returns (epoch=1, seq=10).
-        let (epoch, seq_after_barrier) = watcher.ready_checkpoint().unwrap();
-        assert_eq!(seq_after_barrier, 10);
+        let sock_bg = sock_path.clone();
+        let stop_bg = stop.clone();
+        let sync_bg = sync_queue.clone();
+        let arm_bg = arm_queue.clone();
+        let tx_bg = watcher.tx.clone();
+        let gate_bg = watcher.gate.clone();
+        let latest_bg = watcher.latest_text_offer.clone();
+        let active_arm_bg = watcher.active_arm_id.clone();
+        let wake_read_fd = pipe_fds[0];
+        let wake_write_fd = pipe_fds[1];
 
-        // Between `wl_callback::done` and dispatch (e.g. during focus re-check), an unrelated
-        // clipboard offer arrives and advances `assigned_seq` to 11.
-        watcher.set_ready_for_test(epoch, seq_after_barrier + 1, "stray foreign item");
+        let client_thread = std::thread::spawn(move || {
+            let _ = run_wayland_session_at(
+                &sock_bg,
+                Duration::from_secs(1),
+                Duration::from_millis(400),
+                1,
+                wake_read_fd,
+                &stop_bg,
+                &sync_bg,
+                &arm_bg,
+                &tx_bg,
+                &gate_bg,
+                &latest_bg,
+                &active_arm_bg,
+            );
+        });
 
-        // Right at dispatch, `arm_capture_at_dispatch` snapshots seq=11, so the stray offer is
-        // excluded. Then the game does NOT reply to Ctrl+C (cursor not over item).
-        let (_guard, seq_before_dispatch) = watcher.arm_capture_at_dispatch(epoch).unwrap();
-        assert_eq!(seq_before_dispatch, 11);
+        // Wait until the stray selection is definitely written into the Wayland socket.
+        offer_written_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
+        // Issue arm-drain request right now (simulating dispatch right while stray offer is in
+        // the Wayland socket buffer!).
+        watcher.active_arm_id.store(1, Ordering::SeqCst);
+        let (arm_tx, arm_rx) = oneshot::channel();
+        arm_queue.lock().unwrap().push(ArmDrainRequest {
+            expected_epoch: 1,
+            arm_id: 1,
+            reply: arm_tx,
+        });
+        let byte: u8 = 1;
+        let _ = unsafe {
+            libc::write(
+                wake_write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            )
+        };
+
+        let seq_before_dispatch = tokio::time::timeout(Duration::from_secs(1), arm_rx)
+            .await
+            .expect("arm-drain should reply promptly")
+            .unwrap()
+            .expect("arm-drain should succeed for epoch 1");
+        assert!(
+            seq_before_dispatch >= 1,
+            "buffered stray selection in socket must be drained BEFORE arming (got seq {seq_before_dispatch})"
+        );
+
+        // Game does NOT reply to Ctrl+C: wait_for_fresh_event MUST return None!
         let ev = watcher
-            .wait_for_fresh_event(epoch, seq_before_dispatch, Duration::from_millis(50))
+            .wait_for_fresh_event(1, seq_before_dispatch, Duration::from_millis(60))
             .await;
         assert!(
             ev.is_none(),
-            "offer handled between sync barrier and dispatch must never be accepted when game does not reply: got {:?}",
+            "buffered stray selection must never be returned when game does not reply: got {:?}",
             ev
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = unsafe {
+            libc::write(
+                wake_write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            )
+        };
+        let _ = client_thread.join();
+        let _ = srv.join();
+        unsafe {
+            libc::close(wake_read_fd);
+            libc::close(wake_write_fd);
+        }
+        let _ = std::fs::remove_file(&sock_path);
+
+        let ops = seen_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            ops,
+            vec![(stray_offer, 1)],
+            "buffered stray selection must ONLY be destroyed (opcode 1), never received (opcode 0)"
         );
     }
 
@@ -1696,7 +2069,8 @@ mod tests {
         assert_eq!(synced.0, cp.0);
         assert!(synced.1 >= cp.1);
         let (arm_guard, arm_seq) = watcher
-            .arm_capture_at_dispatch(synced.0)
+            .arm_capture_at_dispatch(synced.0, Duration::from_millis(200))
+            .await
             .expect("arm_capture_at_dispatch should succeed for live epoch");
         assert!(arm_seq >= synced.1);
         drop(arm_guard);
@@ -1756,6 +2130,7 @@ mod tests {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let gate = Arc::new(StdMutex::new(CaptureGate {
@@ -1764,6 +2139,7 @@ mod tests {
             armed: None,
         }));
         let latest_text_offer = Arc::new(StdMutex::new(None));
+        let active_arm_id = Arc::new(AtomicU64::new(0));
 
         let started = Instant::now();
         let res = run_wayland_session_at(
@@ -1774,9 +2150,11 @@ mod tests {
             pipe_fds[0],
             &stop,
             &sync_queue,
+            &arm_queue,
             &state_tx,
             &gate,
             &latest_text_offer,
+            &active_arm_id,
         );
         let elapsed = started.elapsed();
 
@@ -1857,6 +2235,7 @@ mod tests {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let gate = Arc::new(StdMutex::new(CaptureGate {
@@ -1865,6 +2244,7 @@ mod tests {
             armed: None,
         }));
         let latest_text_offer = Arc::new(StdMutex::new(None));
+        let active_arm_id = Arc::new(AtomicU64::new(0));
 
         // Queue one sync_checkpoint request that will be flushed immediately once `ready == true`.
         let (reply_tx, _reply_rx) = oneshot::channel();
@@ -1879,9 +2259,11 @@ mod tests {
             pipe_fds[0],
             &stop,
             &sync_queue,
+            &arm_queue,
             &state_tx,
             &gate,
             &latest_text_offer,
+            &active_arm_id,
         );
         let elapsed = started.elapsed();
 
@@ -2064,9 +2446,11 @@ mod tests {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arm_queue: Arc<StdMutex<Vec<ArmDrainRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, _rx) = watch::channel(WatcherState::default());
         let state_tx = Arc::new(tx);
         let latest_text_offer = Arc::new(StdMutex::new(None));
+        let active_arm_id = Arc::new(AtomicU64::new(0));
 
         let (reply_tx, mut reply_rx) = oneshot::channel();
         sync_queue.lock().unwrap().push(reply_tx);
@@ -2079,9 +2463,11 @@ mod tests {
             pipe_fds[0],
             &stop,
             &sync_queue,
+            &arm_queue,
             &state_tx,
             &gate,
             &latest_text_offer,
+            &active_arm_id,
         );
 
         unsafe {

@@ -278,14 +278,36 @@ impl std::fmt::Display for SendShortcutError {
 
 impl std::error::Error for SendShortcutError {}
 
-fn parse_dispatch_reply(stdout: &[u8]) -> std::result::Result<(), String> {
+/// Classify `hyprctl dispatch sendshortcut` stdout:
+/// - Explicit `"ok"` confirms delivery.
+/// - Recognized Hyprland dispatcher errors prove no keystroke was sent (`Rejected`).
+/// - Empty or unrecognized stdout cannot prove whether Ctrl+C was delivered (`Uncertain`),
+///   so the daemon conservatively engages `SendShortcutGuard`.
+fn parse_dispatch_reply(stdout: &[u8]) -> std::result::Result<(), SendShortcutError> {
     let text = String::from_utf8_lossy(stdout).trim().to_string();
     if text.eq_ignore_ascii_case("ok") {
-        Ok(())
-    } else if text.is_empty() {
-        Err("empty hyprctl dispatch reply".into())
+        return Ok(());
+    }
+    if text.is_empty() {
+        return Err(SendShortcutError::Uncertain(anyhow::anyhow!(
+            "empty hyprctl dispatch reply"
+        )));
+    }
+    let lower = text.to_ascii_lowercase();
+    let explicit_rejection = lower.contains("window not found")
+        || lower.contains("no window")
+        || lower.contains("no active window")
+        || lower.contains("invalid dispatcher")
+        || lower.contains("invalid arg")
+        || lower.contains("not enough args")
+        || lower.contains("unknown request")
+        || lower.contains("couldn't find");
+    if explicit_rejection {
+        Err(SendShortcutError::Rejected(text))
     } else {
-        Err(text)
+        Err(SendShortcutError::Uncertain(anyhow::anyhow!(
+            "unrecognized hyprctl dispatch reply: {text}"
+        )))
     }
 }
 
@@ -294,7 +316,7 @@ fn parse_dispatch_reply(stdout: &[u8]) -> std::result::Result<(), String> {
 ///
 /// Verifies that Hyprland explicitly confirmed `"ok"` (since `hyprctl dispatch` can exit 0 while
 /// printing a dispatcher error such as `"Window not found"`), distinguishing explicit rejection
-/// (`Rejected`) from transport/timeout failures (`Uncertain`).
+/// (`Rejected`) from transport/timeout/empty/unrecognized outcomes (`Uncertain`).
 pub async fn send_copy_shortcut_to_address(
     window_address: &str,
 ) -> std::result::Result<(), SendShortcutError> {
@@ -311,7 +333,7 @@ pub async fn send_copy_shortcut_to_address(
     let stdout = run_hyprctl(&["dispatch", "sendshortcut", &arg])
         .await
         .map_err(SendShortcutError::Uncertain)?;
-    parse_dispatch_reply(&stdout).map_err(SendShortcutError::Rejected)
+    parse_dispatch_reply(&stdout)
 }
 
 #[cfg(test)]
@@ -451,11 +473,24 @@ mod tests {
     fn parse_dispatch_reply_requires_explicit_ok_confirmation() {
         assert!(parse_dispatch_reply(b"ok\n").is_ok());
         assert!(parse_dispatch_reply(b"OK").is_ok());
-        assert_eq!(
-            parse_dispatch_reply(b"Window not found\n").unwrap_err(),
-            "Window not found"
+        assert!(matches!(
+            parse_dispatch_reply(b"Window not found\n"),
+            Err(SendShortcutError::Rejected(ref s)) if s == "Window not found"
+        ));
+        assert!(
+            matches!(
+                parse_dispatch_reply(b"   \n"),
+                Err(SendShortcutError::Uncertain(_))
+            ),
+            "empty stdout cannot prove Hyprland rejected input and must be Uncertain"
         );
-        assert!(parse_dispatch_reply(b"   \n").is_err());
+        assert!(
+            matches!(
+                parse_dispatch_reply(b"unexpected status\n"),
+                Err(SendShortcutError::Uncertain(_))
+            ),
+            "unrecognized stdout must conservatively be Uncertain"
+        );
     }
 
     #[tokio::test]

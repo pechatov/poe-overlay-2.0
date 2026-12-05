@@ -1114,28 +1114,34 @@ async fn handle_price_check(
                 };
             }
 
-            // 4. Synchronously arm capture RIGHT at dispatch (zero awaits between focus verification
-            //    and `sendshortcut`): any selection processed between `wl_callback::done` and now
-            //    (e.g. during focus check) has `seq <= seq_before_dispatch` and was already
-            //    destroyed unarmed, so it can never be accepted when the game does not reply.
+            // 4. Wake the local Wayland subscriber thread to drain any events already buffered in
+            //    the kernel Wayland socket (`MSG_DONTWAIT`, zero compositor roundtrip) while still
+            //    disarmed, then arm capture RIGHT before `sendshortcut`.
             //
             // Separate display cancellation from capture completion: once Ctrl+C has been handed
             // to `hyprctl`, hold `capture_lock` until either the game's selection arrives (and is
             // discarded if this check was invalidated) or `copy_timeout_ms` elapses, so a delayed
             // Ctrl+C from this check cannot spoof the next hotkey's capture.
             let maybe_event = {
-                let Some((capture_arm, seq_before_dispatch)) =
-                    state.clipboard.arm_capture_at_dispatch(watch_epoch)
+                let Some((capture_arm, seq_before_dispatch)) = state
+                    .clipboard
+                    .arm_capture_at_dispatch(watch_epoch, Duration::from_millis(50))
+                    .await
                 else {
-                    warn!("clipboard subscriber reconnected before dispatch; skipping sendshortcut");
+                    warn!("clipboard subscriber reconnected or busy before dispatch; skipping sendshortcut");
                     return ClientResponse::Ok {
                         message: Some(
-                            "clipboard subscriber reconnected; try again or press Ctrl+C manually"
+                            "clipboard subscriber unavailable or reconnected; try again or press Ctrl+C manually"
                                 .into(),
                         ),
                     };
                 };
                 let mut capture_arm = Some(capture_arm);
+                if !state.gen_coord.is_check_still_valid(check_token) {
+                    return ClientResponse::Ok {
+                        message: Some("cancelled".into()),
+                    };
+                }
                 if let Err(e) = hypr::send_copy_shortcut_to_address(&target_address).await {
                     // Explicit dispatcher rejection (`Rejected`, e.g. window disappeared or
                     // non-"ok" reply) means no Ctrl+C was dispatched, so do not poison the guard.

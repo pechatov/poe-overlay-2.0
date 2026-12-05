@@ -35,12 +35,10 @@ impl Default for Config {
             poesessid: None,
             user_agent: "poe-overlay/0.1.0 (+https://github.com/pechatov/poe-overlay-2.0)"
                 .to_string(),
-            game_window_classes: vec![
-                "steam_app_2694490".to_string(),
-                "pathofexilesteam.exe".to_string(),
-                "PathOfExileSteam.exe".to_string(),
-                "PathOfExile.exe".to_string(),
-            ],
+            // Match only the unambiguous Path of Exile 2 Steam AppID by default so Path of Exile 1
+            // windows (`steam_app_238960`, `PathOfExile.exe`, `PathOfExileSteam.exe`) are never
+            // mistaken for PoE 2. Standalone/Wine users can add their exact class in config.toml.
+            game_window_classes: vec!["steam_app_2694490".to_string()],
             ignore_focus_guard: false,
             clipboard: ClipboardConfig::default(),
             overlay: OverlayConfig::default(),
@@ -198,19 +196,23 @@ impl Config {
 
     /// Per-user cache directory, created/verified private (`0700`, owned by us, not a symlink) so
     /// quotes and rate-limit deadlines cannot be planted or redirected by other users. Without an
-    /// XDG cache dir it falls back to the per-user `XDG_RUNTIME_DIR`, never a shared `/tmp` path.
+    /// XDG cache dir it falls back to `$XDG_RUNTIME_DIR/poe-overlay/cache` (user-wide, NOT
+    /// per-Hyprland-session, so GGG rate-limit deadlines survive compositor restarts).
     pub fn cache_dir() -> Result<PathBuf> {
         let dir = match dirs::cache_dir() {
             Some(base) => base.join("poe-overlay"),
-            None => Self::runtime_dir()?.join("cache"),
+            None => {
+                let base = Self::runtime_root_dir()?;
+                ensure_private_dir(&base)?;
+                base.join("cache")
+            }
         };
         ensure_private_dir(&dir)?;
         Ok(dir)
     }
 
-    /// Resolve a user-private runtime directory for IPC sockets and lockfiles.
-    /// Requires `XDG_RUNTIME_DIR` (or fails with an actionable error instead of using a shared `/tmp` path).
-    pub fn runtime_dir() -> Result<PathBuf> {
+    /// User-private base directory under `XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/poe-overlay`).
+    fn runtime_root_dir() -> Result<PathBuf> {
         let base = std::env::var("XDG_RUNTIME_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -226,11 +228,30 @@ impl Config {
         Ok(base_path.join("poe-overlay"))
     }
 
-    /// Ensure the runtime directory exists, is not a symlink, is owned by the current user,
-    /// and has private `0700` permissions.
+    /// Resolve a user-private, session-scoped runtime directory for IPC sockets and lockfiles.
+    /// Scopes to `HYPRLAND_INSTANCE_SIGNATURE` (or `WAYLAND_DISPLAY` when running outside Hyprland)
+    /// via a fixed-width hex hash so separate graphical sessions sharing `XDG_RUNTIME_DIR` never
+    /// cross-connect IPC sockets, while keeping Unix socket paths well below Linux's 108-byte limit.
+    pub fn runtime_dir() -> Result<PathBuf> {
+        let root = Self::runtime_root_dir()?;
+        let hypr_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let wl_display = std::env::var("WAYLAND_DISPLAY").ok();
+        Ok(session_scoped_runtime_dir(
+            &root,
+            hypr_sig.as_deref(),
+            wl_display.as_deref(),
+        ))
+    }
+
+    /// Ensure the runtime directory (and its user-private parent) exists, is not a symlink,
+    /// is owned by the current user, and has private `0700` permissions.
     pub fn ensure_secure_runtime_dir() -> Result<PathBuf> {
+        let root = Self::runtime_root_dir()?;
+        ensure_private_dir(&root)?;
         let dir = Self::runtime_dir()?;
-        ensure_private_dir(&dir)?;
+        if dir != root {
+            ensure_private_dir(&dir)?;
+        }
         Ok(dir)
     }
 
@@ -428,6 +449,35 @@ fn current_euid() -> Result<u32> {
     bail!("Uid line missing from /proc/self/status")
 }
 
+fn session_scoped_runtime_dir(
+    root: &Path,
+    hypr_instance_sig: Option<&str>,
+    wayland_display: Option<&str>,
+) -> PathBuf {
+    if let Some(sig) = hypr_instance_sig.map(str::trim).filter(|s| !s.is_empty()) {
+        return root.join(format!("hypr-{}", session_id_hash_hex(sig)));
+    }
+    if let Some(disp) = wayland_display.map(str::trim).filter(|s| !s.is_empty()) {
+        return root.join(format!("wl-{}", session_id_hash_hex(disp)));
+    }
+    root.to_path_buf()
+}
+
+/// Deterministic 128-bit hex digest (two independent 64-bit FNV-1a lanes) for bounding session
+/// directory names to 32 safe `[0-9a-f]` characters (preventing path traversal and `SUN_LEN` overflow).
+fn session_id_hash_hex(input: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, &b) in input.as_bytes().iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add((i as u64).wrapping_mul(0x9e37_79b9));
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(13);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +582,49 @@ mod tests {
         assert_eq!(secure_cfg.poesessid.as_deref(), Some("SECRET_TOKEN_XYZ"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_dir_isolates_distinct_hyprland_sessions_and_stays_under_sun_path_limit() {
+        let root = PathBuf::from("/run/user/1000/poe-overlay");
+        let s1 = session_scoped_runtime_dir(&root, Some("sig_session_one_123456"), Some("wayland-1"));
+        let s2 = session_scoped_runtime_dir(&root, Some("sig_session_two_789012"), Some("wayland-1"));
+        assert_ne!(
+            s1, s2,
+            "separate Hyprland sessions sharing XDG_RUNTIME_DIR must use separate IPC directories"
+        );
+        assert!(s1.starts_with(&root));
+        assert!(s2.starts_with(&root));
+
+        // Even an adversarial 200-char signature with path traversal stays safe and < 108 bytes.
+        let long_sig = format!("../../{}", "a".repeat(200));
+        let s_long = session_scoped_runtime_dir(&root, Some(&long_sig), None);
+        assert!(s_long.starts_with(&root));
+        let ctl_sock = s_long.join("ctl.sock");
+        assert!(
+            ctl_sock.to_string_lossy().len() < 100,
+            "ctl.sock path must stay well under Linux's 108-byte SUN_LEN: {}",
+            ctl_sock.display()
+        );
+    }
+
+    #[test]
+    fn default_game_window_classes_do_not_match_poe1_windows() {
+        let cfg = Config::default();
+        let has_class = |cls: &str| {
+            cfg.game_window_classes
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(cls))
+        };
+        assert!(has_class("steam_app_2694490"), "PoE 2 Steam AppID must match");
+        assert!(!has_class("steam_app_238960"), "PoE 1 Steam AppID must not match");
+        assert!(
+            !has_class("PathOfExile.exe"),
+            "shared Wine class PathOfExile.exe must not match PoE 1 by default"
+        );
+        assert!(
+            !has_class("PathOfExileSteam.exe"),
+            "shared Wine class PathOfExileSteam.exe must not match PoE 1 by default"
+        );
     }
 }

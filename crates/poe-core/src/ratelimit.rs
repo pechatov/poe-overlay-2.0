@@ -100,6 +100,12 @@ pub struct RateLimitStatus {
     pub throttled: bool,
 }
 
+#[derive(Debug)]
+struct LiveBucketTarget {
+    key: String,
+    bucket: Arc<Bucket>,
+}
+
 #[derive(Debug, Default)]
 struct BucketState {
     rules: Vec<TrackedRule>,
@@ -109,10 +115,12 @@ struct BucketState {
     /// Subset of `in_flight` already handed to the network; persisted as pending hits so a crash
     /// before their responses cannot free their slots after a restart.
     dispatched_in_flight: u32,
-    /// Per-route breakdown of `dispatched_in_flight`, so a policy switch carries ONLY already-
-    /// dispatched requests belonging to the switching route (never undispatched permits or other
-    /// routes remaining on the old policy).
-    dispatched_by_route: HashMap<String, u32>,
+    /// Live handles for every dispatched permit currently accounted in this bucket, keyed by
+    /// monotonic permit ID -> `(route, live_target)`. On a policy switch (`P -> Q`), all active
+    /// dispatched permits of the switching route are migrated directly to `policy:Q` so their
+    /// `in_flight` / `dispatched_in_flight` reservations, disk crash markers, and `Drop` timeout
+    /// accounting stay on `policy:Q` until they actually settle.
+    active_dispatched: HashMap<u64, (String, Arc<Mutex<LiveBucketTarget>>)>,
     /// Timestamp of the last permit issued (used for pacing when approaching limits).
     last_acquired: Option<Instant>,
     /// Set when a 429 / Retry-After occurs so only one probe runs until headers confirm recovery.
@@ -167,6 +175,8 @@ struct Registry {
     /// Configured HTTP request timeout (seconds); used both to size cold-bucket crash pauses
     /// (`http_timeout + 2s`) and to pad persisted in-flight window deadlines (`http_timeout + period`).
     http_timeout_secs: AtomicU64,
+    /// Monotonic permit ID generator for tracking/migrating dispatched permits across policy switches.
+    next_permit_id: AtomicU64,
 }
 
 impl Default for Registry {
@@ -178,6 +188,7 @@ impl Default for Registry {
             probe_active: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             http_timeout_secs: AtomicU64::new(DEFAULT_HTTP_TIMEOUT_SECS),
+            next_permit_id: AtomicU64::new(1),
         }
     }
 }
@@ -396,92 +407,144 @@ impl Registry {
             .map(|until| until - now)
     }
 
-    /// Alias `route` to the bucket of `policy`, merging the route bucket's prior hits/pauses and
-    /// applying this response's headers to `policy_bucket` BEFORE publishing `route -> policy` so
-    /// no waiter can observe the alias with stale quota.
+    /// Alias an unaliased `route` to `policy:P` and apply this response's headers **once** to the
+    /// final bucket: prior state on `route` is merged into `policy:P` BEFORE applying `headers` so
+    /// a response without `*-State` is never double-counted.
     ///
-    /// Snapshot, merge, header application, and alias insertion all happen under ONE continuous
-    /// hold of `route_bucket.state` and `policy_bucket.state`: lock order is always
-    /// route state -> policy state -> `route_policy`; nothing locks a policy bucket then a route.
+    /// Lock order is strictly route state -> policy state -> `route_policy`.
+    /// When `finishing_permit` is `Some((permit_id, was_dispatched))`, the finishing permit's
+    /// in-flight slot on `route` is decremented under the same dual lock.
     #[allow(clippy::too_many_arguments)]
-    fn alias_route(
+    fn alias_route_and_apply(
         &self,
         route: &str,
         policy: &str,
         headers: &HeaderMap,
         status_code: u16,
         was_dispatched: bool,
+        finishing_permit: Option<(u64, bool)>,
         global_backoff: Option<Duration>,
         persister: Option<&DeadlinePersister>,
-    ) -> bool {
+    ) -> String {
         let policy_key = format!("{POLICY_KEY_PREFIX}{policy}");
         let route_bucket = self.bucket_by_key(route);
         let policy_bucket = self.bucket_by_key(&policy_key);
         {
-            let route_st = route_bucket.state.lock().unwrap();
-            if route_st.in_flight > 0 || self.route_policy.lock().unwrap().contains_key(route) {
-                return false;
-            }
-            let mut st = policy_bucket.state.lock().unwrap();
-            st.policy = Some(policy.to_string());
-            if let Some(until) = route_st.blocked_until
-                && st.blocked_until.is_none_or(|prev| prev < until)
-            {
-                st.blocked_until = Some(until);
-            }
-            for rule in &route_st.rules {
-                match st.rules.iter_mut().find(|t| {
-                    t.rule.scope == rule.rule.scope
-                        && t.rule.max_hits == rule.rule.max_hits
-                        && t.rule.period_secs == rule.rule.period_secs
-                }) {
-                    Some(existing) => {
-                        existing
-                            .unconfirmed_expiries
-                            .extend(rule.unconfirmed_expiries.iter().copied());
-                        existing.observations.extend(rule.observations.iter().cloned());
-                    }
-                    None => st.rules.push(rule.clone()),
+            let mut route_st = route_bucket.state.lock().unwrap();
+            if let Some((permit_id, permit_dispatched)) = finishing_permit {
+                route_st.in_flight = route_st.in_flight.saturating_sub(1);
+                if permit_dispatched {
+                    route_st.dispatched_in_flight = route_st.dispatched_in_flight.saturating_sub(1);
+                    route_st.active_dispatched.remove(&permit_id);
                 }
             }
-            let server_deadlines =
-                apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
-            // Publish `route -> policy` only AFTER `policy_bucket` has the updated quota.
-            self.route_policy
-                .lock()
-                .unwrap()
-                .insert(route.to_string(), policy.to_string());
-            if let Some(p) = persister {
-                let now = Instant::now();
-                let inflight = compute_inflight_deadlines(&st, now, self.http_timeout());
-                let cold = cold_inflight_pause_for(&st, self.cold_dispatch_pause());
-                p.commit_bucket_snapshot(
-                    &policy_key,
-                    &st,
-                    0,
-                    &server_deadlines,
-                    &inflight,
-                    cold,
-                    global_backoff,
-                    Some((route, policy)),
-                );
+            let can_alias =
+                route_st.in_flight == 0 && !self.route_policy.lock().unwrap().contains_key(route);
+            let mut st = policy_bucket.state.lock().unwrap();
+            st.policy = Some(policy.to_string());
+            if can_alias {
+                // Merge ONLY prior route state BEFORE applying the current response once to `policy:P`.
+                if let Some(until) = route_st.blocked_until
+                    && st.blocked_until.is_none_or(|prev| prev < until)
+                {
+                    st.blocked_until = Some(until);
+                }
+                for rule in &route_st.rules {
+                    match st.rules.iter_mut().find(|t| {
+                        t.rule.scope == rule.rule.scope && t.rule.period_secs == rule.rule.period_secs
+                    }) {
+                        Some(existing) => {
+                            existing
+                                .unconfirmed_expiries
+                                .extend(rule.unconfirmed_expiries.iter().copied());
+                            existing.observations.extend(rule.observations.iter().cloned());
+                        }
+                        None => st.rules.push(rule.clone()),
+                    }
+                }
+                let server_deadlines =
+                    apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
+                // Publish `route -> policy` ONLY AFTER `policy_bucket` has the updated quota.
+                self.route_policy
+                    .lock()
+                    .unwrap()
+                    .insert(route.to_string(), policy.to_string());
+                if let Some(p) = persister {
+                    let now = Instant::now();
+                    let http_timeout = self.http_timeout();
+                    let cold_pause = self.cold_dispatch_pause();
+                    let route_inflight = compute_inflight_deadlines(&route_st, now, http_timeout);
+                    let route_cold = cold_inflight_pause_for(&route_st, cold_pause);
+                    let policy_inflight = compute_inflight_deadlines(&st, now, http_timeout);
+                    let policy_cold = cold_inflight_pause_for(&st, cold_pause);
+                    p.commit_policy_switch_snapshot(
+                        route,
+                        &route_st,
+                        &route_inflight,
+                        route_cold,
+                        &policy_key,
+                        &st,
+                        &server_deadlines,
+                        &policy_inflight,
+                        policy_cold,
+                        route,
+                        policy,
+                        global_backoff,
+                    );
+                }
+            } else {
+                // Alias deferred because `route` still has reservations in flight (e.g. external
+                // `update_from_headers`): apply headers once to `route` and once to `policy:P`
+                // without merging `route` into `policy:P`.
+                let route_deadlines =
+                    apply_headers_to_state(&mut route_st, headers, status_code, was_dispatched);
+                let policy_deadlines =
+                    apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
+                if let Some(p) = persister {
+                    let now = Instant::now();
+                    let http_timeout = self.http_timeout();
+                    let cold_pause = self.cold_dispatch_pause();
+                    let route_inflight = compute_inflight_deadlines(&route_st, now, http_timeout);
+                    let route_cold = cold_inflight_pause_for(&route_st, cold_pause);
+                    p.commit_bucket_snapshot(
+                        route,
+                        &route_st,
+                        0,
+                        &route_deadlines,
+                        &route_inflight,
+                        route_cold,
+                        global_backoff,
+                        None,
+                    );
+                    let policy_inflight = compute_inflight_deadlines(&st, now, http_timeout);
+                    let policy_cold = cold_inflight_pause_for(&st, cold_pause);
+                    p.commit_bucket_snapshot(
+                        &policy_key,
+                        &st,
+                        0,
+                        &policy_deadlines,
+                        &policy_inflight,
+                        policy_cold,
+                        global_backoff,
+                        None,
+                    );
+                }
             }
         }
-        // Waiters parked on either bucket re-resolve / observe the updated policy state.
         route_bucket.released.notify_waiters();
         policy_bucket.released.notify_waiters();
-        true
+        policy_key
     }
 
     /// Atomically rebind an already-aliased `route` from `old_key` (`policy:P`) to `new_policy`
-    /// (`policy:Q`), applying `headers` to `policy:Q` BEFORE publishing `route -> Q` so no
-    /// concurrent `acquire_cancellable` can reserve against stale `policy:Q` quota.
+    /// (`policy:Q`), migrating ALL remaining already-dispatched permits of `route` from `policy:P`
+    /// into `policy:Q`'s live `in_flight` / `dispatched_in_flight` accounting so `policy:Q` holds
+    /// their slots (both in memory and on disk) until those permits actually finish or time out.
     ///
     /// Both `policy:*` state locks are acquired in strict lexicographical key order to prevent
     /// AB-BA deadlocks (and nothing holding a `policy:*` lock ever locks an unaliased route lock).
-    /// When `decrement_old_flight` is `Some(permit_dispatched)`, the finishing permit's
-    /// `in_flight` / `dispatched_in_flight` counts on `old_key` are decremented under the same
-    /// dual lock so no waiter on `old_key` can slip between decrement and rebind.
+    /// Returns `None` if `finishing_permit` was concurrently migrated away from `old_key` before
+    /// the dual lock was acquired (caller re-reads its live target and retries).
     #[allow(clippy::too_many_arguments)]
     fn rebind_and_apply_policy(
         &self,
@@ -491,10 +554,10 @@ impl Registry {
         headers: &HeaderMap,
         status_code: u16,
         was_dispatched: bool,
-        decrement_old_flight: Option<bool>,
+        finishing_permit: Option<(u64, bool, &Arc<Mutex<LiveBucketTarget>>)>,
         global_backoff: Option<Duration>,
         persister: Option<&DeadlinePersister>,
-    ) -> String {
+    ) -> Option<String> {
         let new_key = format!("{POLICY_KEY_PREFIX}{new_policy}");
         debug_assert_ne!(old_key, new_key);
         let old_bucket = self.bucket_by_key(old_key);
@@ -510,42 +573,53 @@ impl Registry {
                 (a, b)
             };
 
-            if let Some(permit_dispatched) = decrement_old_flight {
+            if let Some((permit_id, permit_dispatched, live)) = finishing_permit {
+                if live.lock().unwrap().key != old_key {
+                    return None;
+                }
                 old_st.in_flight = old_st.in_flight.saturating_sub(1);
                 if permit_dispatched {
                     old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
-                    decrement_dispatched_route(&mut old_st.dispatched_by_route, route);
+                    old_st.active_dispatched.remove(&permit_id);
                 }
             }
 
-            // Carry ONLY requests of the switching route that were already handed to the network;
-            // undispatched permits on `old_key` are rejected by `mark_dispatched()` and reissued
-            // against `policy:Q` without ever hitting GGG.
-            let old_route_dispatched = old_st.dispatched_by_route.get(route).copied().unwrap_or(0);
-            let old_blocked_until = old_st.blocked_until;
+            // Migrate every remaining already-dispatched permit of `route` from `old_key` to
+            // `new_key` so its in-flight reservation, disk crash-protection, and timeout `Drop`
+            // accounting all stay on `policy:Q` until it settles.
+            let migrated_ids: Vec<u64> = old_st
+                .active_dispatched
+                .iter()
+                .filter(|(_, (r, _))| r == route)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in migrated_ids {
+                if let Some((r, live)) = old_st.active_dispatched.remove(&id) {
+                    old_st.in_flight = old_st.in_flight.saturating_sub(1);
+                    old_st.dispatched_in_flight = old_st.dispatched_in_flight.saturating_sub(1);
+                    {
+                        let mut target = live.lock().unwrap();
+                        target.key = new_key.clone();
+                        target.bucket = new_bucket.clone();
+                    }
+                    new_st.in_flight = new_st.in_flight.saturating_add(1);
+                    new_st.dispatched_in_flight = new_st.dispatched_in_flight.saturating_add(1);
+                    new_st.active_dispatched.insert(id, (r, live));
+                }
+            }
 
+            let old_blocked_until = old_st.blocked_until;
             new_st.policy = Some(new_policy.to_string());
             if let Some(until) = old_blocked_until
                 && new_st.blocked_until.is_none_or(|prev| prev < until)
             {
                 new_st.blocked_until = Some(until);
             }
-            let mut new_deadlines =
+            let new_deadlines =
                 apply_headers_to_state(&mut new_st, headers, status_code, was_dispatched);
-            if old_route_dispatched > 0 {
-                let now = Instant::now();
-                for tracked in &mut new_st.rules {
-                    let exp = now + Duration::from_secs(tracked.rule.period_secs);
-                    tracked
-                        .unconfirmed_expiries
-                        .extend(std::iter::repeat_n(exp, old_route_dispatched as usize));
-                    if let Some(d) = exhausted_rule_deadline(tracked, now) {
-                        new_deadlines.push(d);
-                    }
-                }
-            }
 
-            // Publish the new `route -> policy` mapping ONLY AFTER `policy:Q` has the new quota.
+            // Publish the new `route -> policy` mapping ONLY AFTER `policy:Q` has the new quota
+            // and migrated in-flight reservations.
             self.route_policy
                 .lock()
                 .unwrap()
@@ -577,7 +651,7 @@ impl Registry {
         }
         old_bucket.released.notify_waiters();
         new_bucket.released.notify_waiters();
-        new_key
+        Some(new_key)
     }
 
     fn siblings(&self, origin: &str) -> Vec<(String, Arc<Bucket>)> {
@@ -735,89 +809,6 @@ fn propagate_response(
     }
 }
 
-/// Post-response bookkeeping shared by permits and `update_from_headers`: alias an unaliased route
-/// to its policy bucket on first sight, then propagate pauses and quota headers to other buckets.
-#[allow(clippy::too_many_arguments)]
-fn after_response(
-    registry: &Registry,
-    persister: Option<&DeadlinePersister>,
-    route: &str,
-    key: &str,
-    headers: &HeaderMap,
-    status_code: u16,
-    was_dispatched: bool,
-    global_backoff: Option<Duration>,
-) {
-    let mut applied_policy_key = None;
-    if let Some(policy) = header_policy(headers) {
-        let policy_key = format!("{POLICY_KEY_PREFIX}{policy}");
-        if key != policy_key {
-            if key == route {
-                let aliased = registry.alias_route(
-                    route,
-                    &policy,
-                    headers,
-                    status_code,
-                    was_dispatched,
-                    global_backoff,
-                    persister,
-                );
-                if !aliased {
-                    // Alias deferred because `route` still has reservations in flight; still
-                    // apply headers to the shared policy bucket for any other routes on it.
-                    let bucket = registry.bucket_by_key(&policy_key);
-                    {
-                        let mut st = bucket.state.lock().unwrap();
-                        st.policy = Some(policy);
-                        let deadlines =
-                            apply_headers_to_state(&mut st, headers, status_code, was_dispatched);
-                        if let Some(p) = persister {
-                            let now = Instant::now();
-                            let inflight =
-                                compute_inflight_deadlines(&st, now, registry.http_timeout());
-                            let cold =
-                                cold_inflight_pause_for(&st, registry.cold_dispatch_pause());
-                            p.commit_bucket_snapshot(
-                                &policy_key,
-                                &st,
-                                0,
-                                &deadlines,
-                                &inflight,
-                                cold,
-                                global_backoff,
-                                None,
-                            );
-                        }
-                    }
-                    bucket.released.notify_waiters();
-                }
-                applied_policy_key = Some(policy_key);
-            } else {
-                applied_policy_key = Some(registry.rebind_and_apply_policy(
-                    route,
-                    key,
-                    &policy,
-                    headers,
-                    status_code,
-                    was_dispatched,
-                    None,
-                    global_backoff,
-                    persister,
-                ));
-            }
-        }
-    }
-    propagate_response(
-        registry,
-        persister,
-        key,
-        applied_policy_key.as_deref(),
-        headers,
-        status_code,
-        global_backoff,
-    );
-}
-
 /// A dispatched request that never got headers may have been counted against its policy: add the
 /// same conservative unconfirmed hit to every sibling route sharing that policy.
 fn propagate_unconfirmed(
@@ -849,11 +840,11 @@ fn propagate_unconfirmed(
 
 /// RAII guard representing an in-flight request reservation against a rate-limit bucket.
 pub struct RateLimitPermit {
-    /// Bucket key (route name, or `policy:<name>` once the route is aliased); used for persistence.
-    bucket_name: String,
+    id: u64,
     route: String,
-    state: Arc<Mutex<BucketState>>,
-    released: Arc<tokio::sync::Notify>,
+    /// Live target bucket (`(key, bucket)`); updated atomically if `route` switches policy while
+    /// this dispatched permit is still in flight.
+    live: Arc<Mutex<LiveBucketTarget>>,
     persister: Option<Arc<DeadlinePersister>>,
     registry: Arc<Registry>,
     dispatched: bool,
@@ -862,13 +853,14 @@ pub struct RateLimitPermit {
     probe: bool,
 }
 
-fn decrement_dispatched_route(by_route: &mut HashMap<String, u32>, route: &str) {
-    if let Some(count) = by_route.get_mut(route) {
-        if *count <= 1 {
-            by_route.remove(route);
-        } else {
-            *count -= 1;
-        }
+impl RateLimitPermit {
+    fn current_bucket(&self) -> (String, Arc<Bucket>) {
+        let guard = self.live.lock().unwrap();
+        (guard.key.clone(), guard.bucket.clone())
+    }
+
+    fn current_key(&self) -> String {
+        self.live.lock().unwrap().key.clone()
     }
 }
 
@@ -938,25 +930,25 @@ impl RateLimitPermit {
     /// an API-wide pause, shutdown, or a concurrent response exhausting this bucket's quota
     /// invalidated the reservation before dispatch.
     pub fn mark_dispatched(&mut self) -> bool {
+        // Before `mark_dispatched()` succeeds, this permit is not in `active_dispatched`, so its
+        // target bucket cannot be migrated yet.
+        let (bucket_key, bucket) = self.current_bucket();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = bucket.state.lock().unwrap();
             let now = Instant::now();
             if self.registry.global_delay(now).is_some()
                 || self.registry.shutting_down.load(Ordering::SeqCst)
-                || self.registry.key_for_route(&self.route) != self.bucket_name
+                || self.registry.key_for_route(&self.route) != bucket_key
                 || !quota_allows_this_permit(&st, now)
             {
                 return false;
             }
             st.dispatched_in_flight += 1;
-            *st.dispatched_by_route
-                .entry(self.route.clone())
-                .or_insert(0) += 1;
             if let Some(persister) = self.persister.as_ref() {
                 let inflight = compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                 let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                 persister.commit_bucket_snapshot(
-                    &self.bucket_name,
+                    &bucket_key,
                     &st,
                     0,
                     &[],
@@ -971,26 +963,25 @@ impl RateLimitPermit {
             && let Some(persister) = self.persister.as_ref()
         {
             self.registry
-                .sync_probe_deadlines(&self.bucket_name, persister, true);
+                .sync_probe_deadlines(&bucket_key, persister, true);
         }
         // Final re-check under the bucket lock AFTER disk writes (which may have yielded while
         // another response arrived and exhausted a window or switched this route's policy).
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = bucket.state.lock().unwrap();
             let now = Instant::now();
             if self.registry.global_delay(now).is_some()
                 || self.registry.shutting_down.load(Ordering::SeqCst)
-                || self.registry.key_for_route(&self.route) != self.bucket_name
+                || self.registry.key_for_route(&self.route) != bucket_key
                 || !quota_allows_this_permit(&st, now)
             {
                 st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-                decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
                 if let Some(persister) = self.persister.as_ref() {
                     let inflight =
                         compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
-                        &self.bucket_name,
+                        &bucket_key,
                         &st,
                         0,
                         &[],
@@ -1002,11 +993,15 @@ impl RateLimitPermit {
                     drop(st);
                     if self.probe {
                         self.registry
-                            .sync_probe_deadlines(&self.bucket_name, persister, false);
+                            .sync_probe_deadlines(&bucket_key, persister, false);
                     }
                 }
                 return false;
             }
+            // Register as an active dispatched permit right as dispatch commits so any subsequent
+            // policy switch migrates this permit cleanly to the new policy bucket.
+            st.active_dispatched
+                .insert(self.id, (self.route.clone(), self.live.clone()));
         }
         self.dispatched = true;
         true
@@ -1016,88 +1011,101 @@ impl RateLimitPermit {
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
         let global_backoff = response_backoff(headers, status_code);
         publish_global_backoff(&self.registry, global_backoff);
-        let switched_policy = if self.bucket_name.starts_with(POLICY_KEY_PREFIX) {
-            header_policy(headers)
-                .filter(|p| format!("{POLICY_KEY_PREFIX}{p}") != self.bucket_name)
-        } else {
-            None
-        };
-        if let Some(new_policy) = switched_policy {
-            // Atomically decrement old policy's in-flight count, apply headers to the new policy,
-            // publish `route -> new_policy`, and persist both buckets + global backoff together.
-            let new_key = self.registry.rebind_and_apply_policy(
-                &self.route,
-                &self.bucket_name,
-                &new_policy,
-                headers,
-                status_code,
-                self.dispatched,
-                Some(self.dispatched),
-                global_backoff,
-                self.persister.as_deref(),
-            );
-            propagate_response(
-                &self.registry,
-                self.persister.as_deref(),
-                &self.bucket_name,
-                Some(&new_key),
-                headers,
-                status_code,
-                global_backoff,
-            );
-        } else {
-            {
-                let mut st = self.state.lock().unwrap();
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if self.dispatched {
-                    st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-                    decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
-                }
-                let server_deadlines =
-                    apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
-                if let Some(persister) = self.persister.as_ref() {
-                    let now = Instant::now();
-                    let inflight =
-                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                    // Atomically clear any cold-dispatch marker and publish newly learned rules,
-                    // deadlines, and any global Retry-After pause in a single disk snapshot.
-                    persister.commit_bucket_snapshot(
-                        &self.bucket_name,
-                        &st,
-                        0,
-                        &server_deadlines,
-                        &inflight,
-                        cold,
-                        global_backoff,
-                        None,
-                    );
+        let resp_policy = header_policy(headers);
+
+        let (origin_key, already_applied, notify_bucket) = loop {
+            let (cur_key, cur_bucket) = self.current_bucket();
+            if let Some(ref policy) = resp_policy {
+                let target_key = format!("{POLICY_KEY_PREFIX}{policy}");
+                if cur_key != target_key {
+                    if cur_key == self.route {
+                        let applied = self.registry.alias_route_and_apply(
+                            &self.route,
+                            policy,
+                            headers,
+                            status_code,
+                            self.dispatched,
+                            Some((self.id, self.dispatched)),
+                            global_backoff,
+                            self.persister.as_deref(),
+                        );
+                        break (cur_key, Some(applied), cur_bucket);
+                    } else {
+                        match self.registry.rebind_and_apply_policy(
+                            &self.route,
+                            &cur_key,
+                            policy,
+                            headers,
+                            status_code,
+                            self.dispatched,
+                            Some((self.id, self.dispatched, &self.live)),
+                            global_backoff,
+                            self.persister.as_deref(),
+                        ) {
+                            Some(new_key) => break (cur_key, Some(new_key), cur_bucket),
+                            None => continue,
+                        }
+                    }
                 }
             }
-            after_response(
-                &self.registry,
-                self.persister.as_deref(),
-                &self.route,
-                &self.bucket_name,
-                headers,
-                status_code,
-                self.dispatched,
-                global_backoff,
-            );
-        }
+
+            let mut st = cur_bucket.state.lock().unwrap();
+            if self.current_key() != cur_key {
+                drop(st);
+                continue;
+            }
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if self.dispatched {
+                st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
+                st.active_dispatched.remove(&self.id);
+            }
+            let server_deadlines =
+                apply_headers_to_state(&mut st, headers, status_code, self.dispatched);
+            if let Some(persister) = self.persister.as_ref() {
+                let now = Instant::now();
+                let inflight =
+                    compute_inflight_deadlines(&st, now, self.registry.http_timeout());
+                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
+                // Atomically clear any cold-dispatch marker and publish newly learned rules,
+                // deadlines, and any global Retry-After pause in a single disk snapshot.
+                persister.commit_bucket_snapshot(
+                    &cur_key,
+                    &st,
+                    0,
+                    &server_deadlines,
+                    &inflight,
+                    cold,
+                    global_backoff,
+                    None,
+                );
+            }
+            drop(st);
+            break (cur_key, None, cur_bucket);
+        };
+
+        propagate_response(
+            &self.registry,
+            self.persister.as_deref(),
+            &origin_key,
+            already_applied.as_deref(),
+            headers,
+            status_code,
+            global_backoff,
+        );
+
         if self.probe {
-            if self.dispatched && header_policy(headers).is_none() {
+            if self.dispatched && resp_policy.is_none() {
                 self.registry
-                    .charge_unattributed_probe(&self.bucket_name, self.persister.as_deref());
+                    .charge_unattributed_probe(&origin_key, self.persister.as_deref());
             }
             if let Some(persister) = self.persister.as_ref() {
                 self.registry
-                    .sync_probe_deadlines(&self.bucket_name, persister, false);
+                    .sync_probe_deadlines(&origin_key, persister, false);
             }
             self.registry.end_probe();
         }
         self.settled = true;
-        self.released.notify_waiters();
+        notify_bucket.released.notify_waiters();
     }
 }
 
@@ -1114,12 +1122,17 @@ impl Drop for RateLimitPermit {
         if !self.settled {
             let mut persisted_deadlines: Vec<(String, Duration)> = Vec::new();
             let mut unconfirmed_policy = None;
-            {
-                let mut st = self.state.lock().unwrap();
+            let (cur_key, cur_bucket) = loop {
+                let (key, bucket) = self.current_bucket();
+                let mut st = bucket.state.lock().unwrap();
+                if self.current_key() != key {
+                    drop(st);
+                    continue;
+                }
                 if self.dispatched {
                     unconfirmed_policy = st.policy.clone();
                     st.dispatched_in_flight = st.dispatched_in_flight.saturating_sub(1);
-                    decrement_dispatched_route(&mut st.dispatched_by_route, &self.route);
+                    st.active_dispatched.remove(&self.id);
                 }
                 st.in_flight = st.in_flight.saturating_sub(1);
                 if self.dispatched {
@@ -1156,7 +1169,7 @@ impl Drop for RateLimitPermit {
                         compute_inflight_deadlines(&st, now, self.registry.http_timeout());
                     let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
                     persister.commit_bucket_snapshot(
-                        &self.bucket_name,
+                        &key,
                         &st,
                         0,
                         &persisted_deadlines,
@@ -1166,25 +1179,27 @@ impl Drop for RateLimitPermit {
                         None,
                     );
                 }
-            }
+                drop(st);
+                break (key, bucket);
+            };
             propagate_unconfirmed(
                 &self.registry,
                 self.persister.as_deref(),
-                &self.bucket_name,
+                &cur_key,
                 unconfirmed_policy,
             );
             if self.probe {
                 if self.dispatched {
                     self.registry
-                        .charge_unattributed_probe(&self.bucket_name, self.persister.as_deref());
+                        .charge_unattributed_probe(&cur_key, self.persister.as_deref());
                 }
                 if let Some(persister) = self.persister.as_ref() {
                     self.registry
-                        .sync_probe_deadlines(&self.bucket_name, persister, false);
+                        .sync_probe_deadlines(&cur_key, persister, false);
                 }
                 self.registry.end_probe();
             }
-            self.released.notify_waiters();
+            cur_bucket.released.notify_waiters();
         }
     }
 }
@@ -1855,11 +1870,17 @@ impl RateLimiter {
                         }
                     }
                     None => {
+                        let id = self
+                            .registry
+                            .next_permit_id
+                            .fetch_add(1, Ordering::SeqCst);
                         return Some(RateLimitPermit {
-                            bucket_name: key,
+                            id,
                             route: bucket_name.to_string(),
-                            state: bucket.state.clone(),
-                            released: bucket.released.clone(),
+                            live: Arc::new(Mutex::new(LiveBucketTarget {
+                                key,
+                                bucket: bucket.clone(),
+                            })),
                             persister: self.persister.clone(),
                             registry: self.registry.clone(),
                             dispatched: false,
@@ -1932,65 +1953,73 @@ impl RateLimiter {
         let global_backoff = response_backoff(headers, status_code);
         publish_global_backoff(&self.registry, global_backoff);
         let key = self.registry.key_for_route(bucket_name);
-        let switched_policy = if key.starts_with(POLICY_KEY_PREFIX) {
-            header_policy(headers).filter(|p| format!("{POLICY_KEY_PREFIX}{p}") != key)
+        let resp_policy = header_policy(headers);
+        let already_applied = if let Some(ref policy) = resp_policy {
+            let target_key = format!("{POLICY_KEY_PREFIX}{policy}");
+            if key != target_key {
+                if key == bucket_name {
+                    Some(self.registry.alias_route_and_apply(
+                        bucket_name,
+                        policy,
+                        headers,
+                        status_code,
+                        false,
+                        None,
+                        global_backoff,
+                        self.persister.as_deref(),
+                    ))
+                } else {
+                    self.registry.rebind_and_apply_policy(
+                        bucket_name,
+                        &key,
+                        policy,
+                        headers,
+                        status_code,
+                        false,
+                        None,
+                        global_backoff,
+                        self.persister.as_deref(),
+                    )
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        if let Some(new_policy) = switched_policy {
-            let new_key = self.registry.rebind_and_apply_policy(
-                bucket_name,
-                &key,
-                &new_policy,
-                headers,
-                status_code,
-                false,
-                None,
-                global_backoff,
-                self.persister.as_deref(),
-            );
-            propagate_response(
-                &self.registry,
-                self.persister.as_deref(),
-                &key,
-                Some(&new_key),
-                headers,
-                status_code,
-                global_backoff,
-            );
-        } else {
-            {
-                let bucket = self.registry.bucket_by_key(&key);
-                let mut st = bucket.state.lock().unwrap();
-                let server_deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
-                if let Some(persister) = self.persister.as_ref() {
-                    let now = Instant::now();
-                    let inflight =
-                        compute_inflight_deadlines(&st, now, self.registry.http_timeout());
-                    let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
-                    persister.commit_bucket_snapshot(
-                        &key,
-                        &st,
-                        0,
-                        &server_deadlines,
-                        &inflight,
-                        cold,
-                        global_backoff,
-                        None,
-                    );
-                }
+
+        if already_applied.is_none() {
+            let bucket = self.registry.bucket_by_key(&key);
+            let mut st = bucket.state.lock().unwrap();
+            let server_deadlines = apply_headers_to_state(&mut st, headers, status_code, false);
+            if let Some(persister) = self.persister.as_ref() {
+                let now = Instant::now();
+                let inflight =
+                    compute_inflight_deadlines(&st, now, self.registry.http_timeout());
+                let cold = cold_inflight_pause_for(&st, self.registry.cold_dispatch_pause());
+                persister.commit_bucket_snapshot(
+                    &key,
+                    &st,
+                    0,
+                    &server_deadlines,
+                    &inflight,
+                    cold,
+                    global_backoff,
+                    None,
+                );
             }
-            after_response(
-                &self.registry,
-                self.persister.as_deref(),
-                bucket_name,
-                &key,
-                headers,
-                status_code,
-                false,
-                global_backoff,
-            );
+            drop(st);
+            bucket.released.notify_waiters();
         }
+        propagate_response(
+            &self.registry,
+            self.persister.as_deref(),
+            &key,
+            already_applied.as_deref(),
+            headers,
+            status_code,
+            global_backoff,
+        );
     }
 
     pub fn status(&self, bucket_name: &str) -> RateLimitStatus {
@@ -3331,7 +3360,7 @@ mod tests {
             .expect("waiter proceeds after the probe settled")
             .unwrap();
         assert_eq!(
-            moved.bucket_name, "policy:trade-shared-policy",
+            moved.current_key(), "policy:trade-shared-policy",
             "the parked waiter must reserve from the shared policy bucket"
         );
 
@@ -4721,5 +4750,104 @@ mod tests {
             "tightened 2:10 limit without 10s State must apply immediately with preserved + dispatched hits: got {:?}",
             st
         );
+    }
+
+    #[tokio::test]
+    async fn migrated_in_flight_permit_holds_new_policy_slot_past_window_and_on_timeout_and_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-rl-migrate-inflight-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let policy_hdrs = |policy: &'static str, limit: &'static str, state: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static("x-rate-limit-policy"),
+                HeaderValue::from_static(policy),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static(limit),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+
+        let rl = RateLimiter::load(dir.clone());
+        rl.set_http_timeout(Duration::from_secs(4));
+        // Prime route_a on policy-p (0/5).
+        rl.update_from_headers("route_a", &policy_hdrs("policy-p", "5:60:60", "0:60:0"), 200);
+
+        // Two requests on route_a are both dispatched against policy-p.
+        let mut p1 = rl.acquire("route_a").await;
+        let mut p2 = rl.acquire("route_a").await;
+        assert!(p1.mark_dispatched());
+        assert!(p2.mark_dispatched());
+
+        // p1 finishes and switches route_a from policy-p to policy-q (1:1:60, 0/1 server hits).
+        // Because p2 is STILL in flight on the wire, p2's reservation must migrate to policy-q!
+        p1.finish_with_headers(&policy_hdrs("policy-q", "1:1:60", "0:1:0"), 200);
+
+        // Even after sleeping LONGER than policy-q's 1-second window while p2 is still in flight,
+        // policy-q must stay throttled AND a restarted limiter must also restore the in-flight pause!
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            rl.status("route_a").throttled,
+            "migrated in-flight permit p2 must still hold policy-q's slot past the 1s window"
+        );
+        let rl_restarted = RateLimiter::load(dir.clone());
+        assert!(
+            rl_restarted.status("route_a").throttled,
+            "persisted migrated in-flight permit must keep policy-q throttled across restart"
+        );
+
+        // Now p2 times out (Drop without headers): timeout hit must be recorded against policy-q
+        // (NOT old policy-p), keeping route_a throttled for another window!
+        drop(p2);
+        assert!(
+            rl.status("route_a").throttled,
+            "timeout Drop of migrated permit must charge policy-q"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn first_policy_response_without_state_is_counted_once() {
+        let rl = RateLimiter::new();
+        let mut p = rl.acquire("route_first_policy").await;
+        assert!(p.mark_dispatched());
+
+        // First response reveals a new policy with limit 2:60:60, omitting X-Rate-Limit-Ip-State.
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-rate-limit-policy"),
+            HeaderValue::from_static("policy-first-nostate"),
+        );
+        h.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:60:60"),
+        );
+        p.finish_with_headers(&h, 200);
+
+        // Must be 1/2 (NOT double-counted as 2/2): a second permit must still be available now!
+        let st = rl.status("route_first_policy");
+        assert!(
+            !st.throttled,
+            "first policy response without State must count once (1/2), not twice (2/2): got {:?}",
+            st
+        );
+        let p2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            rl.acquire("route_first_policy"),
+        )
+        .await
+        .expect("second slot of 2:60 limit should be immediately available");
+        drop(p2);
     }
 }

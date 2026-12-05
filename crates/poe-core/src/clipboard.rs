@@ -492,6 +492,7 @@ fn run_wayland_session(
     run_wayland_session_at(
         &sock_path,
         WAYLAND_IO_TIMEOUT,
+        SYNC_BARRIER_TIMEOUT,
         epoch,
         wake_read_fd,
         stop,
@@ -508,6 +509,7 @@ fn run_wayland_session(
 fn run_wayland_session_at(
     sock_path: &Path,
     dev_sync_timeout: Duration,
+    sync_reply_timeout: Duration,
     epoch: u64,
     wake_read_fd: RawFd,
     stop: &Arc<AtomicBool>,
@@ -597,7 +599,7 @@ fn run_wayland_session_at(
     )?;
 
     let mut offers: HashMap<u32, Vec<String>> = HashMap::new();
-    let mut pending_syncs: HashMap<u32, SyncReply> = HashMap::new();
+    let mut pending_syncs: HashMap<u32, (SyncReply, Instant)> = HashMap::new();
     let mut free_client_ids: Vec<u32> = Vec::new();
     let mut next_cb_id: u32 = FIRST_DYNAMIC_ID;
     let mut ready = false;
@@ -615,6 +617,7 @@ fn run_wayland_session_at(
                 let mut q = sync_queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
             };
+            let reply_deadline = Instant::now() + sync_reply_timeout;
             for reply_tx in queued {
                 let cb_id = free_client_ids.pop().unwrap_or_else(|| {
                     let id = next_cb_id;
@@ -622,20 +625,26 @@ fn run_wayland_session_at(
                     id
                 });
                 write_wl_msg(&mut stream, WL_DISPLAY_ID, 0, &cb_id.to_ne_bytes())?;
-                pending_syncs.insert(cb_id, reply_tx);
+                pending_syncs.insert(cb_id, (reply_tx, reply_deadline));
             }
         }
 
-        // Bound waiting for the initial data-control `wl_callback::done` so a silent compositor
-        // cannot pin the subscriber forever in `ready = false`; once past deadline, return an
-        // error to flow through the existing reconnect path.
-        let poll_timeout_ms = if ready {
-            -1
-        } else {
-            let Some(rem) = dev_sync_deadline.checked_duration_since(Instant::now()) else {
-                bail!("Wayland initial data-control sync timed out");
-            };
-            rem.as_millis().clamp(1, i32::MAX as u128) as i32
+        // Bound waiting for BOTH the initial data-control `wl_callback::done` AND any pending
+        // post-handshake `sync_checkpoint` callbacks: if the compositor stops answering callbacks,
+        // terminate this session so `run_wayland_watcher_loop` marks `ready = false` and reconnects.
+        let earliest_deadline = (!ready)
+            .then_some(dev_sync_deadline)
+            .into_iter()
+            .chain(pending_syncs.values().map(|(_, dl)| *dl))
+            .min();
+        let poll_timeout_ms = match earliest_deadline {
+            None => -1,
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    bail!("Wayland sync callback timed out");
+                };
+                rem.as_millis().clamp(1, i32::MAX as u128) as i32
+            }
         };
 
         let (wl_ready, wake_ready) = poll_readable_pair(sock_fd, wake_read_fd, poll_timeout_ms)?;
@@ -647,8 +656,11 @@ fn run_wayland_session_at(
             return Ok(());
         }
         if !wl_ready {
-            if !ready && Instant::now() >= dev_sync_deadline {
-                bail!("Wayland initial data-control sync timed out");
+            let now = Instant::now();
+            if (!ready && now >= dev_sync_deadline)
+                || pending_syncs.values().any(|(_, dl)| now >= *dl)
+            {
+                bail!("Wayland sync callback timed out");
             }
             continue;
         }
@@ -689,7 +701,7 @@ fn run_wayland_session_at(
                 continue;
             }
             if opcode == 0
-                && let Some(reply_tx) = pending_syncs.remove(&obj_id)
+                && let Some((reply_tx, _deadline)) = pending_syncs.remove(&obj_id)
             {
                 completed_syncs.push(reply_tx);
                 continue;
@@ -1687,6 +1699,7 @@ mod tests {
         let res = run_wayland_session_at(
             &sock_path,
             Duration::from_millis(120),
+            Duration::from_millis(120),
             1,
             pipe_fds[0],
             &stop,
@@ -1713,6 +1726,111 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "dev sync timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn post_handshake_sync_callback_timeout_terminates_session_for_reconnect() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "poe-overlay-wl-post-sync-timeout-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Mock compositor completes BOTH registry sync AND initial data-control sync (so session
+        // becomes `ready = true`), then stays silent when a post-handshake `sync_checkpoint` arrives.
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 256];
+            let _ = conn.read(&mut buf);
+
+            let mut seat_payload = Vec::new();
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            encode_wl_str(&mut seat_payload, "wl_seat");
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &seat_payload));
+
+            let mut dc_payload = Vec::new();
+            dc_payload.extend_from_slice(&2u32.to_ne_bytes());
+            encode_wl_str(&mut dc_payload, "zwlr_data_control_manager_v1");
+            dc_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &dc_payload));
+
+            let _ = conn.write_all(&build_wl_msg(
+                INITIAL_REG_SYNC_ID,
+                0,
+                &0u32.to_ne_bytes(),
+            ));
+            let _ = conn.flush();
+
+            // Read bind + get_data_device + INITIAL_DEV_SYNC_ID, then confirm INITIAL_DEV_SYNC_ID.
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(&build_wl_msg(
+                INITIAL_DEV_SYNC_ID,
+                0,
+                &0u32.to_ne_bytes(),
+            ));
+            let _ = conn.flush();
+
+            // Read the subsequent sync_checkpoint request and stay silent.
+            let _ = conn.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(400));
+        });
+
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let (tx, _rx) = watch::channel(WatcherState::default());
+        let state_tx = Arc::new(tx);
+        let assigned_seq = Arc::new(AtomicU64::new(0));
+        let latest_text_offer = Arc::new(StdMutex::new(None));
+        let current_epoch = Arc::new(AtomicU64::new(1));
+        let capture_armed = Arc::new(AtomicBool::new(false));
+
+        // Queue one sync_checkpoint request that will be flushed immediately once `ready == true`.
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        sync_queue.lock().unwrap().push(reply_tx);
+
+        let started = Instant::now();
+        let res = run_wayland_session_at(
+            &sock_path,
+            Duration::from_secs(1),
+            Duration::from_millis(120),
+            1,
+            pipe_fds[0],
+            &stop,
+            &sync_queue,
+            &state_tx,
+            &assigned_seq,
+            &latest_text_offer,
+            &current_epoch,
+            &capture_armed,
+        );
+        let elapsed = started.elapsed();
+
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        let _ = srv.join();
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert!(
+            res.is_err(),
+            "hung post-handshake sync callback must terminate session so watcher marks unready and reconnects"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "post-handshake sync timeout took too long: {elapsed:?}"
         );
     }
 }

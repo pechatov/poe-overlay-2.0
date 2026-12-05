@@ -2085,13 +2085,28 @@ fn apply_headers_to_state(
     }
 
     let mut parsed_rules = Vec::new();
+    let mut limit_only_defs: HashMap<(RateLimitScope, u64), (u32, u64)> = HashMap::new();
     for (scope, prefix) in [
         (RateLimitScope::Ip, "x-rate-limit-ip"),
         (RateLimitScope::Account, "x-rate-limit-account"),
     ] {
         let state_key = format!("{prefix}-state");
-        if let Some(state_hdr) = joined_header_values(headers, &state_key) {
-            let limit_hdr = joined_header_values(headers, prefix);
+        let limit_hdr = joined_header_values(headers, prefix);
+        let state_hdr = joined_header_values(headers, &state_key);
+        if let Some(ref lh) = limit_hdr {
+            for (period, max_hits, penalty_secs) in parse_limit_definitions(lh) {
+                limit_only_defs
+                    .entry((scope, period))
+                    .and_modify(|(prev_max, prev_pen)| {
+                        // If multiple fields define the same (scope, period), keep the strictest
+                        // hit cap and longest penalty.
+                        *prev_max = (*prev_max).min(max_hits);
+                        *prev_pen = (*prev_pen).max(penalty_secs);
+                    })
+                    .or_insert((max_hits, penalty_secs));
+            }
+        }
+        if let Some(state_hdr) = state_hdr {
             parsed_rules.extend(parse_scope_rules_with_known(
                 scope,
                 limit_hdr.as_deref(),
@@ -2111,7 +2126,8 @@ fn apply_headers_to_state(
 
     let mut next_rules = Vec::new();
 
-    // Merge incoming rules monotonically within their exact (scope, max_hits, period_secs).
+    // Merge incoming rules monotonically within their (scope, period_secs), preserving active
+    // observations and unconfirmed hits even when the server tightens or relaxes `max_hits`.
     for incoming in parsed_rules {
         let scope_label = match incoming.scope {
             RateLimitScope::Ip => "ip",
@@ -2129,9 +2145,7 @@ fn apply_headers_to_state(
         }
 
         let prev_match = state.rules.iter().find(|t| {
-            t.rule.scope == incoming.scope
-                && t.rule.max_hits == incoming.max_hits
-                && t.rule.period_secs == incoming.period_secs
+            t.rule.scope == incoming.scope && t.rule.period_secs == incoming.period_secs
         });
 
         let period = Duration::from_secs(incoming.period_secs);
@@ -2173,6 +2187,62 @@ fn apply_headers_to_state(
             },
             observations,
             unconfirmed_expiries: active_unconfirmed,
+        };
+        if let Some((scope_key, rem)) = exhausted_rule_deadline(&tracked, now) {
+            persisted_deadlines.push((scope_key, rem));
+        }
+        next_rules.push(tracked);
+    }
+
+    // Apply any `X-Rate-Limit-*` window definition whose matching `*-State` entry was omitted
+    // from this response: enforce the new (possibly stricter) limit immediately while keeping all
+    // prior active observations/unconfirmed hits AND counting this dispatched request conservatively
+    // (never treating a missing State entry as zero usage).
+    for ((scope, period_secs), (max_hits, penalty_secs)) in limit_only_defs {
+        if next_rules
+            .iter()
+            .any(|t| t.rule.scope == scope && t.rule.period_secs == period_secs)
+        {
+            continue;
+        }
+        let period = Duration::from_secs(period_secs);
+        let prev_match = state
+            .rules
+            .iter()
+            .find(|t| t.rule.scope == scope && t.rule.period_secs == period_secs);
+        let observations: Vec<ServerObservation> = prev_match
+            .map(|p| {
+                p.observations
+                    .iter()
+                    .filter(|o| now.duration_since(o.observed_at) < period)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut unconfirmed_expiries: Vec<Instant> = prev_match
+            .map(|p| {
+                p.unconfirmed_expiries
+                    .iter()
+                    .copied()
+                    .filter(|&exp| exp > now)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if was_dispatched {
+            unconfirmed_expiries.push(now + period);
+        }
+        let current_hits = observations.iter().map(|o| o.hits).max().unwrap_or(0);
+        let tracked = TrackedRule {
+            rule: RateLimitRule {
+                scope,
+                max_hits,
+                period_secs,
+                penalty_secs,
+                current_hits,
+                active_penalty_secs: 0,
+            },
+            observations,
+            unconfirmed_expiries,
         };
         if let Some((scope_key, rem)) = exhausted_rule_deadline(&tracked, now) {
             persisted_deadlines.push((scope_key, rem));
@@ -2404,6 +2474,25 @@ fn compute_delay(state: &BucketState) -> Option<Duration> {
 
 pub fn parse_ggg_rate_limit(limit_hdr: &str, state_hdr: &str) -> Vec<RateLimitRule> {
     parse_ggg_rate_limit_scoped(RateLimitScope::Ip, limit_hdr, state_hdr)
+}
+
+/// Parse `(period_secs, max_hits, penalty_secs)` triples from an `X-Rate-Limit-{Ip,Account}`
+/// definition header independently of `*-State`, so tighter limits take effect even when the
+/// matching `*-State` entry is absent.
+fn parse_limit_definitions(limit_hdr: &str) -> Vec<(u64, u32, u64)> {
+    limit_hdr
+        .split(',')
+        .filter_map(|entry| {
+            let parts: Vec<&str> = entry.trim().split(':').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let max_hits = parts[0].parse::<u32>().ok()?;
+            let period_secs = parts[1].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
+            let penalty_secs = parts[2].parse::<u64>().ok()?.min(MAX_SERVER_DURATION_SECS);
+            Some((period_secs, max_hits, penalty_secs))
+        })
+        .collect()
 }
 
 /// Parse all `(scope, period)` entries from `state_hdr`, matching against `limit_hdr` when
@@ -4592,6 +4681,44 @@ mod tests {
         assert!(
             st.throttled && st.wait_secs >= 55,
             "confirmed 15/15 state for omitted 60s window must throttle immediately: got {:?}",
+            st
+        );
+    }
+
+    #[tokio::test]
+    async fn tighter_limit_without_state_applies_immediately_and_preserves_usage() {
+        let rl = RateLimiter::new();
+        let mut init = HeaderMap::new();
+        init.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("5:10:60,15:60:300"),
+        );
+        init.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("1:10:0,1:60:0"),
+        );
+        rl.update_from_headers("trade2_search", &init, 200);
+
+        // Next dispatched request receives a tightened 10s limit (5 -> 2) in X-Rate-Limit-Ip,
+        // while X-Rate-Limit-Ip-State omits the 10s window (only reporting the 60s window).
+        // Prior 1 hit + this dispatched request (1 unconfirmed hit) = 2/2 -> must throttle now!
+        let mut p = rl.acquire("trade2_search").await;
+        assert!(p.mark_dispatched());
+        let mut tightened = HeaderMap::new();
+        tightened.insert(
+            HeaderName::from_static("x-rate-limit-ip"),
+            HeaderValue::from_static("2:10:60,15:60:300"),
+        );
+        tightened.insert(
+            HeaderName::from_static("x-rate-limit-ip-state"),
+            HeaderValue::from_static("2:60:0"),
+        );
+        p.finish_with_headers(&tightened, 200);
+
+        let st = rl.status("trade2_search");
+        assert!(
+            st.throttled && st.wait_secs >= 8,
+            "tightened 2:10 limit without 10s State must apply immediately with preserved + dispatched hits: got {:?}",
             st
         );
     }

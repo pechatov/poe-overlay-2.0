@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, oneshot, watch};
@@ -43,6 +44,16 @@ pub struct ClipboardEvent {
     /// event arrived on the subscriber socket.
     pub triggered_mono_ms: u64,
     pub text: String,
+}
+
+/// Identity and monotonic arrival timestamp of the newest post-handshake text clipboard offer
+/// observed on Wayland (even while `capture_armed` is false; `selection(NULL)` and non-text
+/// offers do not update this stamp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextOfferStamp {
+    pub epoch: u64,
+    pub seq: u64,
+    pub triggered_mono_ms: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -156,10 +167,9 @@ pub struct ClipboardWatcher {
     tx: Arc<watch::Sender<WatcherState>>,
     rx: watch::Receiver<WatcherState>,
     assigned_seq: Arc<AtomicU64>,
-    /// Monotonic counter incremented ONLY on genuine post-handshake text clipboard offers
-    /// (`offer_id != 0` with a text MIME type), even when `capture_armed` is false.
-    /// `selection(NULL)` and non-text offers do not advance it.
-    text_offer_seq: Arc<AtomicU64>,
+    /// Newest post-handshake text selection offer (with epoch, seq, and monotonic arrival time)
+    /// so timeout-recovery guards apply the exact same dispatch boundary as `wait_for_fresh_event`.
+    latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: Arc<AtomicU64>,
     capture_armed: Arc<AtomicBool>,
     control: Arc<Mutex<Option<WatcherControl>>>,
@@ -178,7 +188,7 @@ impl ClipboardWatcher {
             tx: Arc::new(tx),
             rx,
             assigned_seq: Arc::new(AtomicU64::new(0)),
-            text_offer_seq: Arc::new(AtomicU64::new(0)),
+            latest_text_offer: Arc::new(StdMutex::new(None)),
             current_epoch: Arc::new(AtomicU64::new(0)),
             capture_armed: Arc::new(AtomicBool::new(false)),
             control: Arc::new(Mutex::new(None)),
@@ -221,7 +231,7 @@ impl ClipboardWatcher {
 
         let state_tx = self.tx.clone();
         let assigned_seq = self.assigned_seq.clone();
-        let text_offer_seq = self.text_offer_seq.clone();
+        let latest_text_offer = self.latest_text_offer.clone();
         let current_epoch = self.current_epoch.clone();
         let capture_armed = self.capture_armed.clone();
         let stop_bg = stop.clone();
@@ -239,7 +249,7 @@ impl ClipboardWatcher {
                     sync_queue_bg,
                     state_tx,
                     assigned_seq,
-                    text_offer_seq,
+                    latest_text_offer,
                     current_epoch,
                     capture_armed,
                 );
@@ -290,9 +300,12 @@ impl ClipboardWatcher {
         self.assigned_seq.load(Ordering::SeqCst)
     }
 
-    /// Monotonic count of post-handshake text selection offers observed on Wayland.
-    pub fn text_offer_seq(&self) -> u64 {
-        self.text_offer_seq.load(Ordering::SeqCst)
+    /// Stamp `(epoch, seq, triggered_mono_ms)` of the newest post-handshake text selection offer.
+    pub fn latest_text_offer(&self) -> Option<TextOfferStamp> {
+        *self
+            .latest_text_offer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns `Some((epoch, seq))` only when the subscriber is connected and past its initial
@@ -398,7 +411,7 @@ fn run_wayland_watcher_loop(
     sync_queue: Arc<StdMutex<Vec<SyncReply>>>,
     state_tx: Arc<watch::Sender<WatcherState>>,
     assigned_seq: Arc<AtomicU64>,
-    text_offer_seq: Arc<AtomicU64>,
+    latest_text_offer: Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: Arc<AtomicU64>,
     capture_armed: Arc<AtomicBool>,
 ) {
@@ -420,7 +433,7 @@ fn run_wayland_watcher_loop(
             &sync_queue,
             &state_tx,
             &assigned_seq,
-            &text_offer_seq,
+            &latest_text_offer,
             &current_epoch,
             &capture_armed,
         ) {
@@ -471,12 +484,41 @@ fn run_wayland_session(
     sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
     state_tx: &Arc<watch::Sender<WatcherState>>,
     assigned_seq: &Arc<AtomicU64>,
-    text_offer_seq: &Arc<AtomicU64>,
+    latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
     current_epoch: &Arc<AtomicU64>,
     capture_armed: &Arc<AtomicBool>,
 ) -> Result<()> {
     let sock_path = resolve_wayland_socket_path()?;
-    let mut stream = connect_unix_with_deadline(&sock_path, wake_read_fd, stop, WAYLAND_IO_TIMEOUT)
+    run_wayland_session_at(
+        &sock_path,
+        WAYLAND_IO_TIMEOUT,
+        epoch,
+        wake_read_fd,
+        stop,
+        sync_queue,
+        state_tx,
+        assigned_seq,
+        latest_text_offer,
+        current_epoch,
+        capture_armed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wayland_session_at(
+    sock_path: &Path,
+    dev_sync_timeout: Duration,
+    epoch: u64,
+    wake_read_fd: RawFd,
+    stop: &Arc<AtomicBool>,
+    sync_queue: &Arc<StdMutex<Vec<SyncReply>>>,
+    state_tx: &Arc<watch::Sender<WatcherState>>,
+    assigned_seq: &Arc<AtomicU64>,
+    latest_text_offer: &Arc<StdMutex<Option<TextOfferStamp>>>,
+    current_epoch: &Arc<AtomicU64>,
+    capture_armed: &Arc<AtomicBool>,
+) -> Result<()> {
+    let mut stream = connect_unix_with_deadline(sock_path, wake_read_fd, stop, WAYLAND_IO_TIMEOUT)
         .with_context(|| format!("failed to connect to Wayland socket {}", sock_path.display()))?;
     // A hung compositor must surface as an error (and a reconnect that re-checks `stop`) instead
     // of blocking this thread forever inside `recv`/`write_all`.
@@ -559,6 +601,7 @@ fn run_wayland_session(
     let mut free_client_ids: Vec<u32> = Vec::new();
     let mut next_cb_id: u32 = FIRST_DYNAMIC_ID;
     let mut ready = false;
+    let dev_sync_deadline = Instant::now() + dev_sync_timeout;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -583,7 +626,19 @@ fn run_wayland_session(
             }
         }
 
-        let (wl_ready, wake_ready) = poll_readable_pair(sock_fd, wake_read_fd, -1)?;
+        // Bound waiting for the initial data-control `wl_callback::done` so a silent compositor
+        // cannot pin the subscriber forever in `ready = false`; once past deadline, return an
+        // error to flow through the existing reconnect path.
+        let poll_timeout_ms = if ready {
+            -1
+        } else {
+            let Some(rem) = dev_sync_deadline.checked_duration_since(Instant::now()) else {
+                bail!("Wayland initial data-control sync timed out");
+            };
+            rem.as_millis().clamp(1, i32::MAX as u128) as i32
+        };
+
+        let (wl_ready, wake_ready) = poll_readable_pair(sock_fd, wake_read_fd, poll_timeout_ms)?;
         if wake_ready {
             drain_wake_pipe(wake_read_fd);
         }
@@ -592,6 +647,9 @@ fn run_wayland_session(
             return Ok(());
         }
         if !wl_ready {
+            if !ready && Instant::now() >= dev_sync_deadline {
+                bail!("Wayland initial data-control sync timed out");
+            }
             continue;
         }
 
@@ -682,12 +740,18 @@ fn run_wayland_session(
                             continue;
                         }
 
-                        // Advance `text_offer_seq` for every genuine non-null text selection offer
-                        // (even while unarmed, e.g. manual Ctrl+C or a delayed game Ctrl+C) so the
-                        // daemon can tell when a timed-out sendshortcut has been superseded.
+                        // Record `(epoch, seq, triggered_mono_ms)` for every genuine non-null text
+                        // selection offer (even while unarmed, e.g. manual Ctrl+C or delayed game
+                        // Ctrl+C) so the daemon applies the exact same dispatch boundary as capture.
                         let text_mime = select_best_text_mime(&mimes);
                         if text_mime.is_some() {
-                            text_offer_seq.fetch_add(1, Ordering::SeqCst);
+                            *latest_text_offer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(TextOfferStamp {
+                                epoch,
+                                seq: this_seq,
+                                triggered_mono_ms: selection_mono_ms,
+                            });
                         }
 
                         // Outside an active price-check capture window, track the sequence change
@@ -1558,5 +1622,97 @@ mod tests {
         assert!(synced.1 >= cp.1);
         watcher.disable().await;
         assert!(watcher.ready_checkpoint().is_none());
+    }
+
+    #[test]
+    fn initial_dev_sync_timeout_terminates_session_for_reconnect() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "poe-overlay-wl-dev-sync-timeout-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Mock compositor: advertises wl_seat + zwlr_data_control_manager_v1 and completes
+        // `INITIAL_REG_SYNC_ID`, then intentionally stays silent on `INITIAL_DEV_SYNC_ID`.
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 256];
+            let _ = conn.read(&mut buf);
+
+            let mut seat_payload = Vec::new();
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            encode_wl_str(&mut seat_payload, "wl_seat");
+            seat_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &seat_payload));
+
+            let mut dc_payload = Vec::new();
+            dc_payload.extend_from_slice(&2u32.to_ne_bytes());
+            encode_wl_str(&mut dc_payload, "zwlr_data_control_manager_v1");
+            dc_payload.extend_from_slice(&1u32.to_ne_bytes());
+            let _ = conn.write_all(&build_wl_msg(WL_REGISTRY_ID, 0, &dc_payload));
+
+            // Reply wl_callback::done (opcode 0) to INITIAL_REG_SYNC_ID only.
+            let _ = conn.write_all(&build_wl_msg(
+                INITIAL_REG_SYNC_ID,
+                0,
+                &0u32.to_ne_bytes(),
+            ));
+            let _ = conn.flush();
+
+            // Read bind + get_data_device + INITIAL_DEV_SYNC_ID, then hold socket open silently.
+            let _ = conn.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(400));
+        });
+
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let sync_queue: Arc<StdMutex<Vec<SyncReply>>> = Arc::new(StdMutex::new(Vec::new()));
+        let (tx, _rx) = watch::channel(WatcherState::default());
+        let state_tx = Arc::new(tx);
+        let assigned_seq = Arc::new(AtomicU64::new(0));
+        let latest_text_offer = Arc::new(StdMutex::new(None));
+        let current_epoch = Arc::new(AtomicU64::new(1));
+        let capture_armed = Arc::new(AtomicBool::new(false));
+
+        let started = Instant::now();
+        let res = run_wayland_session_at(
+            &sock_path,
+            Duration::from_millis(120),
+            1,
+            pipe_fds[0],
+            &stop,
+            &sync_queue,
+            &state_tx,
+            &assigned_seq,
+            &latest_text_offer,
+            &current_epoch,
+            &capture_armed,
+        );
+        let elapsed = started.elapsed();
+
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        let _ = srv.join();
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert!(
+            res.is_err(),
+            "silent initial data-control sync must error so watcher reconnects"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "dev sync timeout took too long: {elapsed:?}"
+        );
     }
 }

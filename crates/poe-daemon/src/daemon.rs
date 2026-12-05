@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use poe_core::cache::PriceCache;
-use poe_core::clipboard::{ClipboardWatcher, now_monotonic_ms, read_clipboard_text};
+use poe_core::clipboard::{ClipboardWatcher, TextOfferStamp, now_monotonic_ms, read_clipboard_text};
 use poe_core::config::{Config, CopyMode, SearchMode};
 use poe_core::hypr::{self, OverlayPlacement};
 use poe_core::ipc::{ClientRequest, ClientResponse, DaemonStatus, UiCommand};
@@ -149,28 +149,56 @@ struct RuntimeConfigSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnconfirmedSend {
     target_address: String,
-    text_seq_at_timeout: u64,
+    watch_epoch: u64,
+    seq_before: u64,
+    dispatch_start_mono_ms: u64,
 }
 
 /// Guards opt-in `send_shortcut` captures against stale-copy spoofing after a timeout:
-/// once a dispatched `Ctrl+C` finishes without observing a text selection offer, no new synthetic
-/// `Ctrl+C` may be sent to that same window until either a genuine text clipboard offer arrives
-/// (delayed game copy or manual `Ctrl+C`) or the target window address changes.
+/// once a dispatched `Ctrl+C` finishes without observing a post-dispatch text selection offer,
+/// no new synthetic `Ctrl+C` may be sent to that same window until either a genuine text offer
+/// arrives strictly AFTER the dispatch boundary (same epoch & `seq > seq_before`, or post-reconnect
+/// newer epoch, and `triggered_mono_ms >= dispatch_start_mono_ms`) or the target window changes.
 #[derive(Debug, Default)]
 struct SendShortcutGuard {
     unconfirmed: Option<UnconfirmedSend>,
+}
+
+fn offer_confirms_dispatch(
+    offer: Option<TextOfferStamp>,
+    watch_epoch: u64,
+    seq_before: u64,
+    dispatch_start_mono_ms: u64,
+    allow_newer_epoch: bool,
+) -> bool {
+    let Some(s) = offer else {
+        return false;
+    };
+    if s.triggered_mono_ms < dispatch_start_mono_ms {
+        return false;
+    }
+    if s.epoch == watch_epoch {
+        s.seq > seq_before
+    } else {
+        allow_newer_epoch && s.epoch > watch_epoch
+    }
 }
 
 impl SendShortcutGuard {
     fn check_and_clear_for_dispatch(
         &mut self,
         target_address: &str,
-        current_text_seq: u64,
+        latest_offer: Option<TextOfferStamp>,
     ) -> std::result::Result<(), ()> {
         if let Some(ref pending) = self.unconfirmed {
-            if pending.target_address == target_address
-                && current_text_seq <= pending.text_seq_at_timeout
-            {
+            let confirmed = offer_confirms_dispatch(
+                latest_offer,
+                pending.watch_epoch,
+                pending.seq_before,
+                pending.dispatch_start_mono_ms,
+                true,
+            );
+            if pending.target_address == target_address && !confirmed {
                 return Err(());
             }
             self.unconfirmed = None;
@@ -181,16 +209,28 @@ impl SendShortcutGuard {
     fn record_outcome(
         &mut self,
         target_address: String,
-        text_seq_before: u64,
-        current_text_seq: u64,
+        watch_epoch: u64,
+        seq_before: u64,
+        dispatch_start_mono_ms: u64,
+        latest_offer: Option<TextOfferStamp>,
         got_event: bool,
     ) {
-        if got_event || current_text_seq > text_seq_before {
+        if got_event
+            || offer_confirms_dispatch(
+                latest_offer,
+                watch_epoch,
+                seq_before,
+                dispatch_start_mono_ms,
+                false,
+            )
+        {
             self.unconfirmed = None;
         } else {
             self.unconfirmed = Some(UnconfirmedSend {
                 target_address,
-                text_seq_at_timeout: text_seq_before,
+                watch_epoch,
+                seq_before,
+                dispatch_start_mono_ms,
             });
         }
     }
@@ -732,14 +772,13 @@ async fn handle_price_check(
                 };
             }
             // If an earlier `send_shortcut` to this same window timed out without any subsequent
-            // text clipboard offer, a delayed copy from that trigger would be indistinguishable
-            // from a fresh Ctrl+C. Refuse auto-copy and prompt the user to press Ctrl+C manually.
-            let text_seq_before = state.clipboard.text_offer_seq();
+            // post-dispatch text clipboard offer, a delayed copy from that trigger would be
+            // indistinguishable from a fresh Ctrl+C. Refuse auto-copy and prompt manual Ctrl+C.
             if state
                 .send_shortcut_guard
                 .lock()
                 .unwrap()
-                .check_and_clear_for_dispatch(&target_address, text_seq_before)
+                .check_and_clear_for_dispatch(&target_address, state.clipboard.latest_text_offer())
                 .is_err()
             {
                 warn!(
@@ -807,8 +846,10 @@ async fn handle_price_check(
                     if matches!(e, hypr::SendShortcutError::Uncertain(_)) {
                         state.send_shortcut_guard.lock().unwrap().record_outcome(
                             target_address.clone(),
-                            text_seq_before,
-                            state.clipboard.text_offer_seq(),
+                            watch_epoch,
+                            seq_before,
+                            dispatch_start_mono_ms,
+                            state.clipboard.latest_text_offer(),
                             false,
                         );
                     }
@@ -842,8 +883,10 @@ async fn handle_price_check(
                 };
                 state.send_shortcut_guard.lock().unwrap().record_outcome(
                     target_address.clone(),
-                    text_seq_before,
-                    state.clipboard.text_offer_seq(),
+                    watch_epoch,
+                    seq_before,
+                    dispatch_start_mono_ms,
+                    state.clipboard.latest_text_offer(),
                     result.is_some(),
                 );
                 result
@@ -1979,26 +2022,62 @@ mod tests {
     }
 
     #[test]
-    fn send_shortcut_guard_blocks_after_timeout_until_text_offer_or_window_change() {
+    fn send_shortcut_guard_blocks_after_timeout_until_post_dispatch_text_offer_or_window_change() {
         let mut guard = SendShortcutGuard::default();
-        assert!(guard.check_and_clear_for_dispatch("0x1234", 5).is_ok());
+        assert!(guard.check_and_clear_for_dispatch("0x1234", None).is_ok());
 
-        // Timeout with no text selection offer arriving -> blocks subsequent auto-copy on 0x1234.
-        guard.record_outcome("0x1234".into(), 5, 5, false);
+        // A text selection arriving BEFORE `dispatch_start_mono_ms` (e.g. during pre-dispatch
+        // focus verification) must NOT falsely confirm the timed-out Ctrl+C!
+        let pre_dispatch_offer = Some(TextOfferStamp {
+            epoch: 1,
+            seq: 6,
+            triggered_mono_ms: 995,
+        });
+        guard.record_outcome("0x1234".into(), 1, 5, 1000, pre_dispatch_offer, false);
         assert!(
-            guard.check_and_clear_for_dispatch("0x1234", 5).is_err(),
-            "must refuse new sendshortcut while previous timed-out copy is unconfirmed"
+            guard
+                .check_and_clear_for_dispatch("0x1234", pre_dispatch_offer)
+                .is_err(),
+            "pre-dispatch text offer must not clear protection after timeout"
         );
 
-        // Once a genuine text clipboard offer arrives (delayed copy or manual Ctrl+C), unblocks.
+        // An offer from a different epoch with timestamp before dispatch must also NOT clear it.
+        let wrong_epoch_old = Some(TextOfferStamp {
+            epoch: 2,
+            seq: 1,
+            triggered_mono_ms: 999,
+        });
         assert!(
-            guard.check_and_clear_for_dispatch("0x1234", 6).is_ok(),
-            "new text offer must clear ambiguity and allow auto-copy again"
+            guard
+                .check_and_clear_for_dispatch("0x1234", wrong_epoch_old)
+                .is_err()
+        );
+
+        // Once a genuine post-dispatch text offer arrives (same epoch, seq > seq_before,
+        // triggered_mono_ms >= dispatch_start_mono_ms), ambiguity is resolved and auto-copy unblocks.
+        let post_dispatch_offer = Some(TextOfferStamp {
+            epoch: 1,
+            seq: 7,
+            triggered_mono_ms: 1050,
+        });
+        assert!(
+            guard
+                .check_and_clear_for_dispatch("0x1234", post_dispatch_offer)
+                .is_ok(),
+            "post-dispatch text offer must clear ambiguity and allow auto-copy again"
         );
 
         // Timeout again, then target window changes -> unblocks for the new window instance.
-        guard.record_outcome("0x1234".into(), 6, 6, false);
-        assert!(guard.check_and_clear_for_dispatch("0x1234", 6).is_err());
-        assert!(guard.check_and_clear_for_dispatch("0x9999", 6).is_ok());
+        guard.record_outcome("0x1234".into(), 1, 7, 2000, post_dispatch_offer, false);
+        assert!(
+            guard
+                .check_and_clear_for_dispatch("0x1234", post_dispatch_offer)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_and_clear_for_dispatch("0x9999", post_dispatch_offer)
+                .is_ok()
+        );
     }
 }

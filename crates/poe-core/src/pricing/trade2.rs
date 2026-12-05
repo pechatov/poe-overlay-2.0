@@ -87,7 +87,10 @@ impl Trade2Pricer {
         }
 
         let mut stats_degraded = false;
+        // Unidentified items are never priced (see `build_search_query`), so skip `/data/stats`
+        // entirely: a visible implicit must not make the refusal wait on GGG rate limits.
         let stats_map = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
+            && !item.unidentified
             && !item.mods.is_empty()
         {
             // Propagate errors (instead of silently falling back to an empty index) so transient
@@ -1576,6 +1579,53 @@ Unidentified"#;
         assert!(
             !built.has_comparability,
             "unidentified unique must not be priced using base_type listings"
+        );
+    }
+
+    #[tokio::test]
+    async fn unidentified_item_with_implicit_refuses_without_loading_stats() {
+        let raw = r#"Item Class: Rings
+Rarity: Rare
+Gold Ring
+--------
+Item Level: 80
+--------
+12% increased Rarity of Items found (implicit)
+--------
+Unidentified"#;
+        let item = parse_item(raw).unwrap();
+        assert!(item.unidentified);
+        assert!(!item.mods.is_empty(), "fixture must carry a visible implicit");
+
+        // Any network call fails immediately, so reaching `/data/stats` would surface an error.
+        let offline = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "poe-overlay-unid-stats-test-{}",
+            std::process::id()
+        ));
+        let pricer = Trade2Pricer::new(
+            offline,
+            Arc::new(RateLimiter::new()),
+            Arc::new(Trade2StatsStore::new(dir)),
+            60,
+        );
+        let res = pricer
+            .price_item(
+                &item,
+                "Runes of Aldur",
+                &Config::default(),
+                SearchMode::Narrow,
+                &RequestCancel::never(),
+            )
+            .await
+            .expect("unidentified item must be refused locally, without network");
+        assert!(res.unpriced);
+        assert_eq!(
+            res.note.as_deref(),
+            Some("Unidentified item: identify before price-checking")
         );
     }
 

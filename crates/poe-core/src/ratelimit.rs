@@ -175,6 +175,10 @@ impl Registry {
     /// Alias `route` to the bucket of `policy`, carrying over the route bucket's unconfirmed hits
     /// and pauses. Deferred while the route bucket still has reservations in flight, because
     /// those permits settle against the route bucket. Returns true when the alias was created.
+    ///
+    /// The alias is inserted while holding the route bucket's state lock, the same lock under
+    /// which `acquire_cancellable` re-resolves the route before reserving: a reservation either
+    /// lands before the alias (deferring it) or sees the alias and moves to the policy bucket.
     fn alias_route(&self, route: &str, policy: &str, persister: Option<&DeadlinePersister>) -> bool {
         if self.route_policy.lock().unwrap().contains_key(route) {
             return false;
@@ -187,6 +191,8 @@ impl Registry {
             }
             (st.rules.clone(), st.blocked_until)
         };
+        // Merge first so the policy bucket already accounts for this route's usage when the first
+        // reservation resolves to it (an aborted alias only leaves extra, conservative hits).
         let policy_bucket = self.bucket_by_key(&format!("{POLICY_KEY_PREFIX}{policy}"));
         {
             let mut st = policy_bucket.state.lock().unwrap();
@@ -212,10 +218,18 @@ impl Registry {
                 }
             }
         }
-        self.route_policy
-            .lock()
-            .unwrap()
-            .insert(route.to_string(), policy.to_string());
+        {
+            let st = route_bucket.state.lock().unwrap();
+            if st.in_flight > 0 {
+                return false;
+            }
+            self.route_policy
+                .lock()
+                .unwrap()
+                .insert(route.to_string(), policy.to_string());
+        }
+        // Waiters parked on the route bucket re-resolve and move to the policy bucket.
+        route_bucket.released.notify_waiters();
         if let Some(p) = persister {
             p.record_route_policy(route, policy);
         }
@@ -254,6 +268,19 @@ fn header_policy(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Publish a `Retry-After`/429 API-wide pause in memory BEFORE any bucket update or disk write,
+/// so every later reservation (which re-reads it under its bucket lock) observes it immediately.
+fn publish_global_backoff(registry: &Registry, headers: &HeaderMap, status_code: u16) {
+    let Some(d) = response_backoff(headers, status_code) else {
+        return;
+    };
+    let until = Instant::now() + d;
+    let mut global = registry.global_blocked_until.lock().unwrap();
+    if global.is_none_or(|prev| prev < until) {
+        *global = Some(until);
+    }
+}
+
 /// After a response was applied to `origin` (whose lock must already be released): pause every
 /// route for a `Retry-After`/429 of unknown scope, and apply the same quota headers to routes
 /// sharing its `X-Rate-Limit-Policy`. Never holds two bucket locks at once.
@@ -271,12 +298,7 @@ fn propagate_response(
     }
     let now = Instant::now();
     if let Some(d) = backoff {
-        let until = now + d;
-        let mut global = registry.global_blocked_until.lock().unwrap();
-        if global.is_none_or(|prev| prev < until) {
-            *global = Some(until);
-        }
-        drop(global);
+        // Already published in memory by `publish_global_backoff`; only persist here.
         if let Some(p) = persister {
             p.record_deadline(GLOBAL_BUCKET, "retry_after", d);
         }
@@ -375,6 +397,7 @@ impl RateLimitPermit {
 
     /// Update bucket rules from HTTP response headers and release the in-flight reservation.
     pub fn finish_with_headers(mut self, headers: &HeaderMap, status_code: u16) {
+        publish_global_backoff(&self.registry, headers, status_code);
         {
             let mut st = self.state.lock().unwrap();
             st.in_flight = st.in_flight.saturating_sub(1);
@@ -724,66 +747,76 @@ impl RateLimiter {
         if cancel.is_cancelled() {
             return None;
         }
-        let key = self.registry.key_for_route(bucket_name);
-        let bucket = self.registry.bucket_by_key(&key);
-        let _gate_guard = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            guard = bucket.gate.lock() => guard,
-        };
-
-        loop {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let (delay, notified) = {
-                let mut st = bucket.state.lock().unwrap();
-                // The API-wide pause is re-read on every reservation (under this bucket's lock;
-                // it is published before buckets are visited), so a route first used during a
-                // `Retry-After` can never slip a request through.
-                let now = Instant::now();
-                match compute_delay(&st).max(self.registry.global_delay(now)) {
-                    Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
-                    _ => {
-                        st.in_flight = st.in_flight.saturating_add(1);
-                        st.last_acquired = Some(Instant::now());
-                        (None, None)
-                    }
-                }
+        'resolve: loop {
+            let key = self.registry.key_for_route(bucket_name);
+            let bucket = self.registry.bucket_by_key(&key);
+            let _gate_guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                guard = bucket.gate.lock() => guard,
             };
 
-            match delay {
-                Some(d) => {
-                    debug!(
-                        bucket = bucket_name,
-                        delay_ms = d.as_millis(),
-                        "rate-limit backoff wait"
-                    );
-                    let notified = notified.expect("notified created when delayed");
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return None,
-                        _ = notified => {}
-                        _ = tokio::time::sleep(d) => {}
-                    }
+            loop {
+                if cancel.is_cancelled() {
+                    return None;
                 }
-                None => {
-                    return Some(RateLimitPermit {
-                        bucket_name: key,
-                        route: bucket_name.to_string(),
-                        state: bucket.state.clone(),
-                        released: bucket.released.clone(),
-                        persister: self.persister.clone(),
-                        registry: self.registry.clone(),
-                        dispatched: false,
-                        settled: false,
-                    });
+                let (delay, notified) = {
+                    let mut st = bucket.state.lock().unwrap();
+                    // Re-resolve under this bucket's state lock (the lock `alias_route` holds while
+                    // aliasing): a waiter whose route was just aliased moves to the shared policy
+                    // bucket instead of reserving from the stale route bucket.
+                    if self.registry.key_for_route(bucket_name) != key {
+                        drop(st);
+                        continue 'resolve;
+                    }
+                    // The API-wide pause is re-read on every reservation (under this bucket's
+                    // lock; it is published before any disk write or bucket visit), so no route
+                    // can slip a request through after a `Retry-After` was received.
+                    let now = Instant::now();
+                    match compute_delay(&st).max(self.registry.global_delay(now)) {
+                        Some(d) if !d.is_zero() => (Some(d), Some(bucket.released.notified())),
+                        _ => {
+                            st.in_flight = st.in_flight.saturating_add(1);
+                            st.last_acquired = Some(Instant::now());
+                            (None, None)
+                        }
+                    }
+                };
+
+                match delay {
+                    Some(d) => {
+                        debug!(
+                            bucket = bucket_name,
+                            delay_ms = d.as_millis(),
+                            "rate-limit backoff wait"
+                        );
+                        let notified = notified.expect("notified created when delayed");
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return None,
+                            _ = notified => {}
+                            _ = tokio::time::sleep(d) => {}
+                        }
+                    }
+                    None => {
+                        return Some(RateLimitPermit {
+                            bucket_name: key,
+                            route: bucket_name.to_string(),
+                            state: bucket.state.clone(),
+                            released: bucket.released.clone(),
+                            persister: self.persister.clone(),
+                            registry: self.registry.clone(),
+                            dispatched: false,
+                            settled: false,
+                        });
+                    }
                 }
             }
         }
     }
 
     pub fn update_from_headers(&self, bucket_name: &str, headers: &HeaderMap, status_code: u16) {
+        publish_global_backoff(&self.registry, headers, status_code);
         let key = self.registry.key_for_route(bucket_name);
         let bucket = self.registry.bucket_by_key(&key);
         let server_deadlines = {
@@ -1953,6 +1986,56 @@ mod tests {
         let third = tokio::time::timeout(Duration::from_millis(200), rl.acquire("route_search")).await;
         assert!(third.is_err(), "a third in-flight reservation would exceed the shared 3/60 quota");
         drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn waiter_parked_before_first_alias_moves_to_policy_bucket() {
+        let rl = Arc::new(RateLimiter::new());
+        let limit = |policy: bool, state: &'static str| {
+            let mut h = HeaderMap::new();
+            if policy {
+                h.insert(
+                    HeaderName::from_static("x-rate-limit-policy"),
+                    HeaderValue::from_static("trade-shared-policy"),
+                );
+            }
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip"),
+                HeaderValue::from_static("2:60:60"),
+            );
+            h.insert(
+                HeaderName::from_static("x-rate-limit-ip-state"),
+                HeaderValue::from_static(state),
+            );
+            h
+        };
+        // route_b is already aliased to the policy; route_a only knows its own rules.
+        rl.update_from_headers("route_b", &limit(true, "0:60:0"), 200);
+        rl.update_from_headers("route_a", &limit(false, "0:60:0"), 200);
+
+        let a1 = rl.acquire("route_a").await;
+        let a2 = rl.acquire("route_a").await;
+        let waiter = {
+            let rl = rl.clone();
+            tokio::spawn(async move { rl.acquire("route_a").await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // route_b fills the shared policy bucket.
+        let b1 = rl.acquire("route_b").await;
+        let b2 = rl.acquire("route_b").await;
+
+        // route_a's responses report the policy; the second one (no reservation left) aliases it.
+        a1.finish_with_headers(&limit(true, "1:60:0"), 200);
+        a2.finish_with_headers(&limit(true, "0:60:0"), 200);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the parked waiter must move to the full policy bucket, not reserve from route_a's"
+        );
+        waiter.abort();
+        drop((b1, b2));
     }
 
     #[tokio::test]

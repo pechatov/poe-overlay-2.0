@@ -30,22 +30,30 @@ Binaries are placed in `target/release/poe-overlay` and `target/release/poe-over
 
 ## Quick Start
 
-1. Initialize config (`~/.config/poe-overlay/config.toml`):
+1. Install both binaries side by side into a directory on Hyprland's `PATH` (the hotkeys call
+   `poe-overlay` by name, the daemon launches `poe-overlay-ui` from its own directory, and
+   [contrib/poe-overlay.service](contrib/poe-overlay.service) expects `~/.local/bin`):
    ```bash
-   ./target/release/poe-overlay config init
+   install -Dm755 -t ~/.local/bin target/release/poe-overlay target/release/poe-overlay-ui
    ```
-2. Start the headless daemon:
+   If `~/.local/bin` is not on the `PATH` Hyprland was started with, use absolute paths in the
+   binds below (e.g. `exec, ~/.local/bin/poe-overlay ipc price-check`).
+2. Initialize config (`~/.config/poe-overlay/config.toml`):
    ```bash
-   ./target/release/poe-overlay daemon
+   poe-overlay config init
    ```
-3. Add hotkeys & layerrules from [contrib/hyprland.conf](contrib/hyprland.conf) to `~/.config/hypr/hyprland.conf`:
+3. Start the headless daemon (or use `exec-once` / the systemd unit from `contrib/`):
+   ```bash
+   poe-overlay daemon
+   ```
+4. Add hotkeys & layerrules from [contrib/hyprland.conf](contrib/hyprland.conf) to `~/.config/hypr/hyprland.conf`:
    ```hyprlang
    layerrule = no_anim on, match:namespace poe-overlay
    bind = CTRL ALT, D, exec, poe-overlay ipc price-check
    bind = CTRL ALT SHIFT, D, exec, poe-overlay ipc price-check --mode wide
    bind = CTRL ALT, X, exec, poe-overlay ipc hide
    ```
-4. Price-check an item. With the default `copy_mode = "manual"`:
+5. Price-check an item. With the default `copy_mode = "manual"`:
    1. hover the item in PoE 2 and press **Ctrl+C** yourself;
    2. press **Ctrl+Alt+D** (or **Ctrl+Alt+Shift+D** for a wide search).
 
@@ -57,7 +65,7 @@ Binaries are placed in `target/release/poe-overlay` and `target/release/poe-over
    ```
    This is a ToS gray zone and best-effort; see the caveats in
    [contrib/hyprland.conf](contrib/hyprland.conf) and [docs/PLAN.md](docs/PLAN.md).
-5. Useful CLI commands:
+6. Useful CLI commands:
    ```bash
    poe-overlay ipc status
    poe-overlay ipc price-check --from-clipboard
